@@ -294,7 +294,7 @@
   }
 </script>
 
-<div class="video-container">
+<div class="video-container" class:is-empty={!videoPath}>
   {#if isConverting}
     <div class="conversion-overlay" role="status" aria-live="polite">
       <div class="conversion-info">
@@ -347,18 +347,21 @@
     {/if}
   {:else}
     <div class="placeholder">
-      <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-        <rect x="2" y="2" width="20" height="20" rx="2.18" ry="2.18"></rect>
-        <line x1="7" y1="2" x2="7" y2="22"></line>
-        <line x1="17" y1="2" x2="17" y2="22"></line>
-        <line x1="2" y1="12" x2="22" y2="12"></line>
-        <line x1="2" y1="7" x2="7" y2="7"></line>
-        <line x1="2" y1="17" x2="7" y2="17"></line>
-        <line x1="17" y1="17" x2="22" y2="17"></line>
-        <line x1="17" y1="7" x2="22" y2="7"></line>
-      </svg>
-      <p>No video loaded</p>
-      <p class="hint">Press O to open a video file</p>
+      <img
+        class="brand-logo"
+        src="/logo.svg"
+        alt=""
+        aria-hidden="true"
+        width="112"
+        height="112"
+      />
+      <p class="brand-name">BuzzerCut</p>
+      <p class="brand-tagline">Watch the game. Keep the moments.</p>
+      <p class="empty-status">No video loaded</p>
+      <div class="empty-cue">
+        <span class="keycap" aria-hidden="true">O</span>
+        <p class="hint">Press O to open a video file</p>
+      </div>
     </div>
   {/if}
 </div>
@@ -377,6 +380,10 @@
     flex: 1;
     min-height: 0;
     position: relative;
+  }
+
+  .video-container.is-empty {
+    background: var(--empty-bg, radial-gradient(circle at 50% 38%, #1c1612 0%, #0e0c0a 68%));
   }
 
   .video-element {
@@ -437,7 +444,7 @@
 
   .progress-fill {
     height: 100%;
-    background: linear-gradient(90deg, #e94560 0%, #f06292 100%);
+    background: linear-gradient(90deg, var(--accent, #ff6b1a) 0%, var(--amber, #f5a623) 100%);
     transition: width 0.3s ease;
   }
 
@@ -465,7 +472,7 @@
   .playback-error-title {
     font-size: 1.2rem;
     font-weight: 600;
-    color: var(--accent, #e94560);
+    color: var(--accent-text, #ff6b1a);
     margin: auto 0 0.5rem;
     flex-shrink: 0;
   }
@@ -481,18 +488,20 @@
 
   .retry-button {
     padding: 0.5rem 1.5rem;
-    background: var(--accent, #e94560);
-    color: #fff;
+    background: var(--accent, #ff6b1a);
+    color: var(--accent-ink, #120b06);
     border: none;
     border-radius: 4px;
+    font-family: inherit;
     font-size: 0.95rem;
+    font-weight: 700;
     cursor: pointer;
     flex-shrink: 0;
     margin-bottom: auto;
   }
 
   .retry-button:hover:not(:disabled) {
-    filter: brightness(1.1);
+    background: var(--accent-hover, #ff8138);
   }
 
   .retry-button:disabled {
@@ -502,25 +511,112 @@
 
   .placeholder {
     text-align: center;
-    color: #666;
+    color: var(--text-secondary, #cbbfb0);
     max-height: 100%;
-    padding: 1rem;
+    max-width: 34rem;
+    padding: clamp(1rem, 4vw, 2rem);
     overflow-y: auto;
     box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
   }
 
-  .placeholder svg {
-    margin-bottom: 1rem;
-    opacity: 0.5;
+  .brand-logo {
+    width: clamp(72px, 14vh, 112px);
+    height: auto;
+    margin-bottom: 1.1rem;
+    flex-shrink: 0;
   }
 
-  .placeholder p {
-    margin: 0.5rem 0;
+  .brand-name {
+    margin: 0;
+    font-family: 'Arial Narrow', 'Roboto Condensed', 'Helvetica Neue', Arial, sans-serif;
+    font-size: clamp(2rem, 5vw, 2.75rem);
+    font-weight: 800;
+    line-height: 0.95;
+    letter-spacing: -0.02em;
+    color: var(--text-primary, #f5efe6);
+  }
+
+  .brand-tagline {
+    margin: 0.6rem 0 0;
+    max-width: 22rem;
+    font-size: clamp(0.95rem, 1.4vw, 1.0625rem);
+    line-height: 1.5;
+    color: var(--text-secondary, #cbbfb0);
+  }
+
+  .empty-status {
+    margin: 1rem 0 0;
+    font-size: 0.75rem;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--text-secondary, #cbbfb0);
+  }
+
+  .empty-cue {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    margin-top: 1.25rem;
+    padding: 0.6rem 1rem;
+    background: var(--bg-secondary, #171411);
+    border: 1px solid var(--border-control, #756352);
+    border-radius: 0.75rem;
+  }
+
+  .keycap {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 2.5rem;
+    height: 2.5rem;
+    padding: 0 0.5rem;
+    box-sizing: border-box;
+    background: var(--bg-tertiary, #211c17);
+    color: var(--text-primary, #f5efe6);
+    border: 1px solid var(--border-control, #756352);
+    border-bottom-width: 3px;
+    border-radius: 0.375rem;
+    font-family: inherit;
+    font-size: 1.25rem;
+    font-weight: 800;
+    line-height: 1;
+    font-variant-numeric: normal;
   }
 
   .hint {
-    font-size: 0.875rem;
-    opacity: 0.7;
+    margin: 0;
+    font-size: 0.9375rem;
+    line-height: 1.35;
+    color: var(--text-secondary, #cbbfb0);
+    text-align: left;
+  }
+
+  @media (max-height: 620px) {
+    .placeholder {
+      padding: 0.75rem 1.25rem;
+    }
+
+    .brand-logo {
+      width: 72px;
+      margin-bottom: 0.75rem;
+    }
+
+    .brand-name {
+      font-size: 2.125rem;
+    }
+
+    .empty-status {
+      margin-top: 0.75rem;
+    }
+
+    .empty-cue {
+      margin-top: 1rem;
+    }
   }
 
   .play-button {
@@ -547,7 +643,7 @@
   }
 
   button:focus-visible {
-    outline: 2px solid var(--accent, #e94560);
+    outline: 2px solid var(--ring, #ffd166);
     outline-offset: 2px;
   }
 

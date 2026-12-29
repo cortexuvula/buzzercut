@@ -373,7 +373,7 @@
           Reset to Defaults
         </button>
         <button type="button" onclick={requestCancel} disabled={isSaving}>Cancel</button>
-        <button type="button" onclick={save} disabled={isSaving}>
+        <button type="button" class="btn-primary" onclick={save} disabled={isSaving}>
           {isSaving ? 'Saving...' : 'Save'}
         </button>
       </div>
@@ -427,6 +427,8 @@
 
   .modal {
     background: var(--bg-primary);
+    color: var(--text-primary);
+    border: 1px solid var(--border);
     padding: clamp(1rem, 4vw, 2rem);
     border-radius: 8px;
     width: 32rem;
@@ -445,7 +447,7 @@
   h2 {
     margin-top: 0;
     margin-bottom: 1.5rem;
-    color: var(--accent);
+    color: var(--accent-text);
   }
 
   .field {
@@ -463,19 +465,25 @@
     padding: 0.5rem;
     background: var(--bg-secondary);
     color: var(--text-primary);
-    border: 1px solid var(--border);
-    border-radius: 4px;
+    border: 1px solid var(--border-control);
+    border-radius: 6px;
+    font-family: inherit;
     font-size: 1rem;
     box-sizing: border-box;
   }
 
+  input::placeholder {
+    color: var(--text-secondary);
+    opacity: 1;
+  }
+
   input.error {
-    border-color: var(--accent);
+    border-color: var(--accent-border);
   }
 
   .error-text {
     display: block;
-    color: var(--accent);
+    color: var(--accent-text);
     font-size: 0.85rem;
     margin-top: 0.25rem;
   }
@@ -485,7 +493,7 @@
     padding: 0.75rem 1rem;
     background: var(--danger);
     color: var(--danger-text);
-    border-radius: 4px;
+    border-radius: 6px;
     font-size: 0.9rem;
     word-break: break-word;
   }
@@ -512,21 +520,30 @@
   }
 
   button {
-    padding: 0.5rem 1.5rem;
-    background: var(--bg-secondary);
+    padding: 0.55rem 1.5rem;
+    background: var(--bg-tertiary);
     color: var(--text-primary);
-    border: none;
-    border-radius: 4px;
+    border: 1px solid var(--border-control);
+    border-radius: 6px;
     cursor: pointer;
-    font-size: 1rem;
+    font-family: inherit;
+    font-size: 0.95rem;
+    font-weight: 600;
+    min-height: 2.5rem;
+    box-sizing: border-box;
   }
 
   button:hover:not(:disabled) {
-    background: var(--bg-tertiary);
+    background: var(--bg-hover);
+    border-color: var(--accent-text);
+  }
+
+  button:active:not(:disabled) {
+    transform: translateY(1px);
   }
 
   button:focus-visible, input:focus-visible, select:focus-visible {
-    outline: 2px solid var(--accent);
+    outline: 2px solid var(--ring);
     outline-offset: 2px;
   }
 
@@ -546,27 +563,52 @@
   }
 
   .btn-secondary {
-    padding: 0.5rem 1rem;
+    padding: 0.55rem 1rem;
     background: var(--bg-tertiary);
     color: var(--text-primary);
-    border: none;
-    border-radius: 4px;
+    border: 1px solid var(--border-control);
+    border-radius: 6px;
     cursor: pointer;
-    font-size: 1rem;
+    font-family: inherit;
+    font-size: 0.95rem;
+    font-weight: 600;
+    min-height: 2.5rem;
     white-space: nowrap;
+    box-sizing: border-box;
   }
 
   .btn-secondary:hover:not(:disabled) {
-    background: var(--bg-secondary);
+    background: var(--bg-hover);
+    border-color: var(--accent-text);
+  }
+
+  .btn-primary {
+    background: var(--accent);
+    color: var(--accent-ink);
+    border-color: var(--accent);
+    font-weight: 800;
+  }
+
+  .btn-primary:hover:not(:disabled) {
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
+  }
+
+  .btn-primary:active:not(:disabled) {
+    background: var(--accent-active);
+    border-color: var(--accent-active);
   }
 
   .btn-danger {
     background: var(--danger);
     color: var(--danger-text);
+    border-color: transparent;
   }
 
   .btn-danger:hover:not(:disabled) {
-    filter: brightness(1.1);
+    background: var(--danger);
+    border-color: var(--danger-text);
+    filter: brightness(1.08);
   }
 
   .confirm-overlay {
@@ -583,7 +625,7 @@
 
   .confirm-card {
     background: var(--bg-primary);
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-control);
     border-radius: 8px;
     padding: clamp(1rem, 4vw, 2rem);
     max-width: 360px;

@@ -265,7 +265,7 @@
     </div>
 
     <div class="controls">
-      <button type="button" onclick={openVideo} disabled={isOpening || isClipping}>
+      <button type="button" class="primary" onclick={openVideo} disabled={isOpening || isClipping}>
         {isOpening ? 'Opening...' : 'Open (O)'}
       </button>
       <button type="button" onclick={saveClip} disabled={!videoPath || isOpening || isClipping}>
@@ -345,6 +345,11 @@
     padding: 0;
     overflow: hidden;
     height: 100vh;
+    font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  }
+
+  :global(button), :global(input), :global(select), :global(textarea) {
+    font-family: inherit;
   }
 
   :global(#app-root) {
@@ -353,29 +358,55 @@
 
   /* Dark theme (default) */
   .main-layout[data-theme="dark"], .main-layout:not([data-theme]) {
-    --bg-primary: #1a1a2e;
-    --bg-secondary: #16213e;
-    --bg-tertiary: #0f3460;
-    --text-primary: #e0e0e0;
-    --text-secondary: #888;
-    --accent: #e94560;
-    --border: #0f3460;
-    --danger: #9b2226;
-    --danger-text: #fec89a;
+    --bg-primary: #0e0c0a;
+    --bg-secondary: #171411;
+    --bg-tertiary: #211c17;
+    --bg-hover: #2a241e;
+    --text-primary: #f5efe6;
+    --text-secondary: #cbbfb0;
+    --accent: #ff6b1a;
+    --accent-hover: #ff8138;
+    --accent-active: #e85a0c;
+    --accent-text: #ff6b1a;
+    --accent-border: #ff6b1a;
+    --selected-border: #f5a623;
+    --accent-ink: #120b06;
+    --amber: #f5a623;
+    --border: #332b24;
+    --border-control: #756352;
+    --ring: #ffd166;
+    --danger: #3b1515;
+    --danger-text: #fecaca;
+    --success: #0f291e;
+    --success-text: #d1fae5;
+    --empty-bg: radial-gradient(circle at 50% 38%, #1c1612 0%, #0e0c0a 68%);
     color-scheme: dark;
   }
 
   /* Light theme */
   .main-layout[data-theme="light"] {
-    --bg-primary: #f5f5f5;
-    --bg-secondary: #e8e8e8;
-    --bg-tertiary: #d0d0d0;
-    --text-primary: #1a1a1a;
-    --text-secondary: #666;
-    --accent: #d63447;
-    --border: #c0c0c0;
-    --danger: #ae2012;
-    --danger-text: #fec89a;
+    --bg-primary: #f7f2ea;
+    --bg-secondary: #efe7da;
+    --bg-tertiary: #e2d7c6;
+    --bg-hover: #d8cbb8;
+    --text-primary: #16120e;
+    --text-secondary: #5a4e42;
+    --accent: #ff6b1a;
+    --accent-hover: #ff8138;
+    --accent-active: #e85a0c;
+    --accent-text: #a63c07;
+    --accent-border: #c2410c;
+    --selected-border: #a63c07;
+    --accent-ink: #120b06;
+    --amber: #f5a623;
+    --border: #c9bca9;
+    --border-control: #8a7863;
+    --ring: #120b06;
+    --danger: #f7d6d6;
+    --danger-text: #7f1d1d;
+    --success: #dcfce7;
+    --success-text: #14532d;
+    --empty-bg: radial-gradient(circle at 50% 38%, #fbf8f3 0%, #efe7da 70%);
     color-scheme: light;
   }
 
@@ -392,6 +423,11 @@
     box-sizing: border-box;
     transition: background 0.3s ease;
     background: var(--bg-primary);
+  }
+
+  .main-layout ::selection {
+    background: var(--accent);
+    color: var(--accent-ink);
   }
 
   .video-section {
@@ -421,21 +457,47 @@
   }
 
   button {
-    padding: 0.5rem 1rem;
-    background: var(--bg-secondary);
+    padding: 0.55rem 1rem;
+    background: var(--bg-tertiary);
     color: var(--text-primary);
-    border: none;
-    border-radius: 4px;
+    border: 1px solid var(--border-control);
+    border-radius: 6px;
     cursor: pointer;
-    font-size: 1rem;
+    font-family: inherit;
+    font-size: 0.95rem;
+    font-weight: 600;
+    min-height: 2.5rem;
+    box-sizing: border-box;
   }
 
   button:hover:not(:disabled) {
-    background: var(--bg-tertiary);
+    background: var(--bg-hover);
+    border-color: var(--accent-text);
+  }
+
+  button:active:not(:disabled) {
+    transform: translateY(1px);
+  }
+
+  button.primary {
+    background: var(--accent);
+    color: var(--accent-ink);
+    border-color: var(--accent);
+    font-weight: 800;
+  }
+
+  button.primary:hover:not(:disabled) {
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
+  }
+
+  button.primary:active:not(:disabled) {
+    background: var(--accent-active);
+    border-color: var(--accent-active);
   }
 
   button:focus-visible {
-    outline: 2px solid var(--accent);
+    outline: 2px solid var(--ring);
     outline-offset: 2px;
   }
 
@@ -446,7 +508,8 @@
 
   .status {
     color: var(--text-secondary);
-    font-size: 0.9rem;
+    font-size: 0.85rem;
+    font-variant-numeric: tabular-nums;
     flex-shrink: 0;
     overflow-wrap: anywhere;
   }
@@ -455,8 +518,9 @@
     display: flex;
     flex-direction: column;
     background: var(--bg-secondary);
+    border: 1px solid var(--border);
     padding: 1rem;
-    border-radius: 4px;
+    border-radius: 8px;
     overflow: hidden;
     min-width: 0;
     min-height: 0;
@@ -465,7 +529,7 @@
   .clips-section h2 {
     flex-shrink: 0;
     margin: 0 0 1rem;
-    color: var(--accent);
+    color: var(--accent-text);
   }
 
   .clips-section .placeholder {
@@ -488,8 +552,16 @@
     padding: 0.5rem;
     margin-bottom: 0.5rem;
     background: var(--bg-primary);
-    border-radius: 4px;
-    border-left: 3px solid var(--accent);
+    border-radius: 6px;
+    border-left: 3px solid var(--accent-border);
+    transition: background 0.15s ease, border-color 0.15s ease;
+  }
+
+  .clip-item:hover,
+  .clip-item:focus-within {
+    background: var(--bg-tertiary);
+    border-left-color: var(--selected-border);
+    box-shadow: inset 0 0 0 1px var(--border-control);
   }
 
   .clip-info {
@@ -504,7 +576,7 @@
     padding: 0;
     margin-left: 0.5rem;
     background: transparent;
-    color: #888;
+    color: var(--text-secondary);
     font-size: 1.2rem;
     line-height: 1;
     border: none;
@@ -522,12 +594,14 @@
 
   .clip-name {
     font-size: 0.85rem;
+    color: var(--text-primary);
     word-break: break-all;
   }
 
   .clip-time {
     font-size: 0.8rem;
     color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
     margin-top: 0.25rem;
     overflow-wrap: anywhere;
   }
@@ -545,18 +619,19 @@
     pointer-events: none;
     border-radius: 6px;
     font-size: 0.9rem;
+    font-weight: 600;
     z-index: 10050;
     animation: fadeIn 0.2s ease-out;
   }
 
   .toast-success {
-    background: #2d6a4f;
-    color: #d8f3dc;
+    background: var(--success);
+    color: var(--success-text);
   }
 
   .toast-error {
-    background: #9b2226;
-    color: #fec89a;
+    background: var(--danger);
+    color: var(--danger-text);
   }
 
   @media (max-width: 48rem) {
