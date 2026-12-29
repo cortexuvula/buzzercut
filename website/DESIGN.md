@@ -27,7 +27,7 @@ colors:
 typography:
   font-display: "'Barlow Condensed', 'Arial Narrow', 'Roboto Condensed', sans-serif"
   font-body: "'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
-  display-hero: "clamp(2.25rem, 12.9cqw, 4.95rem) / 0.95 / 800 / -0.02em"
+  display-hero: "clamp(2.25rem, calc((min(100vw, 76rem) - 2 * clamp(1rem, 4vw, 2.5rem) - clamp(1.75rem, 3.5vw, 3rem)) * 5 / 12 * 0.129), 4.95rem) / 0.95 / 800 / -0.02em"
   heading-1: "clamp(2.25rem, 4.4vw, 3.4rem) / 1.0 / 800 / -0.015em"
   heading-2: "clamp(1.65rem, 2.8vw, 2.25rem) / 1.06 / 700 / -0.01em"
   heading-3: "1.3rem / 1.18 / 700 / -0.005em"
@@ -148,6 +148,7 @@ Minimum body size is `16px` (`1rem`); captions and metadata never drop below `13
 
 - **Base spacing unit:** `0.25rem` (`4px`), stepped through the declared `spacing:` scale (`4px`, `8px`, `16px`, `24px`, `36px`, `56px`, `84px`, fluid section rhythm `64px–108px`).
 - **Container & Grid:** Max content container `76rem` (`1216px`) with `clamp(1rem, 4vw, 2.5rem)` horizontal gutters, verified down to `320px` narrow mobile without horizontal overflow.
+- **Hero display sizing:** The `h1` size is computed from the viewport with the hero grid geometry — `clamp(2.25rem, calc((min(100vw, 76rem) - 2 * clamp(1rem, 4vw, 2.5rem) - clamp(1.75rem, 3.5vw, 3rem)) * 5 / 12 * 0.129), 4.95rem)` on the desktop `5fr`/`7fr` grid, and `clamp(2.25rem, calc((min(100vw, 76rem) - 2 * clamp(1rem, 4vw, 2.5rem)) * 0.129), 4.95rem)` at `<= 68rem` where the hero is a single full-width column. Do not size the hero title with container-query units (`cqw`): Firefox can resolve `cqw` against the viewport before the grid item's inline size settles, painting a transient `4.95rem` tall title whose later reflow slides anchor targets under the sticky header after fonts load.
 - **Scroll ownership:** `document.scrollingElement` owns vertical page scroll (`scroll-padding-top: 5.25rem` for sticky top bar clearance). Only `<pre>` code blocks own horizontal overflow (`overflow-x: auto`) when narrow viewports wrap long filenames.
 - **Asymmetric Rhythm (No 3-Equal-Card Boilerplate):**
   1. **Sticky Broadcast Header:** Brand mark + wordmark, section anchors (`#features`, `#whats-new`, `#shortcuts`, `#platforms`), GitHub link, and compact primary Download CTA.

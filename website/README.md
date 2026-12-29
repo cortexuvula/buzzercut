@@ -8,7 +8,7 @@ Static product website, master brand mark, and legacy-domain redirect bundle for
 - `public/` — **Complete deployment unit** for `https://buzzercut.me/` (deploy `website/public` directly to Cloudflare Pages with no build step required):
   - `index.html` — Product landing page with preserved section anchors (`#features`, `#whats-new`, `#shortcuts`, `#platforms`, `#install`, `#tab-linux`, `#tab-desktop`, `#tab-source`), interactive ±5s court-side workflow illustration, and v0.7.0 OS download links.
   - `404.html` — Branded `noindex` not-found page.
-  - `styles.css` — Self-contained stylesheet using locally served fonts and `DESIGN.md` tokens.
+  - `styles.css` — Self-contained stylesheet using locally served fonts and `DESIGN.md` tokens. Whenever the CSS changes, increment the `v` query parameter in `/styles.css?v=2` in both `public/index.html` and `public/404.html` to prevent browsers from reusing a stale cached layout.
   - `app.js` — Progressive enhancement for the interactive ±5s replay illustration, WAI-ARIA install tabs, and command copy buttons. All links, anchors, and install commands work without JavaScript.
   - `favicon.svg` — Self-contained square vector master mark (`512x512`, no external refs, no embedded fonts/text). Serves as both the browser SVG favicon and the master source for generating native Tauri desktop app icons (`src-tauri/icons/*`).
   - `favicon.ico` — Multi-size (`16x16`, `32x32`, `48x48`) rasterized icon.
