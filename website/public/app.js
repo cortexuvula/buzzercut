@@ -454,11 +454,32 @@
   }
 
   if (tabs.length > 0 && panels.length > 0) {
-    // Preserve installation bookmarks from the previous site.
+    // Preserve installation bookmarks from the previous site. The canonical
+    // #tab-* targets are visible panel titles so they work without JavaScript.
+    function tabFromHash() {
+      let id = '';
+      try {
+        id = decodeURIComponent(window.location.hash.slice(1));
+      } catch {
+        return null;
+      }
+      if (!id) return null;
+      const direct = tabs.find((tab) => tab.dataset.tabHash === id || tab.id === id);
+      if (direct) return direct;
+      const hashTarget = document.getElementById(id);
+      const hashPanel = hashTarget?.closest('.install-panel');
+      return hashPanel
+        ? tabs.find((tab) => tab.dataset.tabTarget === hashPanel.id) || null
+        : null;
+    }
+
     function selectFromHash(initial = false) {
-      const linked = tabs.find(tab => `#${tab.id}` === window.location.hash);
+      const linked = tabFromHash();
       if (linked || initial) activateTab(linked || tabs[0], false);
-      if (linked) document.getElementById('install')?.scrollIntoView();
+      if (linked) {
+        const target = document.getElementById(linked.dataset.tabHash || linked.dataset.tabTarget);
+        target?.scrollIntoView();
+      }
     }
     selectFromHash(true);
     window.addEventListener('hashchange', () => selectFromHash());

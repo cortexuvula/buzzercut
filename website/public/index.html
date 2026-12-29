@@ -638,16 +638,16 @@
             </div>
 
             <div class="install-tablist js-only" role="tablist" aria-label="Installation methods">
-              <button type="button" class="install-tab" role="tab" id="tab-linux" aria-controls="panel-linux" aria-selected="true" data-tab-target="panel-linux">Linux CLI</button>
-              <button type="button" class="install-tab" role="tab" id="tab-desktop" aria-controls="panel-desktop" aria-selected="false" tabindex="-1" data-tab-target="panel-desktop">macOS &amp; Windows</button>
-              <button type="button" class="install-tab" role="tab" id="tab-source" aria-controls="panel-source" aria-selected="false" tabindex="-1" data-tab-target="panel-source">Build From Source</button>
+              <button type="button" class="install-tab" role="tab" id="tab-control-linux" aria-controls="panel-linux" aria-selected="true" data-tab-target="panel-linux" data-tab-hash="tab-linux">Linux CLI</button>
+              <button type="button" class="install-tab" role="tab" id="tab-control-desktop" aria-controls="panel-desktop" aria-selected="false" tabindex="-1" data-tab-target="panel-desktop" data-tab-hash="tab-desktop">macOS &amp; Windows</button>
+              <button type="button" class="install-tab" role="tab" id="tab-control-source" aria-controls="panel-source" aria-selected="false" tabindex="-1" data-tab-target="panel-source" data-tab-hash="tab-source">Build From Source</button>
             </div>
           </div>
 
           <div class="install-panels">
-            <div class="install-panel panel-card" id="panel-linux" role="tabpanel" aria-labelledby="tab-linux">
+            <div class="install-panel panel-card" id="panel-linux" role="tabpanel" aria-labelledby="tab-control-linux">
               <div class="panel-bar">
-                <p class="panel-label">Linux — AppImage, Debian/Ubuntu, or Fedora</p>
+                <p class="panel-label" id="tab-linux">Linux — AppImage, Debian/Ubuntu, or Fedora</p>
                 <button type="button" class="text-btn js-only" data-copy-from="code-linux">Copy commands</button>
               </div>
               <pre class="code-pre" tabindex="0"><code id="code-linux"><span class="code-comment"># Option 1: Portable AppImage (includes FFmpeg + GStreamer playback plugins)</span>
@@ -664,9 +664,9 @@ sudo dnf install ./BuzzerCut-0.7.0-1.x86_64.rpm</code></pre>
               </p>
             </div>
 
-            <div class="install-panel panel-card" id="panel-desktop" role="tabpanel" aria-labelledby="tab-desktop">
+            <div class="install-panel panel-card" id="panel-desktop" role="tabpanel" aria-labelledby="tab-control-desktop">
               <div class="panel-bar">
-                <p class="panel-label">macOS &amp; Windows — Native Installers</p>
+                <p class="panel-label" id="tab-desktop">macOS &amp; Windows — Native Installers</p>
               </div>
               <pre class="code-pre" tabindex="0"><code><span class="code-comment"># macOS (Universal: Apple silicon &amp; Intel)</span>
 1. Download BuzzerCut_0.7.0_universal.dmg
@@ -680,9 +680,9 @@ sudo dnf install ./BuzzerCut-0.7.0-1.x86_64.rpm</code></pre>
               </p>
             </div>
 
-            <div class="install-panel panel-card" id="panel-source" role="tabpanel" aria-labelledby="tab-source">
+            <div class="install-panel panel-card" id="panel-source" role="tabpanel" aria-labelledby="tab-control-source">
               <div class="panel-bar">
-                <p class="panel-label">Build from source · Stable Rust and Node.js 24</p>
+                <p class="panel-label" id="tab-source">Build from source · Stable Rust and Node.js 24</p>
                 <button type="button" class="text-btn js-only" data-copy-from="code-source">Copy commands</button>
               </div>
               <pre class="code-pre" tabindex="0"><code id="code-source">git clone https://github.com/cortexuvula/buzzercut.git
