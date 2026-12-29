@@ -1,6 +1,10 @@
+<img src="static/logo.svg" alt="" width="88" height="88">
+
 # BuzzerCut
 
 Watch the game. Keep the moments.
+
+[Download BuzzerCut](https://buzzercut.me/#platforms) · [Latest release](https://github.com/cortexuvula/buzzercut/releases/latest)
 
 [BuzzerCut](https://buzzercut.me/) saves sports highlights while you watch a recording on macOS, Windows or Linux. [Source code](https://github.com/cortexuvula/buzzercut)
 

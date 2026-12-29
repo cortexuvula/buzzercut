@@ -1,0 +1,763 @@
+<!DOCTYPE html>
+<html lang="en" class="no-js">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BuzzerCut — Watch the game. Keep the moments.</title>
+  <meta name="description" content="Open a game recording, tap C when the shot drops, and save the setup, shot, and bench reaction. Free, MIT-licensed desktop highlight clipper for macOS, Linux, and Windows.">
+  <link rel="canonical" href="https://buzzercut.me/">
+  <meta name="theme-color" content="#0E0C0A">
+
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="BuzzerCut">
+  <meta property="og:title" content="BuzzerCut — Watch the game. Keep the moments.">
+  <meta property="og:description" content="Open a game recording, tap C when the shot drops, and save the setup, shot, and bench reaction locally. Free MIT desktop app for macOS, Linux, and Windows.">
+  <meta property="og:url" content="https://buzzercut.me/">
+  <meta property="og:image" content="https://buzzercut.me/og-image.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="BuzzerCut: Watch the game. Keep the moments. Court-side basketball shot illustration with interactive ±5s highlight timeline.">
+
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="BuzzerCut — Watch the game. Keep the moments.">
+  <meta name="twitter:description" content="Open a game recording, tap C when the shot drops, and save the setup, shot, and bench reaction locally. Free &amp; open source.">
+  <meta name="twitter:image" content="https://buzzercut.me/og-image.png">
+
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="/favicon.ico" sizes="48x48">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+
+  <link rel="preload" href="/fonts/barlow-condensed-latin-800-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/barlow-condensed-latin-800-italic.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/plus-jakarta-sans-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/styles.css">
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "BuzzerCut",
+    "description": "Free, open-source desktop video highlight extractor for athletes, parents, and coaches. Open a game recording, press C when a play happens, and save local clips with configurable pre and post buffers.",
+    "applicationCategory": "MultimediaApplication",
+    "operatingSystem": "macOS, Linux, Windows",
+    "softwareVersion": "0.7.0",
+    "license": "https://opensource.org/licenses/MIT",
+    "url": "https://buzzercut.me/",
+    "downloadUrl": "https://github.com/cortexuvula/buzzercut/releases/tag/v0.7.0",
+    "codeRepository": "https://github.com/cortexuvula/buzzercut",
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "USD"
+    }
+  }
+  </script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a href="/" class="brand" aria-label="BuzzerCut home">
+        <img src="/favicon.svg" width="34" height="34" class="brand-mark" alt="">
+        <span class="brand-wordmark">BuzzerCut</span>
+      </a>
+
+      <nav class="primary-nav" aria-label="Primary">
+        <ul class="nav-list">
+          <li><a href="#features">Features</a></li>
+          <li><a href="#whats-new">Updates</a></li>
+          <li><a href="#shortcuts">Shortcuts</a></li>
+          <li><a href="https://github.com/cortexuvula/buzzercut" rel="noopener">GitHub</a></li>
+        </ul>
+      </nav>
+
+      <div class="header-actions">
+        <a href="#platforms" class="btn btn-primary btn-nav">Download v0.7.0</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <section class="hero" aria-labelledby="hero-heading">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <a href="https://github.com/cortexuvula/buzzercut/releases/tag/v0.7.0" class="release-pill" rel="noopener">
+            <span class="release-dot" aria-hidden="true"></span>
+            Free &amp; open source &middot; v0.7.0
+          </a>
+
+          <h1 id="hero-heading">Watch the game. <em>Keep the moments.</em></h1>
+
+          <p class="hero-lead">
+            Watching a game recording? Press <kbd>C</kbd> when the shot drops. BuzzerCut saves the pass, the shot and the bench reaction in one clip.
+          </p>
+
+          <div class="hero-cta-row">
+            <a href="#platforms" class="btn btn-primary btn-lg">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="7 10 12 15 17 10"/>
+                <line x1="12" y1="15" x2="12" y2="3"/>
+              </svg>
+              Download BuzzerCut
+            </a>
+            <a href="https://github.com/cortexuvula/buzzercut" class="btn btn-secondary btn-lg" rel="noopener">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M12 0C5.37 0 0 5.37 0 12c0 5.3 3.44 9.8 8.21 11.39.6.11.79-.26.79-.58v-2.23c-3.34.73-4.03-1.42-4.03-1.42-.55-1.39-1.33-1.76-1.33-1.76-1.09-.74.08-.73.08-.73 1.21.08 1.84 1.24 1.84 1.24 1.07 1.83 2.81 1.3 3.49 1 .11-.78.42-1.31.76-1.6-2.67-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.12-.3-.54-1.52.12-3.18 0 0 1.01-.32 3.3 1.23.96-.27 1.98-.4 3-.4 1.02 0 2.05.13 3.01.4 2.29-1.55 3.3-1.23 3.3-1.23.65 1.66.24 2.88.12 3.18.77.84 1.23 1.91 1.23 3.22 0 4.61-2.81 5.62-5.48 5.92.43.37.82 1.1.82 2.22v3.29c0 .32.19.69.8.58C20.56 21.8 24 17.3 24 12c0-6.63-5.37-12-12-12z"/>
+              </svg>
+              GitHub
+            </a>
+          </div>
+
+          <div class="os-quick-strip" aria-label="Direct operating system downloads">
+            <a class="os-chip" href="https://github.com/cortexuvula/buzzercut/releases/download/v0.7.0/BuzzerCut_0.7.0_universal.dmg" rel="noopener">macOS<span class="os-ext">&nbsp;(.dmg)</span></a>
+            <a class="os-chip" href="https://github.com/cortexuvula/buzzercut/releases/download/v0.7.0/BuzzerCut_0.7.0_amd64.AppImage" rel="noopener">Linux<span class="os-ext">&nbsp;(AppImage)</span></a>
+            <a class="os-chip" href="https://github.com/cortexuvula/buzzercut/releases/download/v0.7.0/BuzzerCut_0.7.0_x64-setup.exe" rel="noopener">Windows<span class="os-ext">&nbsp;(.exe)</span></a>
+          </div>
+
+          <ul class="hero-facts" aria-label="Key product facts">
+            <li>
+              <span class="fact-kicker">5s + 5s</span>
+              <span class="fact-desc">Before and after the play</span>
+            </li>
+            <li>
+              <span class="fact-kicker">On device</span>
+              <span class="fact-desc">No account, no uploads</span>
+            </li>
+            <li>
+              <span class="fact-kicker">Desktop</span>
+              <span class="fact-desc">Mac, Windows, Linux</span>
+            </li>
+          </ul>
+        </div>
+
+        <div class="hero-stage">
+          <div class="replay-desk" id="replay-desk" role="region" aria-labelledby="desk-label">
+            <div class="desk-topbar">
+              <span class="desk-badge" id="desk-label">Try a sample play</span>
+              <span class="desk-file">Game film &middot; <span id="demo-clock">00:42.5</span> / 01:30.0</span>
+            </div>
+
+            <div class="desk-canvas-wrap">
+              <svg
+                class="court-illustration"
+                id="demo-svg"
+                viewBox="0 0 640 320"
+                fill="none"
+                role="img"
+                aria-label="Illustrated basketball sequence showing a wing pass setup at 37.5 seconds, corner three-pointer dropping through the net at 42.5 seconds, celebrating teammates on the bench at 47.5 seconds, and a highlighted plus-or-minus 5 second clip window."
+                data-phase="make"
+              >
+                <defs>
+                  <radialGradient id="arenaSpot" cx="0.74" cy="0.22" r="0.65">
+                    <stop offset="0%" stop-color="#FF6B1A" stop-opacity="0.28"/>
+                    <stop offset="48%" stop-color="#F5A623" stop-opacity="0.09"/>
+                    <stop offset="100%" stop-color="#100C09" stop-opacity="0"/>
+                  </radialGradient>
+                  <linearGradient id="hardwood" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="#1D1610"/>
+                    <stop offset="100%" stop-color="#120D0A"/>
+                  </linearGradient>
+                  <linearGradient id="shotArc" x1="0" y1="1" x2="1" y2="0">
+                    <stop offset="0%" stop-color="#F5A623" stop-opacity="0.28"/>
+                    <stop offset="52%" stop-color="#F5A623"/>
+                    <stop offset="100%" stop-color="#FF6B1A"/>
+                  </linearGradient>
+                </defs>
+
+                <rect width="640" height="320" fill="#100C09"/>
+                <rect width="640" height="252" fill="url(#arenaSpot)"/>
+
+                <!-- Capture flash border inside artwork -->
+                <rect class="capture-flash" x="6" y="6" width="628" height="240" rx="8" fill="none" stroke="#FFD166" stroke-width="4"/>
+
+                <!-- Court Hardwood & Painted Key -->
+                <polygon points="0,198 640,198 640,252 0,252" fill="url(#hardwood)"/>
+                <line x1="0" y1="198" x2="640" y2="198" stroke="#3B2E23" stroke-width="2"/>
+                <polygon points="416,198 640,198 640,242 368,242" fill="#261B13" stroke="#4D3B2C" stroke-width="2"/>
+                <path d="M214 252 Q268 184 640 180" stroke="#5C4634" stroke-width="2.5" fill="none"/>
+
+                <!-- PHASE 1: Pass Setup (-5.0s / 37.5s) -->
+                <g class="phase-group phase-setup">
+                  <ellipse cx="66" cy="232" rx="22" ry="5" fill="#080605"/>
+                  <circle cx="64" cy="126" r="10" fill="#D5C7B6"/>
+                  <path d="M52 140 C57 136, 71 136, 77 140 L98 144 C103 145, 103 152, 97 152 L76 151 L74 182 L86 212 L79 230 H71 L64 188 L54 230 H46 L55 182 L52 148 Z" fill="#D5C7B6"/>
+                  <line x1="106" y1="144" x2="174" y2="116" stroke="#F5A623" stroke-width="3" stroke-dasharray="6 6" stroke-linecap="round"/>
+                  <polygon points="178,114 167,114 171,123" fill="#F5A623"/>
+                  <rect x="24" y="20" width="134" height="25" rx="5" fill="#1B1612" stroke="#756352"/>
+                  <text x="91" y="37" text-anchor="middle" fill="#EDE6DA" font-family="Plus Jakarta Sans, sans-serif" font-size="11.5" font-weight="700">-5s &middot; PASS SETUP</text>
+                </g>
+
+                <!-- PHASE 2: Corner Shooter + Closing Defender (42.5s) -->
+                <g class="phase-group phase-make">
+                  <ellipse cx="196" cy="232" rx="28" ry="6" fill="#080605"/>
+                  <g fill="#6B5A4B" opacity="0.88">
+                    <circle cx="256" cy="116" r="10"/>
+                    <path d="M246 130 L226 90 C224 85, 230 82, 233 87 L253 125 L264 130 L268 168 L278 214 H269 L259 176 L247 214 H238 L248 168 Z"/>
+                  </g>
+                  <circle cx="196" cy="84" r="12" fill="#F5EFE6"/>
+                  <path d="M182 100 C186 96, 204 95, 210 99 L234 67 C237 63, 243 66, 240 72 L215 110 L212 148 L225 180 L217 208 C216 213, 208 212, 209 206 L213 181 L199 155 L190 182 L178 207 C175 212, 168 209, 170 203 L181 178 L186 144 L183 114 L169 129 C165 133, 160 128, 164 123 Z" fill="#F5EFE6"/>
+                  <path d="M188 109 H208 L206 138 H189 Z" fill="#FF6B1A"/>
+                  <path d="M244 66 Q372 -10 502 90" fill="none" stroke="url(#shotArc)" stroke-width="4.5" stroke-dasharray="9 7" stroke-linecap="round"/>
+                  <rect x="216" y="20" width="156" height="25" rx="5" fill="#211C17" stroke="#FF6B1A"/>
+                  <text x="294" y="37" text-anchor="middle" fill="#F5EFE6" font-family="Plus Jakarta Sans, sans-serif" font-size="11.5" font-weight="700">TAP C &middot; SHOT DROPS</text>
+                </g>
+
+                <!-- PHASE 3: Bench Celebration (+5.0s / 47.5s) -->
+                <g class="phase-group phase-reaction">
+                  <rect x="304" y="188" width="108" height="7" rx="3" fill="#3B2E23"/>
+                  <line x1="318" y1="195" x2="318" y2="208" stroke="#3B2E23" stroke-width="4"/>
+                  <line x1="398" y1="195" x2="398" y2="208" stroke="#3B2E23" stroke-width="4"/>
+                  <g fill="#E5D8C7">
+                    <circle cx="336" cy="140" r="8.5"/>
+                    <path d="M325 152 L313 126 A3.5 3.5 0 0 1 319 123 L330 147 H342 L353 123 A3.5 3.5 0 0 1 359 126 L347 152 L345 180 L351 204 H343 L338 182 H334 L329 204 H321 L327 180 Z"/>
+                  </g>
+                  <g fill="#F5A623">
+                    <circle cx="378" cy="144" r="8"/>
+                    <path d="M368 156 L360 172 L365 175 L371 162 V182 L366 204 H374 L378 184 L383 204 H391 L386 181 L387 155 L398 130 A3.5 3.5 0 0 0 392 127 L381 151 Z"/>
+                  </g>
+                  <rect x="394" y="20" width="144" height="25" rx="5" fill="#1B1612" stroke="#756352"/>
+                  <text x="466" y="37" text-anchor="middle" fill="#F5A623" font-family="Plus Jakarta Sans, sans-serif" font-size="11.5" font-weight="700">+5s &middot; BENCH REACTION</text>
+                </g>
+
+                <!-- Arena Hoop, Backboard & Net -->
+                <g>
+                  <path d="M560 86 H606 L622 218" fill="none" stroke="#4A3D31" stroke-width="8" stroke-linejoin="round"/>
+                  <rect x="550" y="30" width="10" height="86" rx="3" fill="#EDE6DA"/>
+                  <rect x="542" y="68" width="8" height="28" stroke="#FF6B1A" stroke-width="2.5" fill="none"/>
+                  <rect x="542" y="94" width="10" height="6" fill="#FF6B1A"/>
+                  <line x1="496" y1="96" x2="544" y2="96" stroke="#FF6B1A" stroke-width="6" stroke-linecap="round"/>
+                  <path d="M499 99 L506 140 L530 140 L537 99" fill="none" stroke="#EDE6DA" stroke-width="2.3" stroke-linejoin="round" opacity="0.9"/>
+                  <path d="M508 99 L521 140 M528 99 L515 140 M502 113 L534 113 M504 127 L532 127" fill="none" stroke="#CBBFB0" stroke-width="1.7" opacity="0.75"/>
+                </g>
+
+                <!-- Dynamic Basketball Position (Default t=42.5s right at the rim) -->
+                <g id="demo-ball-group">
+                  <circle id="demo-ball-halo" cx="516" cy="88" r="22" fill="#FF6B1A" opacity="0.24"/>
+                  <circle id="demo-ball" cx="516" cy="88" r="14" fill="#FF6B1A"/>
+                  <line id="demo-ball-seam-h" x1="503" y1="88" x2="529" y2="88" stroke="#120B06" stroke-width="2.2"/>
+                  <line id="demo-ball-seam-v" x1="516" y1="75" x2="516" y2="101" stroke="#120B06" stroke-width="2.2"/>
+                </g>
+
+                <!-- Integrated SVG Timeline Bar (y=252..320) -->
+                <rect x="0" y="252" width="640" height="68" fill="#15110E"/>
+                <line x1="0" y1="252" x2="640" y2="252" stroke="#332B24" stroke-width="1"/>
+
+                <!-- Track 0.0s (x=32) to 90.0s (x=608), width=576 -->
+                <rect x="32" y="268" width="576" height="22" rx="5" fill="#0B0907" stroke="#332B24"/>
+
+                <!-- Saved clip subtle markers on track -->
+                <g id="demo-saved-markers">
+                  <rect x="108.8" y="287" width="64" height="3" fill="#756352"/>
+                  <rect x="272.0" y="287" width="64" height="3" fill="#F5A623"/>
+                </g>
+
+                <!-- Active ±Buffer Capture Bracket (Default 37.5s..47.5s -> x=272, width=64) -->
+                <rect id="demo-win-rect" x="272" y="270" width="64" height="18" rx="3" fill="#F5A623" fill-opacity="0.26"/>
+                <rect id="demo-win-left" x="272" y="267" width="4" height="24" rx="1.5" fill="#F5A623"/>
+                <rect id="demo-win-right" x="332" y="267" width="4" height="24" rx="1.5" fill="#F5A623"/>
+
+                <!-- Playhead (Default 42.5s -> x=304) -->
+                <line id="demo-playhead" x1="304" y1="262" x2="304" y2="296" stroke="#FF6B1A" stroke-width="3"/>
+                <circle id="demo-playhead-cap" cx="304" cy="262" r="5" fill="#FF6B1A"/>
+
+                <!-- Track axis labels -->
+                <text x="32" y="310" fill="#CBBFB0" font-family="Plus Jakarta Sans, sans-serif" font-size="11" font-weight="600">00:00</text>
+                <text id="demo-svg-window-label" x="320" y="310" text-anchor="middle" fill="#F5A623" font-family="Plus Jakarta Sans, sans-serif" font-size="11.5" font-weight="700">Clip window: 37.5s — 47.5s (10.0s)</text>
+                <text x="608" y="310" text-anchor="end" fill="#CBBFB0" font-family="Plus Jakarta Sans, sans-serif" font-size="11" font-weight="600">01:30</text>
+              </svg>
+            </div>
+
+            <div class="desk-controls js-only">
+              <div class="moment-bar" role="group" aria-label="Jump to play phase">
+                <button type="button" class="btn btn-secondary play-toggle-btn" id="demo-play-btn" aria-pressed="false">
+                  &#9654; Play Sequence
+                </button>
+                <div class="moment-pills">
+                  <button type="button" class="moment-pill" data-moment="38.5" aria-pressed="false">1. Pass</button>
+                  <button type="button" class="moment-pill" data-moment="42.5" aria-pressed="true">2. Shot</button>
+                  <button type="button" class="moment-pill" data-moment="46.0" aria-pressed="false">3. Reaction</button>
+                </div>
+              </div>
+
+              <div class="scrubber-group">
+                <div class="scrubber-header">
+                  <label for="demo-scrubber">Scrub game recording</label>
+                  <span class="window-readout" id="demo-window-readout">Saves 37.5s &mdash; 47.5s</span>
+                </div>
+                <input type="range" id="demo-scrubber" min="0" max="90" step="0.5" value="42.5">
+              </div>
+
+              <div class="buffer-action-row">
+                <div class="buffer-control">
+                  <div class="buffer-label-row">
+                    <label for="demo-before">Before</label>
+                    <output id="demo-before-out" for="demo-before">5s</output>
+                  </div>
+                  <input type="range" id="demo-before" min="0" max="60" step="1" value="5">
+                </div>
+
+                <div class="buffer-control">
+                  <div class="buffer-label-row">
+                    <label for="demo-after">After</label>
+                    <output id="demo-after-out" for="demo-after">5s</output>
+                  </div>
+                  <input type="range" id="demo-after" min="0" max="60" step="1" value="5">
+                </div>
+
+                <button type="button" class="btn btn-primary demo-clip-trigger" id="demo-clip-btn">
+                  <kbd>C</kbd> Save clip
+                </button>
+              </div>
+            </div>
+
+            <p class="no-js-desk-note no-js-only">
+              This example shows the 5 seconds before the shot and the 5 seconds after it. Download BuzzerCut to clip your own game.
+            </p>
+
+            <div class="desk-clips-tray" aria-label="Illustrated per-video clip history">
+              <div class="tray-header">
+                <span class="tray-title" id="demo-clip-count">Sample clips (2)</span>
+                <span class="tray-feedback" id="demo-toast" role="status" aria-live="polite"></span>
+              </div>
+
+              <ul class="saved-clips-list" id="demo-clip-list">
+                <li class="saved-clip-row" data-clip-id="2" data-start="37.5" data-end="47.5" data-focus-time="42.5">
+                  <span class="clip-jump-btn">
+                    <span class="clip-filename">varsity_q4_final_clip_002.mp4</span>
+                    <span class="clip-range">37.5s &mdash; 47.5s (&plusmn;5s)</span>
+                  </span>
+                </li>
+                <li class="saved-clip-row" data-clip-id="1" data-start="12.0" data-end="22.0" data-focus-time="17.0">
+                  <span class="clip-jump-btn">
+                    <span class="clip-filename">varsity_q4_final_clip_001.mp4</span>
+                    <span class="clip-range">12.0s &mdash; 22.0s (&plusmn;5s)</span>
+                  </span>
+                </li>
+              </ul>
+
+              <div class="tray-empty" id="demo-empty-state" hidden>
+                <span>No clips saved for this game yet. Press <kbd>C</kbd> or tap Save Clip above.</span>
+              </div>
+              <button type="button" class="text-btn js-only" id="demo-restore-btn">Restore sample clips</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Features (#features) -->
+    <section class="section" id="features" aria-labelledby="features-heading">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">How it works</span>
+          <h2 id="features-heading">From a full game to one great play.</h2>
+          <p>
+            Save a goal for the team, a defensive stop for practice or a highlight for a recruiting reel.
+          </p>
+        </div>
+
+        <div class="workflow-steps">
+          <article class="step-card">
+            <span class="step-num">01</span>
+            <h3>Open a recording</h3>
+            <p>
+              Press <kbd>O</kbd> and choose a video from your computer. No account or upload required.
+            </p>
+          </article>
+
+          <article class="step-card">
+            <span class="step-num">02</span>
+            <h3>Mark the moment</h3>
+            <p>
+              Press <kbd>C</kbd> as the play happens. You get five seconds on either side. In Settings, choose a different key or set each side separately from 0 to 60 seconds.
+            </p>
+          </article>
+
+          <article class="step-card">
+            <span class="step-num">03</span>
+            <h3>Find your highlights</h3>
+            <p>
+              Save clips to a folder you choose. Reopen the same game and its saved clips appear alongside the video.
+            </p>
+          </article>
+        </div>
+
+        <div class="bento-capabilities">
+          <div class="bento-panel">
+            <h3>Will my video play?</h3>
+            <p>
+              BuzzerCut includes FFmpeg. It plays compatible files directly and converts others on your computer.
+            </p>
+
+            <div class="format-groups">
+              <div class="format-box">
+                <h4 class="format-box-title">Direct playback</h4>
+                <ul class="pill-list" aria-label="Direct streaming containers">
+                  <li>MP4</li>
+                  <li>M4V</li>
+                  <li>WebM</li>
+                  <li>Ogg</li>
+                  <li>OGV</li>
+                </ul>
+                <p class="format-caption">When your system supports the audio and video codecs.</p>
+              </div>
+
+              <div class="format-box">
+                <h4 class="format-box-title">Converted to MP4</h4>
+                <ul class="pill-list convert" aria-label="Automatically converted containers">
+                  <li>MKV</li>
+                  <li>AVI</li>
+                  <li>TS</li>
+                  <li>MOV</li>
+                </ul>
+                <p class="format-caption">Allow extra time and disk space for conversion.</p>
+              </div>
+            </div>
+
+          </div>
+
+          <aside class="bento-panel honest-panel" aria-labelledby="honest-heading">
+            <span class="eyebrow">Quick answers</span>
+            <h3 id="honest-heading">Before you start</h3>
+            <ul class="honest-list">
+              <li>
+                <strong>Can I record a live game?</strong>
+                Use an existing video file. BuzzerCut doesn’t capture live streams or your screen.
+              </li>
+              <li>
+                <strong>Are cuts frame-accurate?</strong>
+                Fast cuts follow video keyframes, so the saved clip may start a little earlier than the time you chose.
+              </li>
+              <li>
+                <strong>Where do my clips go?</strong>
+                Look beside the source video, or choose a different output folder in Settings.
+              </li>
+            </ul>
+          </aside>
+        </div>
+      </div>
+    </section>
+
+    <!-- What's New (#whats-new) -->
+    <section class="section section-alt" id="whats-new" aria-labelledby="whats-new-heading">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">Release notes</span>
+          <h2 id="whats-new-heading">What’s new in v0.7.0</h2>
+          <p>
+            A new name, a new icon and the same shortcut for saving a play.
+          </p>
+        </div>
+
+        <div class="ledger-grid">
+          <article class="ledger-item">
+            <span class="ledger-tag">First time?</span>
+            <h3>Look for the orange basketball</h3>
+            <p>
+              You’ll see the same BuzzerCut icon in your applications and on the welcome screen. Open your first game with <kbd>O</kbd>.
+            </p>
+          </article>
+
+          <article class="ledger-item">
+            <span class="ledger-tag">Upgrading?</span>
+            <h3>Keep your settings and clip history</h3>
+            <p>
+              Quit the previous app first. BuzzerCut uses your existing data where it is. Open a familiar game to check its clips. Keep the original data folder, even if both apps appear installed.
+            </p>
+          </article>
+
+        </div>
+
+        <p class="section-foot-note">
+          <a href="https://github.com/cortexuvula/buzzercut/releases/tag/v0.7.0" rel="noopener">Full release notes</a>
+          &middot; <a href="https://github.com/cortexuvula/buzzercut#upgrading-to-buzzercut" rel="noopener">Upgrade guide</a>
+        </p>
+      </div>
+    </section>
+
+    <!-- Keyboard Shortcuts (#shortcuts) -->
+    <section class="section" id="shortcuts" aria-labelledby="shortcuts-heading">
+      <div class="container shortcuts-layout">
+        <div class="section-head">
+          <span class="eyebrow">Keyboard shortcuts</span>
+          <h2 id="shortcuts-heading">Eyes on the play.</h2>
+          <p>
+            Use these keys while watching a game in BuzzerCut.
+          </p>
+        </div>
+
+        <div class="shortcut-board" role="region" aria-label="Keyboard shortcuts reference">
+          <div class="shortcut-row">
+            <div class="shortcut-action">
+              Open game video file
+              <small>Choose a recording from your computer</small>
+            </div>
+            <div class="shortcut-keys"><kbd>O</kbd></div>
+          </div>
+
+          <div class="shortcut-row">
+            <div class="shortcut-action">
+              Play or pause video
+              <small>Works whenever the player is loaded and ready</small>
+            </div>
+            <div class="shortcut-keys"><kbd>Space</kbd></div>
+          </div>
+
+          <div class="shortcut-row">
+            <div class="shortcut-action">
+              Save highlight clip
+              <small>Change the clip key in Settings</small>
+            </div>
+            <div class="shortcut-keys"><kbd>C</kbd></div>
+          </div>
+
+          <div class="shortcut-row">
+            <div class="shortcut-action">
+              Seek backward or forward 5 seconds
+              <small>Jump past stoppages, free-throw lineups, and timeouts</small>
+            </div>
+            <div class="shortcut-keys"><kbd>&larr;</kbd> <kbd>&rarr;</kbd></div>
+          </div>
+
+          <div class="shortcut-row">
+            <div class="shortcut-action">
+              Fine-seek backward or forward 1 second
+              <small>Step through the buildup to a play</small>
+            </div>
+            <div class="shortcut-keys"><kbd>Shift</kbd> + <kbd>&larr;</kbd> <kbd>&rarr;</kbd></div>
+          </div>
+
+          <div class="shortcut-row">
+            <div class="shortcut-action">
+              Close Settings dialog
+              <small>Prompts before discarding unsaved buffer or hotkey changes</small>
+            </div>
+            <div class="shortcut-keys"><kbd>Esc</kbd></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Platforms / Downloads (#platforms + #install) -->
+    <section class="section section-alt" id="platforms" aria-labelledby="platforms-heading">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">Mac, Windows and Linux</span>
+          <h2 id="platforms-heading">Download BuzzerCut v0.7.0</h2>
+          <p>
+            Choose your computer below. Each installer includes FFmpeg. No account or subscription required.
+          </p>
+        </div>
+
+        <div class="platform-bays">
+          <!-- macOS -->
+          <article class="platform-bay">
+            <div class="platform-top">
+              <div class="platform-header">
+                <svg class="platform-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.8-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M13 3.5c.73-.83 1.94-1.46 2.94-1.5.13 1.17-.34 2.35-1.04 3.19-.69.85-1.83 1.51-2.95 1.42-.15-1.15.41-2.35 1.05-3.11z"/>
+                </svg>
+                <h3>macOS</h3>
+              </div>
+              <p class="platform-meta">One download for Apple silicon and Intel Macs.</p>
+            </div>
+
+            <div class="installer-stack">
+              <a href="https://github.com/cortexuvula/buzzercut/releases/download/v0.7.0/BuzzerCut_0.7.0_universal.dmg" class="btn btn-primary" rel="noopener">
+                Download for Mac
+                <span class="pkg-ext">.dmg</span>
+              </a>
+            </div>
+          </article>
+
+          <!-- Linux -->
+          <article class="platform-bay">
+            <div class="platform-top">
+              <div class="platform-header">
+                <svg class="platform-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="2" y="3" width="20" height="14" rx="2"/>
+                  <line x1="8" y1="21" x2="16" y2="21"/>
+                  <line x1="12" y1="17" x2="12" y2="21"/>
+                  <polyline points="7 8 10 10.5 7 13"/>
+                  <line x1="12" y1="13" x2="16" y2="13"/>
+                </svg>
+                <h3>Linux</h3>
+              </div>
+              <p class="platform-meta">64-bit x86 Linux. Choose the portable app or your distribution’s package.</p>
+            </div>
+
+            <div class="installer-stack">
+              <a href="https://github.com/cortexuvula/buzzercut/releases/download/v0.7.0/BuzzerCut_0.7.0_amd64.AppImage" class="btn btn-primary" rel="noopener">
+                Portable app
+                <span class="pkg-ext">.AppImage</span>
+              </a>
+              <a href="https://github.com/cortexuvula/buzzercut/releases/download/v0.7.0/BuzzerCut_0.7.0_amd64.deb" class="btn btn-secondary" rel="noopener">
+                Debian / Ubuntu
+                <span class="pkg-ext">.deb</span>
+              </a>
+              <a href="https://github.com/cortexuvula/buzzercut/releases/download/v0.7.0/BuzzerCut-0.7.0-1.x86_64.rpm" class="btn btn-secondary" rel="noopener">
+                Fedora
+                <span class="pkg-ext">.rpm</span>
+              </a>
+            </div>
+          </article>
+
+          <!-- Windows -->
+          <article class="platform-bay">
+            <div class="platform-top">
+              <div class="platform-header">
+                <svg class="platform-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path d="M0 3.45L9.75 2.1v9.45H0m10.95-9.6L24 0v11.4H10.95M0 12.6h9.75v9.45L0 20.7M10.95 12.6H24V24l-12.9-1.8"/>
+                </svg>
+                <h3>Windows</h3>
+              </div>
+              <p class="platform-meta">64-bit Windows (x64). Choose Setup for a standard installation.</p>
+            </div>
+
+            <div class="installer-stack">
+              <a href="https://github.com/cortexuvula/buzzercut/releases/download/v0.7.0/BuzzerCut_0.7.0_x64-setup.exe" class="btn btn-primary" rel="noopener">
+                Windows Setup
+                <span class="pkg-ext">.exe</span>
+              </a>
+              <a href="https://github.com/cortexuvula/buzzercut/releases/download/v0.7.0/BuzzerCut_0.7.0_x64_en-US.msi" class="btn btn-secondary" rel="noopener">
+                Windows Installer
+                <span class="pkg-ext">.msi</span>
+              </a>
+            </div>
+          </article>
+        </div>
+
+        <!-- Install / Build From Source (#install) -->
+        <div class="install-block" id="install">
+          <div class="install-header">
+            <div>
+              <h3>Installation instructions</h3>
+              <p>Choose a platform or build BuzzerCut yourself.</p>
+            </div>
+
+            <div class="install-tablist js-only" role="tablist" aria-label="Installation methods">
+              <button type="button" class="install-tab" role="tab" id="tab-linux" aria-controls="panel-linux" aria-selected="true" data-tab-target="panel-linux">Linux CLI</button>
+              <button type="button" class="install-tab" role="tab" id="tab-desktop" aria-controls="panel-desktop" aria-selected="false" tabindex="-1" data-tab-target="panel-desktop">macOS &amp; Windows</button>
+              <button type="button" class="install-tab" role="tab" id="tab-source" aria-controls="panel-source" aria-selected="false" tabindex="-1" data-tab-target="panel-source">Build From Source</button>
+            </div>
+          </div>
+
+          <div class="install-panels">
+            <div class="install-panel panel-card" id="panel-linux" role="tabpanel" aria-labelledby="tab-linux">
+              <div class="panel-bar">
+                <p class="panel-label">Linux — AppImage, Debian/Ubuntu, or Fedora</p>
+                <button type="button" class="text-btn js-only" data-copy-from="code-linux">Copy commands</button>
+              </div>
+              <pre class="code-pre" tabindex="0"><code id="code-linux"><span class="code-comment"># Option 1: Portable AppImage (includes FFmpeg + GStreamer playback plugins)</span>
+chmod +x BuzzerCut_0.7.0_amd64.AppImage
+./BuzzerCut_0.7.0_amd64.AppImage
+
+<span class="code-comment"># Option 2: Debian / Ubuntu (.deb)</span>
+sudo apt install ./BuzzerCut_0.7.0_amd64.deb
+
+<span class="code-comment"># Option 3: Fedora / RHEL (.rpm)</span>
+sudo dnf install ./BuzzerCut-0.7.0-1.x86_64.rpm</code></pre>
+              <p class="panel-footnote">
+                Running Hyprland or Omarchy? BuzzerCut enables <code>GTK_USE_PORTAL=1</code> automatically for native file pickers. See the <a href="https://github.com/cortexuvula/buzzercut/blob/main/docs/LINUX_HYPRLAND.md" rel="noopener">Linux Hyprland Guide</a> for scaling and tiling notes.
+              </p>
+            </div>
+
+            <div class="install-panel panel-card" id="panel-desktop" role="tabpanel" aria-labelledby="tab-desktop">
+              <div class="panel-bar">
+                <p class="panel-label">macOS &amp; Windows — Native Installers</p>
+              </div>
+              <pre class="code-pre" tabindex="0"><code><span class="code-comment"># macOS (Universal: Apple silicon &amp; Intel)</span>
+1. Download BuzzerCut_0.7.0_universal.dmg
+2. Open the disk image and drag BuzzerCut to Applications
+
+<span class="code-comment"># Windows (64-bit x64)</span>
+1. Download BuzzerCut_0.7.0_x64-setup.exe (or BuzzerCut_0.7.0_x64_en-US.msi)
+2. Run the installer — FFmpeg sidecars are included automatically</code></pre>
+              <p class="panel-footnote">
+                See <a href="https://github.com/cortexuvula/buzzercut/releases/tag/v0.7.0" rel="noopener">release notes and file checksums</a>.
+              </p>
+            </div>
+
+            <div class="install-panel panel-card" id="panel-source" role="tabpanel" aria-labelledby="tab-source">
+              <div class="panel-bar">
+                <p class="panel-label">Build from source · Stable Rust and Node.js 24</p>
+                <button type="button" class="text-btn js-only" data-copy-from="code-source">Copy commands</button>
+              </div>
+              <pre class="code-pre" tabindex="0"><code id="code-source">git clone https://github.com/cortexuvula/buzzercut.git
+cd buzzercut
+npm ci
+
+<span class="code-comment"># Download static FFmpeg sidecars and build a release bundle</span>
+./setup-ffmpeg.sh --clean --require-checksums
+npm run tauri build
+
+<span class="code-comment"># Run type checks and the Rust test suite</span>
+npm run check
+cd src-tauri &amp;&amp; cargo test --locked</code></pre>
+              <p class="panel-footnote">Review the <a href="https://github.com/cortexuvula/buzzercut#prerequisites">platform prerequisites</a> before building.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-brand-lockup">
+          <a href="/" class="footer-wordmark">
+            <img src="/favicon.svg" width="40" height="40" class="brand-mark" alt="">
+            <span>BuzzerCut</span>
+          </a>
+          <p class="footer-tagline">
+            Watch the game. Keep the moments. Free, local-first sports highlight clipping for athletes, parents, and coaches.
+          </p>
+        </div>
+
+        <div class="footer-col">
+          <h4>Product</h4>
+          <ul>
+            <li><a href="#features">Features &amp; Formats</a></li>
+            <li><a href="#whats-new">What’s New in v0.7.0</a></li>
+            <li><a href="#shortcuts">Keyboard Shortcuts</a></li>
+            <li><a href="#platforms">OS Downloads</a></li>
+          </ul>
+        </div>
+
+        <div class="footer-col">
+          <h4>Installers (v0.7.0)</h4>
+          <ul>
+            <li><a href="https://github.com/cortexuvula/buzzercut/releases/download/v0.7.0/BuzzerCut_0.7.0_universal.dmg" rel="noopener">macOS Universal (.dmg)</a></li>
+            <li><a href="https://github.com/cortexuvula/buzzercut/releases/download/v0.7.0/BuzzerCut_0.7.0_amd64.AppImage" rel="noopener">Linux AppImage</a></li>
+            <li><a href="https://github.com/cortexuvula/buzzercut/releases/download/v0.7.0/BuzzerCut_0.7.0_amd64.deb" rel="noopener">Linux Debian (.deb)</a></li>
+            <li><a href="https://github.com/cortexuvula/buzzercut/releases/download/v0.7.0/BuzzerCut-0.7.0-1.x86_64.rpm" rel="noopener">Linux Fedora (.rpm)</a></li>
+            <li><a href="https://github.com/cortexuvula/buzzercut/releases/download/v0.7.0/BuzzerCut_0.7.0_x64-setup.exe" rel="noopener">Windows Setup (.exe)</a></li>
+            <li><a href="https://github.com/cortexuvula/buzzercut/releases/download/v0.7.0/BuzzerCut_0.7.0_x64_en-US.msi" rel="noopener">Windows Package (.msi)</a></li>
+          </ul>
+        </div>
+
+        <div class="footer-col">
+          <h4>Open Source</h4>
+          <ul>
+            <li><a href="https://github.com/cortexuvula/buzzercut" rel="noopener">GitHub Repository</a></li>
+            <li><a href="https://github.com/cortexuvula/buzzercut/releases" rel="noopener">All Releases</a></li>
+            <li><a href="https://github.com/cortexuvula/buzzercut/blob/main/docs/LINUX_HYPRLAND.md" rel="noopener">Linux Hyprland Guide</a></li>
+            <li><a href="https://github.com/cortexuvula/buzzercut/issues" rel="noopener">Report an Issue</a></li>
+            <li><a href="/fonts/OFL.txt">Bundled Font Licenses (OFL)</a></li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="footer-bottom">
+        <p>&copy; 2026 BuzzerCut Contributors. Released under the MIT License.</p>
+        <p><a href="https://github.com/cortexuvula/buzzercut/blob/main/LICENSE">Read the license</a></p>
+      </div>
+    </div>
+  </footer>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

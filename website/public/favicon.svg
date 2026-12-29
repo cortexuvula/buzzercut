@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="g0" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1C1612"/>
+      <stop offset="100%" stop-color="#0D0A08"/>
+    </linearGradient>
+    <linearGradient id="g1" x1="0.2" y1="0.08" x2="0.82" y2="0.92">
+      <stop offset="0%" stop-color="#FF9248"/>
+      <stop offset="52%" stop-color="#FF6B1A"/>
+      <stop offset="100%" stop-color="#D94808"/>
+    </linearGradient>
+    <linearGradient id="g2" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFD166"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+    <clipPath id="cTop">
+      <polygon points="-315.0,441.5 812.6,31.1 607.4,-532.8 -520.2,-122.3"/>
+    </clipPath>
+    <clipPath id="cBot">
+      <polygon points="-300.6,480.9 827.0,70.5 1032.2,634.3 -95.4,1044.8"/>
+    </clipPath>
+    <clipPath id="cBallA">
+      <circle cx="256" cy="256" r="142.0"/>
+    </clipPath>
+    <clipPath id="cBallB">
+      <circle cx="256" cy="256" r="142.0"/>
+    </clipPath>
+  </defs>
+  <rect x="0" y="0" width="512" height="512" rx="112" fill="url(#g0)"/>
+  <rect x="4" y="4" width="504" height="504" rx="108" fill="none" stroke="#33281F" stroke-width="8"/>
+  <path d="M104 116 H70 A22 22 0 0 0 48 138 V374 A22 22 0 0 0 70 396 H104" fill="none" stroke="url(#g2)" stroke-width="36" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M408 116 H442 A22 22 0 0 1 464 138 V374 A22 22 0 0 1 442 396 H408" fill="none" stroke="url(#g2)" stroke-width="36" stroke-linecap="round" stroke-linejoin="round"/>
+  <g clip-path="url(#cTop)">
+    <g transform="translate(15.04,-5.47)" clip-path="url(#cBallA)">
+      <circle cx="256" cy="256" r="142.0" fill="url(#g1)"/>
+      <g transform="rotate(-20 256 256)" fill="none" stroke="#130E0A" stroke-width="20">
+        <line x1="256" y1="90" x2="256" y2="422"/>
+        <path d="M138 118 C194 192 194 320 138 394"/>
+        <path d="M374 118 C318 192 318 320 374 394"/>
+      </g>
+    </g>
+  </g>
+  <g clip-path="url(#cBot)">
+    <g transform="translate(-15.04,5.47)" clip-path="url(#cBallB)">
+      <circle cx="256" cy="256" r="142.0" fill="url(#g1)"/>
+      <g transform="rotate(-20 256 256)" fill="none" stroke="#130E0A" stroke-width="20">
+        <line x1="256" y1="90" x2="256" y2="422"/>
+        <path d="M138 118 C194 192 194 320 138 394"/>
+        <path d="M374 118 C318 192 318 320 374 394"/>
+      </g>
+    </g>
+  </g>
+</svg>
