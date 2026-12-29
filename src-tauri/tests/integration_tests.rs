@@ -1,4 +1,4 @@
-use jorja_clipper::{
+use buzzercut::{
     commands,
     controller::Controller,
     settings::{Settings, Theme},

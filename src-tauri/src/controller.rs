@@ -48,7 +48,10 @@ impl Controller {
     /// Create a new controller using the platform application config directory,
     /// loading persisted settings and initializing the clip database.
     pub fn new() -> AppResult<Self> {
-        let base_dir = crate::util::app_config_dir();
+        Self::from_config_dir(&crate::util::app_config_dir()?)
+    }
+
+    pub(crate) fn from_config_dir(base_dir: &Path) -> AppResult<Self> {
         Self::with_paths(
             base_dir.join("config.json"),
             base_dir.join("clips.db"),
@@ -269,7 +272,7 @@ fn verify_dir_writable(output_dir: &Path) -> AppResult<()> {
     let mut last_err = None;
     for attempt in 0..8u32 {
         let probe_path = output_dir.join(format!(
-            ".jorja_write_probe_{}_{}_{}_{}",
+            ".buzzercut_write_probe_{}_{}_{}_{}",
             pid, seq, nanos, attempt
         ));
         match OpenOptions::new()

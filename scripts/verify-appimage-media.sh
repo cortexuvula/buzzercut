@@ -15,7 +15,7 @@ fi
 [[ $# -ge 1 && $# -le 2 ]] || fail "Usage: $0 APPIMAGE_OR_APPDIR [FFMPEG]"
 
 media_input="$1"
-media_tmp="$(mktemp -d "${TMPDIR:-/tmp}/jorja-appimage-media.XXXXXX")"
+media_tmp="$(mktemp -d "${TMPDIR:-/tmp}/buzzercut-appimage-media.XXXXXX")"
 media_tmp="$(cd "$media_tmp" && pwd -P)"
 trap 'rm -rf -- "$media_tmp"' EXIT
 

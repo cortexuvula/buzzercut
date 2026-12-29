@@ -1,7 +1,7 @@
 {
-  "productName": "Jorja Clipper",
+  "productName": "BuzzerCut",
   "version": "0.6.6",
-  "identifier": "com.jorja.clipper",
+  "identifier": "me.buzzercut.app",
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://localhost:1420",
@@ -11,7 +11,7 @@
   "app": {
     "windows": [
       {
-        "title": "Jorja Clipper",
+        "title": "BuzzerCut",
         "width": 1200,
         "height": 700,
         "preventOverflow": true,
@@ -25,6 +25,8 @@
   },
   "bundle": {
     "active": true,
+    "homepage": "https://buzzercut.me/",
+    "shortDescription": "Watch the game. Keep the moments.",
     "targets": "all",
     "icon": [
       "icons/32x32.png",

@@ -90,16 +90,15 @@ impl Settings {
     }
 
     pub fn load() -> AppResult<Self> {
-        let config_path = Self::config_path();
+        let config_path = Self::config_path()?;
         Self::load_with_path(&config_path)
     }
 
     /// Load settings from a specific path (useful for testing).
     ///
     /// If the file does not exist, defaults are saved and returned.
-    /// If the file contains corrupt JSON or invalid UTF-8, it is backed up to
-    /// `<filename>.corrupt.<timestamp>`, a warning is logged, and defaults are
-    /// returned so the app never crashes on startup.
+    /// Corrupt files normally get a `<filename>.corrupt.<timestamp>` backup
+    /// and defaults. Never rename or reset an older installation's settings.
     pub fn load_with_path(config_path: &Path) -> AppResult<Self> {
         let bytes = match std::fs::read(config_path) {
             Ok(bytes) => bytes,
@@ -117,6 +116,15 @@ impl Settings {
                 Ok(settings)
             }
             Err(parse_err) => {
+                if config_path
+                    .parent()
+                    .is_some_and(|dir| dir.ends_with(crate::util::LEGACY_CONFIG_DIR))
+                {
+                    return Err(AppError::Storage(format!(
+                        "Cannot read previous settings at {}: {parse_err}. File left unchanged.",
+                        config_path.display()
+                    )));
+                }
                 let backup_path = backup_corrupt_config(config_path);
                 match backup_path {
                     Some(ref bp) => eprintln!(
@@ -145,7 +153,7 @@ impl Settings {
     }
 
     pub fn save(&self) -> AppResult<()> {
-        let config_path = Self::config_path();
+        let config_path = Self::config_path()?;
         self.save_to_path(&config_path)
     }
 
@@ -224,8 +232,8 @@ impl Settings {
         Ok(())
     }
 
-    pub(crate) fn config_path() -> PathBuf {
-        crate::util::app_config_dir().join("config.json")
+    pub(crate) fn config_path() -> AppResult<PathBuf> {
+        Ok(crate::util::app_config_dir()?.join("config.json"))
     }
 }
 

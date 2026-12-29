@@ -1,4 +1,4 @@
-# Jorja Clipper Rust/Tauri Port Design
+# BuzzerCut Rust/Tauri Port Design
 
 **Date:** 2026-05-26  
 **Status:** Approved  
@@ -52,7 +52,7 @@ The Python/PySide6 implementation suffers from persistent mpv window embedding i
 
 mpv runs as a child process spawned by Rust with the following flags:
 ```
-mpv --idle --input-ipc-server=/tmp/jorja-mpv-socket --wid=<native-window-id>
+mpv --idle --input-ipc-server=/tmp/buzzercut-mpv-socket --wid=<native-window-id>
 ```
 
 **Window management:**
@@ -351,7 +351,7 @@ Svelte: api.openVideo(path)
 Tauri IPC: invoke('open_video', { path })
   ↓
 Rust: commands::open_video
-  ├─ Spawn mpv: --idle --input-ipc-server=/tmp/jorja-mpv-socket
+  ├─ Spawn mpv: --idle --input-ipc-server=/tmp/buzzercut-mpv-socket
   ├─ Create child window for mpv (hidden)
   ├─ Query mpv for duration via IPC
   └─ Return { duration: 120.5, path }

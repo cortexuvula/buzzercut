@@ -1,6 +1,6 @@
 # FFmpeg Sidecar Integration
 
-This document describes how FFmpeg and ffprobe are bundled as sidecar binaries with Jorja Clipper.
+This document describes how FFmpeg and ffprobe are bundled as sidecar binaries with BuzzerCut.
 
 ## Overview
 

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use tokio::sync::Mutex;
 
-use jorja_clipper::{cleanup, commands, controller, util, video_server};
+use buzzercut::{cleanup, commands, controller, util, video_server};
 
 fn main() {
     // GtkFileChooserNative otherwise uses its own GTK chooser in AppImages.

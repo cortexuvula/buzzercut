@@ -1,8 +1,8 @@
 [Desktop Entry]
-Name=Jorja Clipper
-Comment=Instant sports highlight clipping — press a hotkey to save lossless video clips
-Exec=jorja-clipper %f
-Icon=jorja-clipper
+Name=BuzzerCut
+Comment=Watch the game. Keep the moments.
+Exec=buzzercut %f
+Icon=buzzercut
 Terminal=false
 Type=Application
 Categories=AudioVideo;Video;AudioVideoEditing;

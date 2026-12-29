@@ -1,6 +1,8 @@
-# Jorja Clipper
+# BuzzerCut
 
-Cross-platform desktop app for instant sports highlight extraction.
+Watch the game. Keep the moments.
+
+[BuzzerCut](https://buzzercut.me/) saves sports highlights while you watch a recording on macOS, Windows or Linux. [Source code](https://github.com/cortexuvula/buzzercut)
 
 ## Features
 
@@ -25,7 +27,7 @@ Cross-platform desktop app for instant sports highlight extraction.
 
 ### For Users
 
-Download the installer for your platform from the [releases page](https://github.com/cortexuvula/jorja-clipper/releases):
+Download the installer for your platform from the [releases page](https://github.com/cortexuvula/buzzercut/releases):
 
 - **macOS**: `.dmg` installer (Universal: Apple Silicon & Intel)
 - **Windows**: `.msi` or `.exe` installer
@@ -33,6 +35,28 @@ Download the installer for your platform from the [releases page](https://github
 
 FFmpeg is bundled with the app. The Linux AppImage also includes the GStreamer
 plugins used by WebKit for audio and video playback.
+
+### Upgrading to BuzzerCut
+
+Quit the previous app before installing BuzzerCut. The application ID has
+changed, so your system may keep both apps installed. Don't run them together.
+Open a familiar video in BuzzerCut and check its clip history and your output
+folder before removing the previous app. Keep its data directory.
+
+BuzzerCut uses your previous settings and clip database in place. If both
+locations contain data, the previous directory wins whenever it contains
+`config.json` or `clips.db`. BuzzerCut uses that same directory for subsequent
+writes and the conversion cache. It doesn't merge directories or relocate saved
+clips. If the previous settings are unreadable, BuzzerCut stops rather than
+resetting them. It also stops on inaccessible paths or links in place of the
+profile directory, settings, database or cache. Restore access or repair the
+affected path before reopening the app.
+
+Fresh installs use `~/Library/Application Support/buzzercut/` on macOS,
+`$XDG_CONFIG_HOME/buzzercut/` (normally `~/.config/buzzercut/`) on Linux, or
+`%APPDATA%\buzzercut\` on Windows. These paths are separate from the webview
+storage for `me.buzzercut.app`. Saved highlights go to your chosen output
+folder or, by default, a `clips` folder next to the source video.
 
 ### For Developers
 

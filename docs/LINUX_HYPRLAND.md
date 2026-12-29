@@ -1,6 +1,6 @@
 # Omarchy and Hyprland
 
-Jorja Clipper follows the window size assigned by the compositor. Narrow tiles
+BuzzerCut follows the window size assigned by the compositor. Narrow tiles
 stack the clip history below the player, controls wrap, and short windows allow
 scrolling. The in-app Settings and discard-confirmation dialogs fit within the
 available viewport and scroll when their contents are taller than the window.
@@ -14,7 +14,7 @@ scaling. See [Tauri's window options](https://v2.tauri.app/reference/javascript/
 ## Open and folder-selection dialogs
 
 The native file picker is a separate window, so the app's responsive layout and
-`preventOverflow` setting cannot resize it. On Hyprland, Jorja defaults
+`preventOverflow` setting cannot resize it. On Hyprland, BuzzerCut defaults
 `GTK_USE_PORTAL` to `1` before starting GTK. This asks `GtkFileChooserNative` to
 use the desktop's configured file-picker service for Open and the output-folder
 Browse button. Its sizing and scaling are then managed by the desktop's chooser.
@@ -25,15 +25,15 @@ Existing `GTK_USE_PORTAL` values are respected. Other desktop sessions keep
 their existing dialog behavior. Native message dialogs, including the large-file
 conversion warning, continue to use GTK and do not need `zenity`.
 
-To try the desktop picker with an older AppImage, close the running app and
+To force the desktop picker for one launch, close the running app and
 launch it from the folder containing the download:
 
 ```sh
-GTK_USE_PORTAL=1 ./Jorja.Clipper_0.6.5_amd64.AppImage
+GTK_USE_PORTAL=1 ./BuzzerCut_0.7.0_amd64.AppImage
 ```
 
 The session must have a working `xdg-desktop-portal` file-picker backend.
-If the picker does not appear or stops responding, close Jorja and relaunch with
+If the picker does not appear or stops responding, close BuzzerCut and relaunch with
 `GTK_USE_PORTAL=0` to use the GTK chooser while troubleshooting the desktop
 portal. This preference selects a chooser; it does not guarantee its dimensions.
 If other apps' portal dialogs are also oversized, their shared desktop chooser
@@ -48,7 +48,7 @@ the size of the whole window. See the [Omarchy monitor guide](https://learn.omac
 and [Hyprland's XWayland scaling guidance](https://wiki.hypr.land/0.52.0/configuring/xwayland/).
 
 These read-only commands help identify the actual window size, monitor scale,
-and whether Jorja is using XWayland:
+and whether BuzzerCut is using XWayland:
 
 ```sh
 hyprctl -j clients
@@ -59,7 +59,7 @@ printenv GDK_SCALE GDK_DPI_SCALE
 AppImage launch hooks can also select a display backend. For example, the GTK
 hook bundled in v0.6.5 sets `GDK_BACKEND=x11`, so the main window uses XWayland
 on Hyprland. The desktop's portal chooser can use a different backend from the
-main window. Use the commands above to check the actual session; Jorja does not
+main window. Use the commands above to check the actual session; BuzzerCut does not
 set `GDK_SCALE`.
 
 ## Native verification
@@ -79,7 +79,7 @@ check the following on the target Omarchy/Hyprland session:
    that the chooser and its Open/Cancel buttons fit on screen. Repeat with the
    output-folder Browse button in Settings, and test both selecting and canceling.
    O and the configured clip hotkey (C by default) should work after returning
-   keyboard focus to Jorja; they are not system-wide hotkeys.
+   keyboard focus to BuzzerCut; they are not system-wide hotkeys.
 6. Play a video with audio, seek, and adjust volume. The AppImage bundles
    GStreamer's playback plugins as well as the FFmpeg sidecars. WebKit needs
    those plugins to create its audio output and decode the video.

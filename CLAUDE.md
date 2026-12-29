@@ -4,7 +4,9 @@ This file provides guidance to Claude Code when working with this repository.
 
 ## Project
 
-Jorja Clipper is a cross-platform desktop app built with **Tauri 2** (Rust backend) and **Svelte 5** (TypeScript frontend). It provides instant sports highlight extraction: press a hotkey during video playback to save a lossless clip using FFmpeg stream-copy, with configurable pre/post buffers.
+BuzzerCut — Watch the game. Keep the moments.
+
+BuzzerCut is a cross-platform desktop app built with **Tauri 2** (Rust backend) and **Svelte 5** (TypeScript frontend). It provides instant sports highlight extraction: press a hotkey during video playback to save a lossless clip using FFmpeg stream-copy, with configurable pre/post buffers.
 
 ## Commands
 
@@ -69,10 +71,12 @@ src/
 
 ## Configuration
 
-The base `<config_dir>` is resolved via `dirs::config_dir()/jorja-clipper`:
-- **macOS:** `~/Library/Application Support/jorja-clipper/`
-- **Linux:** `~/.config/jorja-clipper/` (or `$XDG_CONFIG_HOME/jorja-clipper/`)
-- **Windows:** `%APPDATA%\jorja-clipper\`
+New profiles use `dirs::config_dir()/buzzercut`:
+- **macOS:** `~/Library/Application Support/buzzercut/`
+- **Linux:** `~/.config/buzzercut/` (or `$XDG_CONFIG_HOME/buzzercut/`)
+- **Windows:** `%APPDATA%\buzzercut\`
+
+On upgrade, `app_config_dir()` selects the previous profile in place if it contains settings or clip history. Keep settings, history and the conversion cache in that same root.
 
 Files inside `<config_dir>`:
 - **Settings:** `config.json`

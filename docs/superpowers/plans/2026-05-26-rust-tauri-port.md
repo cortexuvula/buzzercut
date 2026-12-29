@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Port Jorja Clipper from Python/PySide6 to Rust/Tauri to resolve mpv embedding issues on Linux Wayland.
+**Goal:** Port BuzzerCut from Python/PySide6 to Rust/Tauri to resolve mpv embedding issues on Linux Wayland.
 
 **Architecture:** Three-layer architecture with Rust backend (business logic, FFmpeg, mpv), Tauri IPC bridge, and Svelte frontend. mpv runs as a child process with `--wid` embedding managed by Tauri's windowing layer.
 
@@ -37,7 +37,7 @@ mkdir -p src/routes
 
 ```toml
 [package]
-name = "jorja-clipper"
+name = "buzzercut"
 version = "0.1.0"
 description = "Cross-platform desktop app for instant sports highlight extraction"
 authors = ["you"]
@@ -66,9 +66,9 @@ custom-protocol = ["tauri/custom-protocol"]
 
 ```json
 {
-  "productName": "Jorja Clipper",
+  "productName": "BuzzerCut",
   "version": "0.1.0",
-  "identifier": "com.jorja.clipper",
+  "identifier": "me.buzzercut.app",
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://localhost:1420",
@@ -78,7 +78,7 @@ custom-protocol = ["tauri/custom-protocol"]
   "app": {
     "windows": [
       {
-        "title": "Jorja Clipper",
+        "title": "BuzzerCut",
         "width": 1200,
         "height": 700,
         "resizable": true,
@@ -128,7 +128,7 @@ fn main() {
 
 ```json
 {
-  "name": "jorja-clipper",
+  "name": "buzzercut",
   "private": true,
   "version": "0.1.0",
   "type": "module",
@@ -299,7 +299,7 @@ body {
 </script>
 
 <div class="main-content">
-  <h1>Jorja Clipper</h1>
+  <h1>BuzzerCut</h1>
   <p>Port in progress...</p>
 </div>
 
@@ -336,7 +336,7 @@ touch static/.gitkeep
 npm run dev
 ```
 
-Expected: Server starts on http://localhost:1420, page shows "Jorja Clipper" heading.
+Expected: Server starts on http://localhost:1420, page shows "BuzzerCut" heading.
 
 - [ ] **Step 7: Commit**
 
@@ -496,7 +496,7 @@ impl Settings {
         let config_dir = dirs::config_dir()
             .ok_or_else(|| AppError::Storage("Could not determine config directory".to_string()))?;
         
-        Ok(config_dir.join("jorja-clipper").join("config.json"))
+        Ok(config_dir.join("buzzercut").join("config.json"))
     }
 }
 
@@ -516,7 +516,7 @@ mod tests {
     
     #[test]
     fn test_save_and_load() {
-        let temp_dir = std::env::temp_dir().join("jorja-clipper-test");
+        let temp_dir = std::env::temp_dir().join("buzzercut-test");
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).unwrap();
         
@@ -700,7 +700,7 @@ impl ClipStore {
         let config_dir = dirs::config_dir()
             .ok_or_else(|| AppError::Storage("Could not determine config directory".to_string()))?;
         
-        Ok(config_dir.join("jorja-clipper").join("clips.db"))
+        Ok(config_dir.join("buzzercut").join("clips.db"))
     }
 }
 
@@ -710,7 +710,7 @@ mod tests {
     
     #[test]
     fn test_add_and_retrieve_clip() {
-        let temp_dir = std::env::temp_dir().join("jorja-clipper-test-db");
+        let temp_dir = std::env::temp_dir().join("buzzercut-test-db");
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         
@@ -739,7 +739,7 @@ mod tests {
     
     #[test]
     fn test_delete_clip() {
-        let temp_dir = std::env::temp_dir().join("jorja-clipper-test-db2");
+        let temp_dir = std::env::temp_dir().join("buzzercut-test-db2");
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         
@@ -1023,7 +1023,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use crate::error::{AppError, AppResult};
 
-const IPC_SOCKET: &str = "/tmp/jorja-mpv-socket";
+const IPC_SOCKET: &str = "/tmp/buzzercut-mpv-socket";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct MpvRequest {
@@ -1057,7 +1057,7 @@ impl Player {
         cmd.args(&[
             "--idle",
             "--force-window",
-            "--input-ipc-server=/tmp/jorja-mpv-socket",
+            "--input-ipc-server=/tmp/buzzercut-mpv-socket",
         ]);
         
         if let Some(wid) = wid {
@@ -2189,7 +2189,7 @@ git commit -m "feat: add settings dialog"
 - [ ] **Step 1: Update README.md**
 
 ```markdown
-# Jorja Clipper
+# BuzzerCut
 
 Cross-platform desktop app for instant sports highlight extraction.
 

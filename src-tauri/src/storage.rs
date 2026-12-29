@@ -1,7 +1,7 @@
 use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -36,8 +36,7 @@ pub struct ClipStore {
 
 impl ClipStore {
     pub fn new() -> AppResult<Self> {
-        let db_path = Self::db_path();
-        Self::with_path(&db_path)
+        Self::with_path(&crate::util::app_config_dir()?.join("clips.db"))
     }
 
     /// Create a ClipStore with a custom database path (useful for testing)
@@ -275,10 +274,6 @@ impl ClipStore {
         }
         tx.commit()?;
         Ok(())
-    }
-
-    fn db_path() -> PathBuf {
-        crate::util::app_config_dir().join("clips.db")
     }
 }
 
