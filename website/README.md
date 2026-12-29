@@ -59,7 +59,14 @@ After the main site works, deploy the redirect bundle separately to each redirec
 
 ### Analytics and caching
 
-Cloudflare previously added an analytics script to the homepage and 404 responses. Keep the strict content security policy and the [documented opt-out](https://developers.cloudflare.com/web-analytics/faq/): `Cache-Control: public, no-transform` on `/*`. Pages [combines matching header rules](https://developers.cloudflare.com/pages/configuration/headers/), so narrower rules add only the cache lifetime and revalidation or immutability directives. Check both the live homepage and a missing path for `no-transform` and verify that the returned HTML matches the local files without an injected script.
+Cloudflare previously added an analytics script to the homepage and 404 responses. Do not weaken the strict content security policy. `_headers` keeps the [documented opt-out](https://developers.cloudflare.com/web-analytics/faq/) `Cache-Control: public, no-transform` on `/*`. Pages [combines matching header rules](https://developers.cloudflare.com/pages/configuration/headers/), so narrower rules carry only the cache lifetime and revalidation or immutability directives:
+
+- `/`, `/*.txt`, `/sitemap.xml`, `/404`, `/*.css`, `/*.js`, `/*.svg`, `/*.png`, and `/favicon.ico` add `max-age=0, must-revalidate`.
+- `/fonts/*.woff2` keeps `max-age=31536000, immutable`.
+
+These directives apply to successful responses. Pages overrides the cache policy on missing paths with `no-store`, so `no-transform` alone cannot protect the 404 page. Keep [Web Analytics explicitly disabled for this zone](https://developers.cloudflare.com/api/zones/rum/methods/edit/). Verify that the site’s ruleset is disabled, not just that the zone switch says `off`.
+
+After changes propagate, compare the HTML from `/`, `/404`, and a genuinely missing URL with the local `index.html` and `404.html`. Check the status (200, 200, and 404 respectively) and confirm there is no injected script. Do not relax the CSP to allow analytics.
 
 ### Shared artwork
 

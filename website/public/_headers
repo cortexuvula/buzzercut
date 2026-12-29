@@ -9,6 +9,18 @@
   Cross-Origin-Resource-Policy: same-origin
   Cache-Control: public, no-transform
 
+/
+  Cache-Control: max-age=0, must-revalidate
+
+/*.txt
+  Cache-Control: max-age=0, must-revalidate
+
+/sitemap.xml
+  Cache-Control: max-age=0, must-revalidate
+
+/404
+  Cache-Control: max-age=0, must-revalidate
+
 /fonts/*.woff2
   Cache-Control: max-age=31536000, immutable
 
