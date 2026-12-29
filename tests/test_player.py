@@ -1,8 +1,8 @@
 """Tests for the player wrapper."""
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
-from jorja_clipper.player import Player
+from buzzer_cut.player import Player
 
 
 def test_player_initial_state():
@@ -54,22 +54,24 @@ def test_player_init_with_wid():
     assert p._mpv is None
 
 
-@patch("jorja_clipper.player.mpv.MPV")
-def test_player_load_lazily_creates_mpv(mock_mpv):
-    """load() creates the mpv instance lazily."""
-    mock_instance = MagicMock()
-    mock_mpv.return_value = mock_instance
+def test_player_load_before_init_is_noop(tmp_path):
+    """load() before mpv init is a safe no-op."""
     p = Player()
-    p.init_with_wid(7)
-    import tempfile
-    from pathlib import Path
-
-    with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as f:
-        path = Path(f.name)
+    path = tmp_path / "game.mp4"
+    path.write_bytes(b"")
     p.load(path)
-    assert p._mpv is not None
-    mock_mpv.assert_called_once()
-    _, kwargs = mock_mpv.call_args
-    assert kwargs["wid"] == 7
-    assert kwargs["input_default_bindings"] is False
-    path.unlink(missing_ok=True)
+    assert p._mpv is None
+    assert p._paused is True
+
+
+def test_player_load_after_init_plays_and_pauses(tmp_path):
+    """load() after mpv init starts playback paused."""
+    p = Player()
+    p._mpv = MagicMock()
+    p._paused = False
+    path = tmp_path / "game.mp4"
+    path.write_bytes(b"")
+    p.load(path)
+    p._mpv.play.assert_called_once_with(str(path))
+    assert p._mpv.pause == "yes"
+    assert p._paused is True

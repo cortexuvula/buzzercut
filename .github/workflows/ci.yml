@@ -60,13 +60,13 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
         include:
           - os: ubuntu-latest
-            artifact_name: jorja-clipper-linux
+            artifact_name: buzzer-cut-linux
             spec_file: packaging/linux.spec
           - os: macos-latest
-            artifact_name: jorja-clipper-macos
+            artifact_name: buzzer-cut-macos
             spec_file: packaging/macos.spec
           - os: windows-latest
-            artifact_name: jorja-clipper-windows
+            artifact_name: buzzer-cut-windows
             spec_file: packaging/windows.spec
     steps:
       - uses: actions/checkout@v4
@@ -105,16 +105,16 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           cd dist
-          zip -r jorja-clipper-macos.zip "Jorja Clipper.app"
+          zip -r buzzer-cut-macos.zip "BuzzerCut.app"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact_name }}
           path: |
-            dist/jorja-clipper
-            dist/jorja-clipper.exe
-            dist/jorja-clipper-macos.zip
+            dist/buzzer-cut
+            dist/buzzer-cut.exe
+            dist/buzzer-cut-macos.zip
           if-no-files-found: warn
 
   release:
@@ -133,6 +133,6 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            artifacts/jorja-clipper-linux/*
-            artifacts/jorja-clipper-macos/*
-            artifacts/jorja-clipper-windows/*
+            artifacts/buzzer-cut-linux/*
+            artifacts/buzzer-cut-macos/*
+            artifacts/buzzer-cut-windows/*

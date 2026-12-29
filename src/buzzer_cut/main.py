@@ -1,12 +1,12 @@
-"""Main entry point for Jorja Clipper."""
+"""Main entry point for BuzzerCut."""
 
 import sys
 
 
 def main() -> None:
-    """Run the Jorja Clipper application."""
+    """Run the BuzzerCut application."""
     # Placeholder for GUI initialization
-    print("Jorja Clipper starting...")
+    print("BuzzerCut starting...")
     sys.exit(0)
 
 

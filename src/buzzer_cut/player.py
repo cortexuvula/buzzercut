@@ -1,6 +1,5 @@
 """Player wrapper around python-mpv."""
 
-import sys
 from pathlib import Path
 
 
@@ -21,7 +20,10 @@ class Player:
         self._render_ctx = None
 
     def init_with_wid(self, wid: int, gl_widget=None) -> None:
-        """Store the widget reference. mpv init happens in VideoWidget.initializeGL()."""
+        """Store the widget reference.
+
+        mpv initialization happens in VideoWidget.initializeGL().
+        """
         self._wid = wid
         self._gl_widget = gl_widget
 

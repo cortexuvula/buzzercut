@@ -1,1 +1,0 @@
-"""Jorja Clipper GUI components."""

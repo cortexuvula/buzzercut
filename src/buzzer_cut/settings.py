@@ -4,13 +4,31 @@ import json
 from pathlib import Path
 from typing import Optional
 
+APP_CONFIG_DIR = "buzzer-cut"
+LEGACY_CONFIG_DIR = "jorja-clipper"
+
 
 class Settings:
     """Manages application configuration."""
 
-    def __init__(self, config_path: Optional[Path] = None):
-        default = Path.home() / ".config" / "jorja-clipper" / "config.json"
-        self.config_path = config_path or default
+    def __init__(
+        self,
+        config_path: Optional[Path] = None,
+        legacy_path: Optional[Path] = None,
+    ):
+        if config_path is None:
+            default = Path.home() / ".config" / APP_CONFIG_DIR / "config.json"
+            if legacy_path is None:
+                legacy_path = (
+                    Path.home() / ".config" / LEGACY_CONFIG_DIR / "config.json"
+                )
+        else:
+            default = config_path
+        self.config_path = default
+        # Read-only fallback for settings saved under the legacy app-managed path.
+        # The legacy file is never modified or copied here; the next save
+        # writes to the new BuzzerCut path.
+        self.legacy_path = legacy_path
         self.buffer_before: float = 5.0
         self.buffer_after: float = 5.0
         self.clip_key: str = "C"
@@ -29,10 +47,14 @@ class Settings:
 
     def load(self) -> None:
         """Load settings from JSON file, using defaults for missing keys."""
-        if not self.config_path.exists():
-            return
+        source = self.config_path
+        if not source.exists():
+            if self.legacy_path is not None and self.legacy_path.exists():
+                source = self.legacy_path
+            else:
+                return
         try:
-            data = json.loads(self.config_path.read_text())
+            data = json.loads(source.read_text())
             self.buffer_before = data.get("buffer_before", self.buffer_before)
             self.buffer_after = data.get("buffer_after", self.buffer_after)
             self.clip_key = data.get("clip_key", self.clip_key)

@@ -1,5 +1,7 @@
 """Embeddable video widget for mpv using QOpenGLWidget."""
 
+import contextlib
+import ctypes
 import ctypes.util
 import locale
 import sys
@@ -11,8 +13,11 @@ if sys.platform == "darwin":
 
     def _patched_find_library(name):
         result = _original_find_library(name)
-        if result is None and name == 'mpv':
-            for lib_path in ["/opt/homebrew/lib/libmpv.dylib", "/usr/local/lib/libmpv.dylib"]:
+        if result is None and name == "mpv":
+            for lib_path in [
+                "/opt/homebrew/lib/libmpv.dylib",
+                "/usr/local/lib/libmpv.dylib",
+            ]:
                 if Path(lib_path).exists():
                     return lib_path
         return result
@@ -20,18 +25,14 @@ if sys.platform == "darwin":
     ctypes.util.find_library = _patched_find_library
 
 import mpv
-from PySide6.QtCore import Qt, Signal, Slot
+from PySide6.QtCore import Signal
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
 # Load OpenGL framework and set up get_proc_address on macOS
 _gl_lib = None
 if sys.platform == "darwin":
-    try:
+    with contextlib.suppress(OSError):
         _gl_lib = ctypes.CDLL("/System/Library/Frameworks/OpenGL.framework/OpenGL")
-    except OSError:
-        pass
-
-import ctypes
 
 _GetProcAddressFn = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p)
 

@@ -21,7 +21,7 @@ for lib in sorted(set(_mpv_libs)):
         _binaries.append((real, os.path.basename(lib)))
 
 a = Analysis(
-    ['../src/jorja_clipper/app.py'],
+    ['../src/buzzer_cut/app.py'],
     pathex=[],
     binaries=_binaries,
     datas=[],
@@ -41,7 +41,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='jorja-clipper',
+    name='buzzer-cut',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

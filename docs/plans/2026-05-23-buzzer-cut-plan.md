@@ -1,4 +1,4 @@
-# Jorja Clipper — Implementation Plan
+# BuzzerCut — Implementation Plan
 
 > **For Hermes:** Use subagent-driven-development skill to implement this plan task-by-task.
 
@@ -19,9 +19,9 @@
 - Create: `README.md`
 - Create: `LICENSE` (MIT)
 - Create: `.gitignore`
-- Create: `src/jorja_clipper/__init__.py`
-- Create: `src/jorja_clipper/__main__.py`
-- Create: `src/jorja_clipper/app.py`
+- Create: `src/buzzer_cut/__init__.py`
+- Create: `src/buzzer_cut/__main__.py`
+- Create: `src/buzzer_cut/app.py`
 - Create: `tests/__init__.py`
 - Create: `.github/workflows/ci.yml`
 
@@ -35,9 +35,9 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "jorja-clipper"
+name = "buzzer-cut"
 version = "0.1.0"
-description = "One-key video clipper for sports highlights"
+description = "Watch the game. Keep the moments."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
@@ -54,10 +54,10 @@ dev = [
 ]
 
 [project.scripts]
-jorja-clipper = "jorja_clipper.app:main"
+buzzer-cut = "buzzer_cut.app:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/jorja_clipper"]
+packages = ["src/buzzer_cut"]
 
 [tool.ruff]
 line-length = 100
@@ -73,9 +73,9 @@ testpaths = ["tests"]
 - [ ] **Step 2:** Create `README.md`:
 
 ```markdown
-# 🏀 Jorja Clipper
+# BuzzerCut
 
-One-key video clipper for sports highlights.
+Watch the game. Keep the moments.
 
 Watch a game video. Press **C** when something awesome happens. Get a clip saved instantly — no re-encoding, no waiting.
 
@@ -96,7 +96,7 @@ pip install .
 ## Usage
 
 ```bash
-jorja-clipper path/to/game-video.mp4
+buzzer-cut path/to/game-video.mp4
 ```
 
 ### Keyboard Shortcuts
@@ -145,31 +145,31 @@ clips/
 - [ ] **Step 5:** Create package structure:
 
 ```python
-# src/jorja_clipper/__init__.py
-"""Jorja Clipper — One-key video clipper for sports highlights."""
+# src/buzzer_cut/__init__.py
+"""BuzzerCut — Watch the game. Keep the moments."""
 
 __version__ = "0.1.0"
 ```
 
 ```python
-# src/jorja_clipper/__main__.py
-"""Allow running as `python -m jorja_clipper`."""
+# src/buzzer_cut/__main__.py
+"""Allow running as `python -m buzzer_cut`."""
 
-from jorja_clipper.app import main
+from buzzer_cut.app import main
 
 main()
 ```
 
 ```python
-# src/jorja_clipper/app.py
+# src/buzzer_cut/app.py
 """Main application entry point."""
 
 import sys
 
 
 def main():
-    """Launch Jorja Clipper."""
-    print("Jorja Clipper — not yet implemented")
+    """Launch BuzzerCut."""
+    print("BuzzerCut — not yet implemented")
     sys.exit(0)
 ```
 
@@ -241,7 +241,7 @@ git push -u origin main
 **Objective:** Build the clip-saving logic as a standalone module with no GUI dependency.
 
 **Files:**
-- Create: `src/jorja_clipper/clipper.py`
+- Create: `src/buzzer_cut/clipper.py`
 - Create: `tests/test_clipper.py`
 
 **Steps:**
@@ -259,7 +259,7 @@ from unittest.mock import patch, MagicMock
 
 import pytest
 
-from jorja_clipper.clipper import Clipper, ClipResult
+from buzzer_cut.clipper import Clipper, ClipResult
 
 
 def test_clip_result_fields():
@@ -325,7 +325,7 @@ def test_clipper_builds_output_path(tmp_path):
     assert out.suffix == ".mp4"
 
 
-@patch("jorja_clipper.clipper.subprocess.run")
+@patch("buzzer_cut.clipper.subprocess.run")
 def test_clipper_save_calls_ffmpeg(mock_run):
     """save_clip invokes ffmpeg with correct -ss/-i/-t/-c copy args."""
     mock_run.return_value = MagicMock(returncode=0, stderr="")
@@ -344,7 +344,7 @@ def test_clipper_save_calls_ffmpeg(mock_run):
     assert "copy" in args
 
 
-@patch("jorja_clipper.clipper.subprocess.run")
+@patch("buzzer_cut.clipper.subprocess.run")
 def test_clipper_save_handles_ffmpeg_failure(mock_run):
     """save_clip returns failure result when ffmpeg exits non-zero."""
     mock_run.return_value = MagicMock(returncode=1, stderr="error")
@@ -362,14 +362,14 @@ def test_clipper_save_handles_ffmpeg_failure(mock_run):
 - [ ] **Step 2:** Run tests to verify failure:
 
 ```bash
-cd jorja-clipper
+cd buzzer-cut
 pip install -e ".[dev]"
 pytest tests/test_clipper.py -v
 ```
 
 Expected: all FAIL — `cannot import name 'Clipper'`
 
-- [ ] **Step 3:** Implement `src/jorja_clipper/clipper.py`:
+- [ ] **Step 3:** Implement `src/buzzer_cut/clipper.py`:
 
 ```python
 """Core clip engine — extracts clips via ffmpeg stream-copy."""
@@ -488,7 +488,7 @@ ruff format --check src/ tests/
 - [ ] **Step 6:** Commit:
 
 ```bash
-git add src/jorja_clipper/clipper.py tests/test_clipper.py
+git add src/buzzer_cut/clipper.py tests/test_clipper.py
 git commit -m "feat: core clip engine with ffmpeg stream-copy"
 ```
 
@@ -499,7 +499,7 @@ git commit -m "feat: core clip engine with ffmpeg stream-copy"
 **Objective:** Wrap python-mpv into a clean interface for the GUI to use.
 
 **Files:**
-- Create: `src/jorja_clipper/player.py`
+- Create: `src/buzzer_cut/player.py`
 - Create: `tests/test_player.py`
 
 **Steps:**
@@ -514,7 +514,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from jorja_clipper.player import Player
+from buzzer_cut.player import Player
 
 
 def test_player_initial_state():
@@ -555,7 +555,7 @@ pytest tests/test_player.py -v
 
 Expected: FAIL — `cannot import name 'Player'`
 
-- [ ] **Step 3:** Implement `src/jorja_clipper/player.py`:
+- [ ] **Step 3:** Implement `src/buzzer_cut/player.py`:
 
 ```python
 """Player wrapper around python-mpv."""
@@ -634,7 +634,7 @@ Expected: PASS
 - [ ] **Step 5:** Commit:
 
 ```bash
-git add src/jorja_clipper/player.py tests/test_player.py
+git add src/buzzer_cut/player.py tests/test_player.py
 git commit -m "feat: player wrapper around python-mpv"
 ```
 
@@ -645,9 +645,9 @@ git commit -m "feat: player wrapper around python-mpv"
 **Objective:** Build the PySide6 main window with video widget, transport bar, and clip list sidebar.
 
 **Files:**
-- Create: `src/jorja_clipper/gui/main_window.py`
-- Create: `src/jorja_clipper/gui/clip_list.py`
-- Create: `src/jorja_clipper/gui/__init__.py`
+- Create: `src/buzzer_cut/gui/main_window.py`
+- Create: `src/buzzer_cut/gui/clip_list.py`
+- Create: `src/buzzer_cut/gui/__init__.py`
 - Create: `tests/test_gui.py`
 
 **Steps:**
@@ -660,7 +660,7 @@ git commit -m "feat: player wrapper around python-mpv"
 
 import pytest
 
-from jorja_clipper.gui.clip_list import ClipListModel
+from buzzer_cut.gui.clip_list import ClipListModel
 
 
 def test_clip_list_model_empty():
@@ -692,9 +692,9 @@ pytest tests/test_gui.py -v
 
 Expected: FAIL
 
-- [ ] **Step 3:** Create `src/jorja_clipper/gui/__init__.py` (empty)
+- [ ] **Step 3:** Create `src/buzzer_cut/gui/__init__.py` (empty)
 
-- [ ] **Step 4:** Implement `src/jorja_clipper/gui/clip_list.py`:
+- [ ] **Step 4:** Implement `src/buzzer_cut/gui/clip_list.py`:
 
 ```python
 """Clip list model and widget."""
@@ -742,7 +742,7 @@ class ClipListModel(QAbstractListModel):
         self.endInsertRows()
 ```
 
-- [ ] **Step 5:** Implement `src/jorja_clipper/gui/main_window.py`:
+- [ ] **Step 5:** Implement `src/buzzer_cut/gui/main_window.py`:
 
 ```python
 """Main application window."""
@@ -764,12 +764,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from jorja_clipper.clipper import Clipper
-from jorja_clipper.gui.clip_list import ClipListModel
+from buzzer_cut.clipper import Clipper
+from buzzer_cut.gui.clip_list import ClipListModel
 
 
 class MainWindow(QMainWindow):
-    """Main Jorja Clipper window."""
+    """Main BuzzerCut window."""
 
     def __init__(self, player, clipper: Clipper):
         super().__init__()
@@ -778,7 +778,7 @@ class MainWindow(QMainWindow):
         self._clip_count = 0
         self._current_video: Path | None = None
 
-        self.setWindowTitle("Jorja Clipper")
+        self.setWindowTitle("BuzzerCut")
         self.setMinimumSize(1200, 700)
 
         self._setup_ui()
@@ -868,7 +868,7 @@ class MainWindow(QMainWindow):
             self._current_video = Path(path)
             self._player.load(self._current_video)
             self._status.setText(f"Loaded: {self._current_video.name}")
-            self.setWindowTitle(f"Jorja Clipper — {self._current_video.name}")
+            self.setWindowTitle(f"BuzzerCut — {self._current_video.name}")
 
     def _toggle_play(self):
         """Toggle play/pause."""
@@ -899,7 +899,7 @@ class MainWindow(QMainWindow):
             self._status.setText(f"Clip failed: {result.error[:80]}")
 ```
 
-- [ ] **Step 6:** Update `src/jorja_clipper/app.py`:
+- [ ] **Step 6:** Update `src/buzzer_cut/app.py`:
 
 ```python
 """Main application entry point."""
@@ -909,13 +909,13 @@ from pathlib import Path
 
 from PySide6.QtWidgets import QApplication
 
-from jorja_clipper.clipper import Clipper
-from jorja_clipper.gui.main_window import MainWindow
-from jorja_clipper.player import Player
+from buzzer_cut.clipper import Clipper
+from buzzer_cut.gui.main_window import MainWindow
+from buzzer_cut.player import Player
 
 
 def main():
-    """Launch Jorja Clipper."""
+    """Launch BuzzerCut."""
     app = QApplication(sys.argv)
 
     player = Player()
@@ -930,7 +930,7 @@ def main():
             player.load(video_path)
             window._current_video = video_path
             window._status.setText(f"Loaded: {video_path.name}")
-            window.setWindowTitle(f"Jorja Clipper — {video_path.name}")
+            window.setWindowTitle(f"BuzzerCut — {video_path.name}")
 
     sys.exit(app.exec())
 
@@ -968,7 +968,7 @@ git commit -m "feat: GUI main window with video player, controls, and clip list"
 **Objective:** Allow configuring buffer duration (seconds before/after), output directory, and default keybinding.
 
 **Files:**
-- Create: `src/jorja_clipper/settings.py`
+- Create: `src/buzzer_cut/settings.py`
 - Create: `tests/test_settings.py`
 
 **Steps:**
@@ -984,7 +984,7 @@ from pathlib import Path
 
 import pytest
 
-from jorja_clipper.settings import Settings
+from buzzer_cut.settings import Settings
 
 
 def test_default_settings():
@@ -1017,7 +1017,7 @@ def test_settings_load_missing_file(tmp_path):
 
 - [ ] **Step 2:** Run tests to verify failure.
 
-- [ ] **Step 3:** Implement `src/jorja_clipper/settings.py`:
+- [ ] **Step 3:** Implement `src/buzzer_cut/settings.py`:
 
 ```python
 """Application settings with JSON persistence."""
@@ -1030,7 +1030,7 @@ class Settings:
     """Manages application configuration."""
 
     def __init__(self, config_path: Path | None = None):
-        self.config_path = config_path or Path.home() / ".config" / "jorja-clipper" / "config.json"
+        self.config_path = config_path or Path.home() / ".config" / "buzzer-cut" / "config.json"
         self.buffer_before: float = 5.0
         self.buffer_after: float = 5.0
         self.clip_key: str = "C"
@@ -1151,7 +1151,7 @@ def test_video(tmp_path):
 
 from pathlib import Path
 
-from jorja_clipper.clipper import Clipper
+from buzzer_cut.clipper import Clipper
 
 
 def test_full_clip_workflow(test_video, tmp_path):

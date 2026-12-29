@@ -4,7 +4,7 @@ import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from jorja_clipper.clipper import Clipper, ClipResult
+from buzzer_cut.clipper import Clipper, ClipResult
 
 
 def test_clip_result_fields():
@@ -70,7 +70,7 @@ def test_clipper_builds_output_path(tmp_path):
     assert out.suffix == ".mp4"
 
 
-@patch("jorja_clipper.clipper.subprocess.run")
+@patch("buzzer_cut.clipper.subprocess.run")
 def test_clipper_save_calls_ffmpeg(mock_run):
     """save_clip invokes ffmpeg with correct -ss/-i/-t/-c copy args."""
     mock_run.return_value = MagicMock(returncode=0, stderr="")
@@ -89,7 +89,7 @@ def test_clipper_save_calls_ffmpeg(mock_run):
     assert "copy" in args
 
 
-@patch("jorja_clipper.clipper.subprocess.run")
+@patch("buzzer_cut.clipper.subprocess.run")
 def test_clipper_save_handles_ffmpeg_failure(mock_run):
     """save_clip returns failure result when ffmpeg exits non-zero."""
     mock_run.return_value = MagicMock(returncode=1, stderr="error")

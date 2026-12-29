@@ -16,15 +16,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from jorja_clipper.clipper import Clipper
-from jorja_clipper.gui.clip_list import ClipListModel
-from jorja_clipper.gui.settings_dialog import SettingsDialog
-from jorja_clipper.gui.video_widget import VideoWidget
-from jorja_clipper.settings import Settings
+from buzzer_cut.clipper import Clipper
+from buzzer_cut.gui.clip_list import ClipListModel
+from buzzer_cut.gui.settings_dialog import SettingsDialog
+from buzzer_cut.gui.video_widget import VideoWidget
+from buzzer_cut.settings import Settings
 
 
 class MainWindow(QMainWindow):
-    """Main Jorja Clipper window."""
+    """Main BuzzerCut window."""
 
     def __init__(self, player, clipper: Clipper, settings: Settings):
         super().__init__()
@@ -34,7 +34,7 @@ class MainWindow(QMainWindow):
         self._clip_count = 0
         self._current_video = None
 
-        self.setWindowTitle("Jorja Clipper")
+        self.setWindowTitle("BuzzerCut")
         self.setMinimumSize(1200, 700)
 
         self._setup_ui()
@@ -57,6 +57,14 @@ class MainWindow(QMainWindow):
         # Video widget (mpv renders here)
         self._video_widget = VideoWidget(self._player, self)
         left_layout.addWidget(self._video_widget)
+
+        # Brand header
+        self._brand = QLabel("BuzzerCut — Watch the game. Keep the moments.")
+        self._brand.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._brand.setStyleSheet(
+            "font-size: 16px; font-weight: bold; padding: 6px;"
+        )
+        left_layout.addWidget(self._brand)
 
         # Status bar
         self._status = QLabel("No video loaded — press O to open")
@@ -127,7 +135,7 @@ class MainWindow(QMainWindow):
             self._current_video = Path(path)
             self._player.load(self._current_video)
             self._status.setText(f"Loaded: {self._current_video.name}")
-            self.setWindowTitle(f"Jorja Clipper — {self._current_video.name}")
+            self.setWindowTitle(f"BuzzerCut — {self._current_video.name}")
 
     def _toggle_play(self):
         """Toggle play/pause."""

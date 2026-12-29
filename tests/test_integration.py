@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from jorja_clipper.clipper import Clipper
+from buzzer_cut.clipper import Clipper
 
 
 def test_full_clip_workflow(test_video, tmp_path):

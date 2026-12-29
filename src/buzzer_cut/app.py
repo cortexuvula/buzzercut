@@ -5,15 +5,16 @@ from pathlib import Path
 
 from PySide6.QtWidgets import QApplication
 
-from jorja_clipper.clipper import Clipper
-from jorja_clipper.gui.main_window import MainWindow
-from jorja_clipper.player import Player
-from jorja_clipper.settings import Settings
+from buzzer_cut.clipper import Clipper
+from buzzer_cut.gui.main_window import MainWindow
+from buzzer_cut.player import Player
+from buzzer_cut.settings import Settings
 
 
 def main():
-    """Launch Jorja Clipper."""
+    """Launch BuzzerCut."""
     app = QApplication(sys.argv)
+    app.setApplicationName("BuzzerCut")
 
     settings = Settings()
     settings.load()
@@ -33,7 +34,7 @@ def main():
             player.load(video_path)
             window._current_video = video_path
             window._status.setText(f"Loaded: {video_path.name}")
-            window.setWindowTitle(f"Jorja Clipper — {video_path.name}")
+            window.setWindowTitle(f"BuzzerCut — {video_path.name}")
 
     sys.exit(app.exec())
 

@@ -1,4 +1,4 @@
-"""Settings dialog for Jorja Clipper."""
+"""Settings dialog for BuzzerCut."""
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QKeySequence
@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from jorja_clipper.settings import Settings
+from buzzer_cut.settings import Settings
 
 
 class SettingsDialog(QDialog):

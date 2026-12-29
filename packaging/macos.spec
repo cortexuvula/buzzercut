@@ -19,7 +19,7 @@ for lib in sorted(set(_mpv_libs)):
         _binaries.append((real, os.path.basename(lib)))
 
 a = Analysis(
-    ['../src/jorja_clipper/app.py'],
+    ['../src/buzzer_cut/app.py'],
     pathex=[],
     binaries=_binaries,
     datas=[],
@@ -38,7 +38,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name='jorja-clipper',
+    name='buzzer-cut',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -53,12 +53,12 @@ coll = COLLECT(
     strip=False,
     upx=True,
     upx_exclude=[],
-    name='jorja-clipper',
+    name='buzzer-cut',
 )
 
 app = BUNDLE(
     coll,
-    name='Jorja Clipper.app',
+    name='BuzzerCut.app',
     icon=None,
-    bundle_identifier='com.cortexuvula.jorja-clipper',
+    bundle_identifier='com.cortexuvula.buzzer-cut',
 )
