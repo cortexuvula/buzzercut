@@ -15,11 +15,12 @@ Static product website, master brand mark, and legacy-domain redirect bundle for
   - `apple-touch-icon.png` — `180x180` opaque touch icon.
   - `og-image.png` — `1200x630` Open Graph / social preview card.
   - `fonts/` — Locally hosted SIL Open Font License 1.1 `.woff2` subsets (`Barlow Condensed` 700/800/800i and `Plus Jakarta Sans` variable) plus `OFL.txt`.
-  - `_headers` — Cloudflare Pages response headers (`Content-Security-Policy`, `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, `Cross-Origin-Opener-Policy`, and static cache rules).
+  - `_headers` — Cloudflare Pages response headers (`Content-Security-Policy`, `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, `Cross-Origin-Opener-Policy`, and static cache rules). See [Analytics and caching](#analytics-and-caching).
   - `robots.txt` & `sitemap.xml` — Search indexing metadata for `https://buzzercut.me/`.
-- `redirect/` — Standalone deployment unit for redirecting a previous Cloudflare Pages project to `https://buzzercut.me/`:
+- `redirect/` — Redirect bundle for `www.buzzercut.me` and the previous site:
   - `_redirects` — Permanent redirect (`/* https://buzzercut.me/:splat 301`). Verify the status, destination, query and original bookmarks on the live host.
   - `_headers`, `index.html`, `404.html`, `styles.css`, `redirect.js` — `noindex, nofollow` fallback pages with zero legacy naming.
+  - Deployed on its own `www-redirect` branch of the `buzzercut` Cloudflare Pages project; see [Deployment](#deployment).
 
 ## Release Checklist (Updating Installer Links)
 
@@ -42,8 +43,24 @@ python3 -m http.server 8788 --bind 127.0.0.1 --directory website/public
 
 ## Deployment
 
-Publish only `website/public` to the `buzzercut` Cloudflare Pages project. The production branch is `main`. The `www` hostname redirects to the apex; `/site.js` and `/icon.png` keep old asset links working. Verify the six installer downloads, the 404 page, HTTPS and query-string redirects on a real deployment. A local Python server does not apply Pages routes or security headers.
+Use the directory and Pages branch for the intended hostname. Never upload the repository root or the parent `website` directory. Keep the last working deployment for rollback.
 
-Deploy `website/redirect` separately to the previous Pages project only after the new domain and downloads work. Do not upload the repository root or the parent `website` directory. Retain the last working deployment for rollback.
+| Host | Pages project | Pages branch | Upload directory |
+| --- | --- | --- | --- |
+| `buzzercut.me` | `buzzercut` | `main` | `website/public` |
+| `www.buzzercut.me` | `buzzercut` | `www-redirect` | `website/redirect` |
+| Previous site | Previous project | `main` | `website/redirect` |
+
+Publish the main site first. Verify HTTPS, the six installer links, the branded 404, `/icon.png`, and the permanent redirect from `/site.js` to `/app.js` (which returns 200). A local Python server does not apply Pages routes or headers.
+
+Keep `www.buzzercut.me` attached to the project as a custom domain with a proxied CNAME to `www-redirect.buzzercut.pages.dev`. This [Pages branch alias](https://developers.cloudflare.com/pages/how-to/custom-branch-aliases/) serves the redirect bundle independently of the apex. Do not delete it or overwrite it during a normal site release. These are Pages deployment branches, not separate Git branches.
+
+After the main site works, deploy the redirect bundle separately to each redirect target. Check that `/` and nested paths return 301 to the same path on `https://buzzercut.me/`, preserving query strings. Open bookmarked sections in a browser with and without JavaScript.
+
+### Analytics and caching
+
+Cloudflare previously added an analytics script to the homepage and 404 responses. Keep the strict content security policy and the [documented opt-out](https://developers.cloudflare.com/web-analytics/faq/): `Cache-Control: public, no-transform` on `/*`. Pages [combines matching header rules](https://developers.cloudflare.com/pages/configuration/headers/), so narrower rules add only the cache lifetime and revalidation or immutability directives. Check both the live homepage and a missing path for `no-transform` and verify that the returned HTML matches the local files without an injected script.
+
+### Shared artwork
 
 The app and the site share the same mark: keep `icon-source/buzzercut.svg`, `static/logo.svg` and `website/public/favicon.svg` byte-identical. Regenerate the desktop icons and `website/public/icon.png` when updating the mark.
