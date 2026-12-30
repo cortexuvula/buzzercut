@@ -565,8 +565,11 @@ pub fn build_nle_filter_complex(
         if has_any_output_audio {
             if clip.has_audible_audio() {
                 let mut a_filters: Vec<String> = vec![
+                    // Preserve source A/V offsets before trimming or changing speed. Resetting
+                    // to the first surviving sample would move delayed audio to clip time zero.
+                    "aresample=48000:async=1:first_pts=0".to_string(),
                     format!("atrim=start={:.6}:end={:.6}", qt.trim_start, qt.trim_end),
-                    "asetpts=PTS-STARTPTS".to_string(),
+                    format!("asetpts=PTS-{:.6}/TB", qt.trim_start),
                 ];
                 a_filters.extend(build_atempo_chain(vc.speed));
                 a_filters.push("aresample=48000:async=1:first_pts=0".to_string());

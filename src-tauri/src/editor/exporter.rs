@@ -1646,6 +1646,10 @@ impl Exporter {
                     AppError::Export("Overlay path contains non-UTF8 characters".to_string())
                 })?;
                 args.extend([
+                    "-f".to_string(),
+                    "image2".to_string(),
+                    "-pattern_type".to_string(),
+                    "none".to_string(),
                     "-loop".to_string(),
                     "1".to_string(),
                     "-framerate".to_string(),
@@ -1677,13 +1681,16 @@ impl Exporter {
                     args.extend([
                         "-c:v".to_string(),
                         "libx264".to_string(),
-                        "-profile:v".to_string(),
-                        "high".to_string(),
                         "-pix_fmt".to_string(),
                         "yuv420p".to_string(),
                         "-preset".to_string(),
                         "medium".to_string(),
                     ]);
+                    // x264's lossless mode requires High 4:4:4 Predictive even for
+                    // yuv420p input; let x264 select it when CRF 0 is requested.
+                    if custom_bitrate.is_some() || effective_crf != 0 {
+                        args.extend(["-profile:v".to_string(), "high".to_string()]);
+                    }
                     if let Some(bitrate) = custom_bitrate {
                         args.extend(["-b:v".to_string(), format!("{bitrate}k")]);
                     } else {

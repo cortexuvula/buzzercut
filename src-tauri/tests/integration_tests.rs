@@ -1959,6 +1959,127 @@ fn default_nle_clip_spec(asset_id: String, trim_start: f64, trim_end: f64) -> Nl
 }
 
 #[tokio::test]
+async fn test_nle_ge1_preserves_source_audio_delay_through_trim_and_speed() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+    let source = temp_dir.path().join("source.mp4");
+    let delayed = temp_dir.path().join("delayed.mp4");
+    create_solid_video_fixture(&source, 160, 90, 30, 1.5, "blue", Some(440)).await;
+    let remux = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(&source)
+        .args(["-itsoffset", "0.6", "-i"])
+        .arg(&source)
+        .args(["-map", "0:v", "-map", "1:a", "-c", "copy", "-t", "1.5"])
+        .arg(&delayed)
+        .output()
+        .await
+        .unwrap();
+    assert!(remux.status.success(), "{:?}", remux.stderr);
+    let prepared = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server,
+        None,
+        Some(delayed.to_string_lossy().into_owned()),
+    )
+    .await
+    .unwrap();
+
+    for (index, start, end, speed, audible_at) in [
+        (0, 0.0, 1.5, 1.0, Some(0.85)),
+        (1, 0.2, 1.4, 2.0, Some(0.35)),
+        (2, 0.0, 0.4, 1.0, None),
+    ] {
+        let mut clip = default_nle_clip_spec(prepared.asset_id.clone(), start, end);
+        clip.speed = speed;
+        let output = temp_dir.path().join(format!("delay_{index}.mp4"));
+        let (tx, _rx) = export_channel();
+        commands::export_nle_video_logic(
+            ctrl.clone(),
+            NleExportRequest {
+                clips: vec![clip],
+                transitions: vec![],
+                audio_clips: vec![],
+                overlays: vec![],
+                preset_id: ExportPresetId::DesktopOriginal,
+                framing_mode: FramingMode::Letterbox,
+                custom_export: Some(CustomExportSettings {
+                    width: Some(160),
+                    height: Some(90),
+                    ..CustomExportSettings::default()
+                }),
+                output_path: output.to_string_lossy().into_owned(),
+            },
+            tx,
+        )
+        .await
+        .unwrap();
+        let probe = Exporter::probe_media(&output).await.unwrap();
+        assert!(probe.has_audio);
+        assert!((probe.duration - (end - start) / speed).abs() < 0.04);
+        let before = sample_audio_rms(&output, 0.03, 0.1).await;
+        assert!(
+            before < 0.001,
+            "case {index}: source delay erased, early RMS={before}"
+        );
+        if let Some(time) = audible_at {
+            let during = sample_audio_rms(&output, time, 0.1).await;
+            assert!(
+                during > 0.03,
+                "case {index}: delayed tone missing, RMS={during}"
+            );
+        } else {
+            assert!(sample_audio_rms(&output, 0.2, 0.1).await < 0.001);
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_nle_ge9_lossless_crf_zero_exports_h264() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+    let source = temp_dir.path().join("source.mp4");
+    create_solid_video_fixture(&source, 160, 90, 30, 0.5, "red", None).await;
+    let prepared = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server,
+        None,
+        Some(source.to_string_lossy().into_owned()),
+    )
+    .await
+    .unwrap();
+    let output = temp_dir.path().join("lossless.mp4");
+    let (tx, _rx) = export_channel();
+    commands::export_nle_video_logic(
+        ctrl,
+        NleExportRequest {
+            clips: vec![default_nle_clip_spec(
+                prepared.asset_id,
+                0.0,
+                prepared.duration,
+            )],
+            transitions: vec![],
+            audio_clips: vec![],
+            overlays: vec![],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            custom_export: Some(CustomExportSettings {
+                crf: Some(0),
+                ..CustomExportSettings::default()
+            }),
+            output_path: output.to_string_lossy().into_owned(),
+        },
+        tx,
+    )
+    .await
+    .unwrap();
+    let probe = Exporter::probe_media(&output).await.unwrap();
+    assert_eq!(probe.video_codec.as_deref(), Some("h264"));
+    let (r, g, b) = sample_rgb_at(&output, 0.2).await;
+    assert!(r > 200 && g < 30 && b < 30, "RGB={r},{g},{b}");
+}
+
+#[tokio::test]
 async fn test_nle_ge1_speed_audio_fades_and_per_boundary_xfade() {
     let (ctrl, temp_dir) = create_test_controller();
     let server = Arc::new(Mutex::new(VideoServer::new()));
@@ -2070,6 +2191,178 @@ async fn test_nle_ge1_speed_audio_fades_and_per_boundary_xfade() {
         rms_half > 0.03,
         "clip 3 should be audible, got rms={rms_half}"
     );
+}
+
+#[tokio::test]
+async fn test_nle_ge5_gif_logo_with_literal_filename() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+    let source = temp_dir.path().join("source.mp4");
+    create_solid_video_fixture(&source, 160, 90, 30, 1.5, "blue", None).await;
+    let prepared = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(source.to_string_lossy().into_owned()),
+    )
+    .await
+    .unwrap();
+    let image = temp_dir.path().join("logo%03d.gif");
+    let image_result = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=lime:s=160x90:d=0.1",
+            "-frames:v",
+            "1",
+        ])
+        .arg(&image)
+        .output()
+        .await
+        .unwrap();
+    assert!(image_result.status.success(), "{:?}", image_result.stderr);
+    let image_asset = commands::prepare_editor_image_logic(
+        ctrl.clone(),
+        server,
+        image.to_string_lossy().into_owned(),
+    )
+    .await
+    .unwrap();
+    let output = temp_dir.path().join("gif_overlay.mp4");
+    let (tx, _rx) = export_channel();
+    commands::export_nle_video_logic(
+        ctrl,
+        NleExportRequest {
+            clips: vec![default_nle_clip_spec(
+                prepared.asset_id,
+                0.0,
+                prepared.duration,
+            )],
+            transitions: vec![],
+            audio_clips: vec![],
+            overlays: vec![ExportOverlaySpec::ImageAsset {
+                asset_id: image_asset.asset_id,
+                start_time: 0.3,
+                end_time: 1.0,
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+                opacity: 1.0,
+            }],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            custom_export: None,
+            output_path: output.to_string_lossy().into_owned(),
+        },
+        tx,
+    )
+    .await
+    .unwrap();
+    for (time, green) in [(0.1, false), (0.6, true), (1.2, false)] {
+        let (r, g, b) = sample_rgb_at(&output, time).await;
+        assert!(
+            if green {
+                g > 200 && b < 30
+            } else {
+                b > 200 && g < 30
+            },
+            "t={time}: RGB={r},{g},{b}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_nle_cancel_preserves_destination_and_cleans_staged_overlays() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+    let source = temp_dir.path().join("source.mp4");
+    create_solid_video_fixture(&source, 640, 360, 30, 8.0, "blue", Some(440)).await;
+    let prepared = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server,
+        None,
+        Some(source.to_string_lossy().into_owned()),
+    )
+    .await
+    .unwrap();
+    let png = temp_dir.path().join("overlay.png");
+    create_solid_png_fixture(&png, 64, 64, "lime").await;
+    let output_dir = temp_dir.path().join("exports");
+    std::fs::create_dir(&output_dir).unwrap();
+    let output = output_dir.join("cancelled.mp4");
+    std::fs::write(&output, b"previous export").unwrap();
+    let request = NleExportRequest {
+        clips: vec![default_nle_clip_spec(
+            prepared.asset_id,
+            0.0,
+            prepared.duration,
+        )],
+        transitions: vec![],
+        audio_clips: vec![],
+        overlays: vec![ExportOverlaySpec::RasterizedPng {
+            start_time: 0.0,
+            end_time: 8.0,
+            opacity: 0.5,
+            png_base64: encode_base64_test(&std::fs::read(png).unwrap()),
+        }],
+        preset_id: ExportPresetId::YouTube1080p,
+        framing_mode: FramingMode::BlurFill,
+        custom_export: None,
+        output_path: output.to_string_lossy().into_owned(),
+    };
+    let (tx, mut rx) = export_channel();
+    let handle = tokio::spawn(commands::export_nle_video_logic(
+        ctrl.clone(),
+        request.clone(),
+        tx,
+    ));
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while let Some(status) = rx.recv().await {
+            if matches!(status, ExportStatus::Progress(pct) if pct < 100.0) {
+                return;
+            }
+        }
+        panic!("NLE export finished without an in-progress event");
+    })
+    .await
+    .unwrap();
+    assert!(commands::cancel_export_logic(ctrl.clone()).await.unwrap());
+    let error = tokio::time::timeout(std::time::Duration::from_secs(10), handle)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(error.contains("cancel"), "{error}");
+    assert_eq!(std::fs::read(&output).unwrap(), b"previous export");
+    assert!(std::fs::read_dir(&output_dir).unwrap().all(|entry| !entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with(".buzzercut.")));
+    {
+        let guard = ctrl.lock().await;
+        assert!(!guard.is_exporting());
+        assert!(guard.active_export_cancel.is_none());
+    }
+    let mut followup = request;
+    followup.clips[0].trim_end = 0.3;
+    followup.custom_export = Some(CustomExportSettings {
+        width: Some(320),
+        height: Some(180),
+        ..CustomExportSettings::default()
+    });
+    followup.output_path = output_dir
+        .join("followup.mp4")
+        .to_string_lossy()
+        .into_owned();
+    let (tx, _rx) = export_channel();
+    assert!(commands::export_nle_video_logic(ctrl, followup, tx)
+        .await
+        .is_ok());
 }
 
 #[tokio::test]

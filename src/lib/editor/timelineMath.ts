@@ -54,10 +54,26 @@ export function clampSpeed(speed: number): number {
   return Math.min(MAX_CLIP_SPEED, Math.max(MIN_CLIP_SPEED, speed));
 }
 
-export function clipEffectiveDuration(item: NleTimelineItem): number {
+export function resolveTimelineFps(
+  items: NleTimelineItem[],
+  maxFps = 60,
+  customFps: number | null = null
+): number {
+  if (customFps !== null && Number.isFinite(customFps) && customFps >= 1 && customFps <= 120) {
+    return Math.round(customFps * 1000) / 1000;
+  }
+  const highest = items.reduce((fps, item) => {
+    const rate = item.clip.fps;
+    return Number.isFinite(rate) && rate >= 1 && rate <= 240 ? Math.max(fps, rate) : fps;
+  }, 0);
+  return Math.round(Math.min(highest || 30, maxFps) * 1000) / 1000;
+}
+
+export function clipEffectiveDuration(item: NleTimelineItem, targetFps?: number): number {
   if (item.clip.missing) return 0;
   const raw = Math.max(0, item.trim_end - item.trim_start);
-  return raw / clampSpeed(item.speed);
+  const duration = raw / clampSpeed(item.speed);
+  return targetFps ? Math.max(1, Math.round(duration * targetFps)) / targetFps : duration;
 }
 
 /**
@@ -66,14 +82,14 @@ export function clipEffectiveDuration(item: NleTimelineItem): number {
  */
 export function computeTimelineLayout(
   items: NleTimelineItem[],
-  transitions: BoundaryTransition[]
+  transitions: BoundaryTransition[],
+  targetFps = resolveTimelineFps(items)
 ): TimelineLayout {
   if (items.length === 0) {
     return { segments: [], transitions: [], totalDuration: 0 };
   }
 
-  const durations = items.map((item) => clipEffectiveDuration(item));
-  const boundaryCount = Math.max(0, items.length - 1);
+  const durations = items.map((item) => clipEffectiveDuration(item, targetFps));
 
   const effectiveTrans: EffectiveTransition[] = [];
   const segments: ClipSegment[] = [];
@@ -107,7 +123,10 @@ export function computeTimelineLayout(
       }
 
       overlap = eff;
-      const transStart = Math.max(0, cursor - overlap);
+      const maxOffset = Math.floor(Math.max(0, cursor - 0.001) * 1000) / 1000;
+      const transStart = overlap > 0
+        ? Math.max(0, Math.min(maxOffset, Math.round((cursor - overlap) * 1000) / 1000))
+        : cursor;
       effectiveTrans.push({
         boundaryIndex: bIdx,
         kind,
@@ -119,7 +138,7 @@ export function computeTimelineLayout(
       });
     }
 
-    const segStart = Math.max(0, cursor - overlap);
+    const segStart = i > 0 ? effectiveTrans[i - 1].startTime : 0;
     const segEnd = segStart + dur;
     segments.push({
       index: i,
@@ -134,9 +153,6 @@ export function computeTimelineLayout(
     });
     cursor = segEnd;
   }
-
-  // Normalize missing boundary count invariant
-  void boundaryCount;
 
   return {
     segments,

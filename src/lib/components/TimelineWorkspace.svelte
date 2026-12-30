@@ -64,21 +64,23 @@
     return ticks;
   });
 
-  function snapCandidates(exclude?: number): number[] {
-    const pts = [0, store.reelTime, store.totalDuration];
+  function snapCandidates(excludedOverlayId?: string, excludePlayhead = false): number[] {
+    const pts = [0, store.totalDuration];
+    if (!excludePlayhead) pts.push(store.reelTime);
     for (const seg of store.layout.segments) {
       pts.push(seg.startTime, seg.endTime);
     }
     for (const ov of store.overlays) {
+      if (ov.id === excludedOverlayId) continue;
       pts.push(ov.start_time, ov.end_time);
     }
-    return exclude === undefined ? pts : pts.filter((p) => Math.abs(p - exclude) > 1e-5);
+    return pts;
   }
 
-  function maybeSnap(t: number, exclude?: number): number {
+  function maybeSnap(t: number, excludedOverlayId?: string, excludePlayhead = false): number {
     if (!store.snapEnabled) return Math.max(0, t);
     const threshold = 10 / pxPerSec;
-    return snapTime(t, snapCandidates(exclude), threshold);
+    return snapTime(t, snapCandidates(excludedOverlayId, excludePlayhead), threshold);
   }
 
   function timeFromClientX(clientX: number, container: HTMLElement): number {
@@ -92,12 +94,12 @@
     const target = e.currentTarget as HTMLElement;
     target.setPointerCapture(e.pointerId);
     store.isPlaying = false;
-    store.reelTime = Math.min(store.totalDuration, maybeSnap(timeFromClientX(e.clientX, target)));
+    store.reelTime = Math.min(store.totalDuration, maybeSnap(timeFromClientX(e.clientX, target), undefined, true));
 
     const onMove = (ev: PointerEvent) => {
       store.reelTime = Math.min(
         store.totalDuration,
-        maybeSnap(timeFromClientX(ev.clientX, target))
+        maybeSnap(timeFromClientX(ev.clientX, target), undefined, true)
       );
     };
     const onUp = () => {
@@ -173,7 +175,7 @@
     const onMove = (ev: PointerEvent) => {
       const delta = (ev.clientX - startX) / pxPerSec;
       if (mode === 'move') {
-        const nextStart = maybeSnap(Math.max(0, initStart + delta), initStart);
+        const nextStart = maybeSnap(Math.max(0, initStart + delta), ov.id);
         store.updateOverlay(
           ov.id,
           {
@@ -183,10 +185,10 @@
           true
         );
       } else if (mode === 'left') {
-        const nextStart = Math.max(0, Math.min(initEnd - 0.2, maybeSnap(initStart + delta, initStart)));
+        const nextStart = Math.max(0, Math.min(initEnd - 0.2, maybeSnap(initStart + delta, ov.id)));
         store.updateOverlay(ov.id, { start_time: Math.round(nextStart * 100) / 100 }, true);
       } else {
-        const nextEnd = Math.max(initStart + 0.2, maybeSnap(initEnd + delta, initEnd));
+        const nextEnd = Math.max(initStart + 0.2, maybeSnap(initEnd + delta, ov.id));
         store.updateOverlay(ov.id, { end_time: Math.round(nextEnd * 100) / 100 }, true);
       }
     };
@@ -222,7 +224,7 @@
     const onMove = (ev: PointerEvent) => {
       const delta = (ev.clientX - startX) / pxPerSec;
       if (mode === 'move') {
-        const nextOffset = maybeSnap(Math.max(0, initOffset + delta), initOffset);
+        const nextOffset = maybeSnap(Math.max(0, initOffset + delta));
         store.updateAudioClip(
           audio.uid,
           { timeline_offset: Math.round(nextOffset * 100) / 100 },
@@ -491,7 +493,7 @@
           {/if}
           {#each store.overlays as ov (ov.id)}
             {@const leftPx = ov.start_time * pxPerSec}
-            {@const widthPx = Math.max(28, (ov.end_time - ov.start_time) * pxPerSec)}
+            {@const widthPx = Math.max(1, (ov.end_time - ov.start_time) * pxPerSec)}
             {@const selected = store.selection?.kind === 'overlay' && store.selection.id === ov.id}
             <div
               class="track-block overlay-block"
@@ -539,7 +541,7 @@
           {#each store.clips as item, idx (item.uid)}
             {@const seg = store.layout.segments[idx]}
             {@const leftPx = (seg?.startTime ?? 0) * pxPerSec}
-            {@const widthPx = Math.max(44, (seg?.duration ?? 1) * pxPerSec)}
+            {@const widthPx = Math.max(1, (seg?.duration ?? 1) * pxPerSec)}
             {@const selected = store.selection?.kind === 'clip' && store.selection.uid === item.uid}
             {@const thumb = store.thumbnails[item.clip.asset_id]}
             {@const waveD = waveformPath(
@@ -573,7 +575,7 @@
               {#if thumb && !item.clip.missing}
                 <div
                   class="thumb-strip"
-                  style="background-image: url('{thumb.stream_url}');"
+                  style="background-image: url('{thumb.stream_url}'); background-size: {item.clip.duration / Math.max(0.1, item.trim_end - item.trim_start) * 100}% 100%; background-position: {item.trim_start / Math.max(0.0001, item.clip.duration - (item.trim_end - item.trim_start)) * 100}% 0;"
                 ></div>
               {/if}
 
@@ -648,7 +650,7 @@
           {#each audioTrack0 as a (a.uid)}
             {@const dur = Math.max(0.1, a.trim_end - a.trim_start)}
             {@const leftPx = a.timeline_offset * pxPerSec}
-            {@const widthPx = Math.max(32, dur * pxPerSec)}
+            {@const widthPx = Math.max(1, dur * pxPerSec)}
             {@const selected = store.selection?.kind === 'audio' && store.selection.uid === a.uid}
             {@const waveD = waveformPath(a.audio.asset_id, a.trim_start, a.trim_end, a.audio.duration)}
             <div
@@ -694,7 +696,7 @@
           {#each audioTrack1 as a (a.uid)}
             {@const dur = Math.max(0.1, a.trim_end - a.trim_start)}
             {@const leftPx = a.timeline_offset * pxPerSec}
-            {@const widthPx = Math.max(32, dur * pxPerSec)}
+            {@const widthPx = Math.max(1, dur * pxPerSec)}
             {@const selected = store.selection?.kind === 'audio' && store.selection.uid === a.uid}
             {@const waveD = waveformPath(a.audio.asset_id, a.trim_start, a.trim_end, a.audio.duration)}
             <div

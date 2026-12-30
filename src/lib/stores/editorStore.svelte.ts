@@ -3,6 +3,7 @@ import {
   clipEffectiveDuration,
   computeSplitPoint,
   computeTimelineLayout,
+  resolveTimelineFps,
   type TimelineLayout,
 } from '$lib/editor/timelineMath';
 import {
@@ -48,7 +49,9 @@ function nextUid(prefix: string): string {
 }
 
 function cloneSnapshot(snap: UndoSnapshot): UndoSnapshot {
-  return structuredClone(snap);
+  // Entries read back from the reactive history arrays are Svelte proxies.
+  // structuredClone rejects those proxies unless they are snapshotted first.
+  return structuredClone($state.snapshot(snap));
 }
 
 export function createDefaultTimelineItem(clip: PreparedEditorClip): NleTimelineItem {
@@ -250,7 +253,7 @@ export class EditorStore {
   private inFlightWaves = new Set<string>();
 
   readonly layout: TimelineLayout = $derived(
-    computeTimelineLayout(this.clips, this.transitions)
+    computeTimelineLayout(this.clips, this.transitions, this.getEstimatedExportFps())
   );
 
   readonly totalDuration = $derived(this.layout.totalDuration);
@@ -774,7 +777,8 @@ export class EditorStore {
     patch: Partial<Omit<NleTimelineItem, 'uid' | 'clip'>>,
     coalesce = false
   ) {
-    if (!coalesce) this.pushUndo();
+    if (coalesce) this.beginTransaction();
+    else this.pushUndo();
     this.clips = this.clips.map((c) => (c.uid === uid ? { ...c, ...patch } : c));
     this.clampPlayhead();
     if (!coalesce) this.scheduleSave();
@@ -782,7 +786,8 @@ export class EditorStore {
 
   setTransition(boundaryIndex: number, transition: BoundaryTransition, coalesce = false) {
     if (boundaryIndex < 0 || boundaryIndex >= this.transitions.length) return;
-    if (!coalesce) this.pushUndo();
+    if (coalesce) this.beginTransaction();
+    else this.pushUndo();
     this.transitions = this.transitions.map((t, i) =>
       i === boundaryIndex ? { ...transition } : t
     );
@@ -818,7 +823,8 @@ export class EditorStore {
     patch: Partial<Omit<AudioTrackItem, 'uid' | 'audio'>>,
     coalesce = false
   ) {
-    if (!coalesce) this.pushUndo();
+    if (coalesce) this.beginTransaction();
+    else this.pushUndo();
     this.audioClips = this.audioClips.map((a) => (a.uid === uid ? { ...a, ...patch } : a));
     if (!coalesce) this.scheduleSave();
   }
@@ -847,7 +853,8 @@ export class EditorStore {
     patch: Partial<Omit<EditorOverlayItem, 'id'>>,
     coalesce = false
   ) {
-    if (!coalesce) this.pushUndo();
+    if (coalesce) this.beginTransaction();
+    else this.pushUndo();
     this.overlays = this.overlays.map((o) => (o.id === id ? { ...o, ...patch } : o));
     if (!coalesce) this.scheduleSave();
   }
@@ -965,6 +972,9 @@ export class EditorStore {
   }
 
   async deleteProject(projectId: string) {
+    // Drain both the debounce payload and any in-flight write before deleting;
+    // switchProject/createNewProject also flush and must never recreate this row.
+    await this.flushSave();
     await api.deleteEditorProject(projectId);
     await this.refreshProjects();
     if (projectId === this.projectId) {
@@ -997,7 +1007,13 @@ export class EditorStore {
     return { width: 1920, height: 1080 };
   }
 
+  getEstimatedExportFps(): number {
+    const presetCap = this.activePreset?.max_fps ??
+      (['instagram_square', 'instagram_portrait', 'twitter_x'].includes(this.presetId) ? 30 : 60);
+    return resolveTimelineFps(this.clips, presetCap, this.customExportEnabled ? this.customExport.fps : null);
+  }
+
   getClipDuration(item: NleTimelineItem): number {
-    return clipEffectiveDuration(item);
+    return clipEffectiveDuration(item, this.getEstimatedExportFps());
   }
 }
