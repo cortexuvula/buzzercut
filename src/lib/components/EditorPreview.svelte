@@ -277,6 +277,9 @@
             tabindex="-1"
             aria-hidden="true"
             class="video-bg"
+            onloadedmetadata={() => {
+              if (fgVideo) syncBgVideo(fgVideo.currentTime, !fgVideo.paused);
+            }}
           >
             <track kind="captions" />
           </video>

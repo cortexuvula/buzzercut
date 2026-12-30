@@ -60,6 +60,7 @@
   let isChoosingOutput = $state(false);
   let isLeaving = $state(false);
   let exportTask: Promise<void> | null = null;
+  let assetsReleased = false;
 
   let draftLoaded = false;
   let draftSaveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -179,11 +180,11 @@
     (async () => {
       try {
         const loadedPresets = await api.getExportPresets();
-        if (!mounted) return;
+        if (!mounted || isLeaving) return;
         presets = loadedPresets;
 
         const savedDraft = await api.loadEditorDraft(sourceVideoPath || null);
-        if (!mounted) return;
+        if (!mounted || isLeaving) return;
 
         if (savedDraft) {
           presetId = savedDraft.preset_id;
@@ -202,7 +203,7 @@
           for (const clip of chronological) {
             try {
               const prepared = await api.prepareEditorClip(clip.id, null);
-              if (!mounted) return;
+              if (!mounted || isLeaving) return;
               preparedItems.push({
                 uid: nextUid(),
                 clip: prepared,
@@ -210,6 +211,7 @@
                 trim_end: prepared.duration,
               });
             } catch (e) {
+              if (!mounted || isLeaving) return;
               console.warn('Skipping unavailable clip during editor init:', clip.clip_path, e);
             }
           }
@@ -219,7 +221,9 @@
         selectedIndex = items.length > 0 ? 0 : -1;
         draftLoaded = true;
       } catch (e) {
-        onToast('Failed to initialize editor: ' + (e instanceof Error ? e.message : String(e)), 'error');
+        if (mounted && !isLeaving) {
+          onToast('Failed to initialize editor: ' + (e instanceof Error ? e.message : String(e)), 'error');
+        }
       } finally {
         if (mounted) {
           isInitializing = false;
@@ -232,7 +236,7 @@
       if (draftSaveTimer) {
         flushDraft().catch((err) => console.error('Failed to auto-save editor draft:', err));
       }
-      if (!isExporting) {
+      if (!assetsReleased && !isExporting) {
         api.releaseEditorAssets().catch((err) => {
           console.error('Failed to release editor preview assets:', err);
         });
@@ -405,9 +409,8 @@
         await exportTask;
       }
       await flushDraft();
-      await api.releaseEditorAssets().catch((err) => {
-        console.error('Failed to release editor preview assets:', err);
-      });
+      await api.releaseEditorAssets();
+      assetsReleased = true;
       onBack();
     } catch (err) {
       onToast(`Could not return to Clipping: ${String(err)}`, 'error');
@@ -436,7 +439,7 @@
       Preparing clips for editor...
     </div>
   {:else}
-    <div class="editor-body" inert={addClipsOpen}>
+    <div class="editor-body" inert={addClipsOpen || isLeaving || isChoosingOutput}>
       <div class="workspace-col">
         <div class="preview-slot">
           <EditorPreview

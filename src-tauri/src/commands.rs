@@ -582,9 +582,22 @@ pub async fn prepare_editor_clip_logic(
     clip_id: Option<i64>,
     external_path: Option<String>,
 ) -> Result<PreparedEditorClip, String> {
+    prepare_editor_clip_for_generation(controller, video_server, clip_id, external_path, None).await
+}
+
+async fn prepare_editor_clip_for_generation(
+    controller: Arc<Mutex<Controller>>,
+    video_server: Arc<Mutex<VideoServer>>,
+    clip_id: Option<i64>,
+    external_path: Option<String>,
+    draft_generation: Option<u64>,
+) -> Result<PreparedEditorClip, String> {
     // Phase 1: Resolve authoritative path and clips cache dir under brief lock
-    let (raw_path, clips_dir) = {
+    let (raw_path, clips_dir, generation) = {
         let ctrl = controller.lock().await;
+        if draft_generation.is_some_and(|generation| generation != ctrl.editor_generation) {
+            return Err("Editor closed while preparing clips".to_string());
+        }
         let path = match (clip_id, external_path) {
             (Some(id), _) => {
                 let clip = ctrl
@@ -604,7 +617,7 @@ pub async fn prepare_editor_clip_logic(
                 return Err("Either clip_id or external_path must be provided".to_string());
             }
         };
-        (path, ctrl.clips_dir.clone())
+        (path, ctrl.clips_dir.clone(), ctrl.editor_generation)
     }; // Controller lock dropped
 
     // Phase 2: Probe and convert (if needed for preview) without holding any locks
@@ -643,6 +656,15 @@ pub async fn prepare_editor_clip_logic(
 
     // Phase 3: Lock Controller -> VideoServer in strict hierarchy, register asset
     let mut ctrl = controller.lock().await;
+    if ctrl.editor_generation != generation {
+        return Err("Editor closed while preparing clips".to_string());
+    }
+    if !preview_path.is_file() {
+        return Err(format!(
+            "Clip preview is no longer available: {}",
+            preview_path.display()
+        ));
+    }
     let (asset_id, stream_url) = {
         let mut server = video_server.lock().await;
         server.register_asset(preview_path.clone())?
@@ -721,14 +743,14 @@ pub async fn load_editor_draft_logic(
     video_server: Arc<Mutex<VideoServer>>,
     source_video_path: Option<String>,
 ) -> Result<Option<LoadedEditorDraft>, String> {
-    let (draft_key, raw_draft) = {
+    let (draft_key, raw_draft, generation) = {
         let ctrl = controller.lock().await;
         let key = normalize_draft_key(source_video_path.as_deref(), ctrl.current_video.as_deref());
         let stored = ctrl
             .store
             .get_editor_draft(&key)
             .map_err(|e| e.to_string())?;
-        (key, stored)
+        (key, stored, ctrl.editor_generation)
     };
 
     let Some((draft_json, updated_at)) = raw_draft else {
@@ -740,13 +762,17 @@ pub async fn load_editor_draft_logic(
 
     let mut hydrated_items = Vec::with_capacity(draft.items.len());
     for (idx, item) in draft.items.into_iter().enumerate() {
-        let prepared = prepare_editor_clip_logic(
+        let prepared = prepare_editor_clip_for_generation(
             controller.clone(),
             video_server.clone(),
             item.clip_id,
             item.clip_id.is_none().then(|| item.source_path.clone()),
+            Some(generation),
         )
         .await;
+        if controller.lock().await.editor_generation != generation {
+            return Err("Editor closed while loading draft".to_string());
+        }
 
         match prepared {
             Ok(clip) => {

@@ -555,7 +555,7 @@ pub fn build_filter_complex(
 
     let (target_w, target_h) =
         resolve_target_dimensions(preset_id, clips[0].probe.width, clips[0].probe.height)?;
-    let target_fps = resolve_target_fps(preset_id, clips);
+    let target_fps = (resolve_target_fps(preset_id, clips) * 1_000.0).round() / 1_000.0;
     let effective_transitions = compute_effective_transitions(&durations, requested_transition);
     let total_duration = compute_total_duration(&durations, &effective_transitions);
     let has_any_audio = clips.iter().any(|c| c.probe.has_audio);
@@ -574,13 +574,11 @@ pub fn build_filter_complex(
     for (i, clip) in clips.iter().enumerate() {
         let (start, end) = trimmed_bounds[i];
         let seg_dur = durations[i];
+        let first_frame = (start * target_fps).floor();
+        let end_frame = first_frame + (seg_dur * target_fps).round().max(1.0);
 
         let base_v = format!(
-            "[{i}:V:0]trim=start={start:.3}:end={end:.3},setpts=PTS-STARTPTS,fps={fps:.3},settb=AVTB",
-            i = i,
-            start = start,
-            end = end,
-            fps = target_fps,
+            "[{i}:V:0]fps={target_fps:.3}:start_time=0:round=up,trim=start_frame={first_frame:.0}:end_frame={end_frame:.0},setpts=PTS-STARTPTS,settb=AVTB",
         );
 
         match framing_mode {
@@ -616,7 +614,7 @@ pub fn build_filter_complex(
         if has_any_audio {
             if clip.probe.has_audio {
                 chains.push(format!(
-                    "[{i}:a:0]atrim=start={start:.3}:end={end:.3},asetpts=PTS-STARTPTS,aresample=48000:async=1,aformat=sample_fmts=fltp:channel_layouts=stereo,apad=whole_dur={seg_dur:.3}[a{i}]",
+                    "[{i}:a:0]atrim=start={start:.6}:end={end:.6},asetpts=PTS-{start:.6}/TB,aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo,apad=whole_dur={seg_dur:.6},atrim=duration={seg_dur:.6}[a{i}]",
                 ));
             } else {
                 chains.push(format!(
@@ -933,8 +931,8 @@ fn parse_media_probe_json(json_str: &str) -> AppResult<MediaProbeInfo> {
         .and_then(|s| s.parse::<f64>().ok())
         .filter(|d| d.is_finite() && *d > 0.0);
 
-    let duration = format_duration
-        .or(stream_duration)
+    let duration = stream_duration
+        .or(format_duration)
         .ok_or_else(|| AppError::Export("Could not determine video duration".to_string()))?;
 
     let has_audio = audio_codec.is_some();
@@ -1292,7 +1290,11 @@ impl Exporter {
         let mut out_guard = TempFileGuard::reserve(temp_out)?;
 
         let build_args = |script_flag: &str| -> AppResult<Vec<String>> {
-            let mut args: Vec<String> = vec!["-nostdin".to_string()];
+            let mut args: Vec<String> = vec![
+                "-nostdin".to_string(),
+                "-abort_on".to_string(),
+                "empty_output_stream".to_string(),
+            ];
             for clip in clips {
                 let input_str = clip.source_path.to_str().ok_or_else(|| {
                     AppError::Export("Clip path contains non-UTF8 characters".to_string())
@@ -1537,46 +1539,13 @@ impl Exporter {
         }
         let size = meta.len();
 
-        if let Err(e) = std::fs::rename(out_guard.path(), output_path) {
-            #[cfg(windows)]
-            {
-                let is_existing_regular_file = std::fs::symlink_metadata(output_path)
-                    .map(|m| m.is_file())
-                    .unwrap_or(false);
-                if is_existing_regular_file {
-                    std::fs::remove_file(output_path).map_err(|e_rm| {
-                        AppError::Export(format!(
-                            "Failed to finalize export file {}: {} (initial: {})",
-                            output_path.display(),
-                            e_rm,
-                            e
-                        ))
-                    })?;
-                    std::fs::rename(out_guard.path(), output_path).map_err(|e2| {
-                        AppError::Export(format!(
-                            "Failed to finalize export file {}: {} (initial: {})",
-                            output_path.display(),
-                            e2,
-                            e
-                        ))
-                    })?;
-                } else {
-                    return Err(AppError::Export(format!(
-                        "Failed to finalize export file {}: {}",
-                        output_path.display(),
-                        e
-                    )));
-                }
-            }
-            #[cfg(not(windows))]
-            {
-                return Err(AppError::Export(format!(
-                    "Failed to finalize export file {}: {}",
-                    output_path.display(),
-                    e
-                )));
-            }
-        }
+        std::fs::rename(out_guard.path(), output_path).map_err(|err| {
+            AppError::Export(format!(
+                "Failed to finalize export file {}: {}",
+                output_path.display(),
+                err
+            ))
+        })?;
 
         out_guard.disarm();
         Ok(size)

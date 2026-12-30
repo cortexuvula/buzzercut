@@ -126,27 +126,25 @@
     {/each}
   </div>
 
-  {#if presetId !== 'desktop_original'}
-    <div class="control-group">
-      <span class="group-label">Framing Mode</span>
-      <div class="segmented" role="radiogroup" aria-label="Aspect-ratio framing mode">
-        {#each FRAMING_OPTIONS as opt (opt.value)}
-          <button
-            type="button"
-            role="radio"
-            aria-checked={framingMode === opt.value}
-            class="seg-btn"
-            class:active={framingMode === opt.value}
-            onclick={() => onSelectFraming(opt.value)}
-            disabled={isExporting}
-            title={opt.hint}
-          >
-            {opt.label}
-          </button>
-        {/each}
-      </div>
+  <div class="control-group">
+    <span class="group-label">Framing Mode</span>
+    <div class="segmented" role="radiogroup" aria-label="Aspect-ratio framing mode">
+      {#each FRAMING_OPTIONS as opt (opt.value)}
+        <button
+          type="button"
+          role="radio"
+          aria-checked={framingMode === opt.value}
+          class="seg-btn"
+          class:active={framingMode === opt.value}
+          onclick={() => onSelectFraming(opt.value)}
+          disabled={isExporting}
+          title={opt.hint}
+        >
+          {opt.label}
+        </button>
+      {/each}
     </div>
-  {/if}
+  </div>
 
   <div class="control-group">
     <span class="group-label">Clip Transitions</span>

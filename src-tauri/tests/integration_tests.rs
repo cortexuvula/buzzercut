@@ -509,10 +509,11 @@ async fn test_editor_export_mixed_silent_and_audio_clips_ge1() {
     let (ctrl, temp_dir) = create_test_controller();
     let server = Arc::new(Mutex::new(VideoServer::new()));
 
+    let unshifted_audio = temp_dir.path().join("unshifted_audio.mp4");
     let audio_clip = temp_dir.path().join("with_audio.mp4");
     let silent_clip = temp_dir.path().join("silent.mp4");
     make_fixture_video(
-        &audio_clip,
+        &unshifted_audio,
         320,
         180,
         30,
@@ -523,6 +524,17 @@ async fn test_editor_export_mixed_silent_and_audio_clips_ge1() {
         "libx264",
     )
     .await;
+    let remux = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(&unshifted_audio)
+        .args(["-itsoffset", "0.6", "-i"])
+        .arg(&unshifted_audio)
+        .args(["-map", "0:v", "-map", "1:a", "-c", "copy", "-t", "1.5"])
+        .arg(&audio_clip)
+        .output()
+        .await
+        .unwrap();
+    assert!(remux.status.success(), "{:?}", remux.stderr);
     make_fixture_video(
         &silent_clip,
         320,
@@ -586,7 +598,7 @@ async fn test_editor_export_mixed_silent_and_audio_clips_ge1() {
     assert!(probed.has_audio);
     assert_eq!(probed.audio_codec.as_deref(), Some("aac"));
     assert!((probed.duration - 2.7).abs() < 0.35);
-    for (start, silent) in [("0.25", false), ("2.0", true)] {
+    for (start, silent) in [("0.25", true), ("0.75", false), ("2.0", true)] {
         let audio = Command::new("ffmpeg")
             .args(["-v", "error", "-ss", start, "-i"])
             .arg(&out_path)
@@ -731,7 +743,6 @@ async fn test_editor_export_heterogeneous_resolutions_odd_dims_fps_ge3() {
     let (ctrl, temp_dir) = create_test_controller();
     let server = Arc::new(Mutex::new(VideoServer::new()));
 
-    // Odd-dimension portrait clip (181x321, yuv444p, 24fps) + landscape clip (320x240, 30fps)
     let odd_portrait = temp_dir.path().join("odd_portrait.mp4");
     let landscape = temp_dir.path().join("landscape.mp4");
     make_fixture_video(
@@ -746,10 +757,27 @@ async fn test_editor_export_heterogeneous_resolutions_odd_dims_fps_ge3() {
         "libx264",
     )
     .await;
-    make_fixture_video(
-        &landscape, 320, 240, 30, 1.0, "orange", false, "yuv420p", "libx264",
-    )
-    .await;
+    let make_vfr = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=orange:s=320x240:r=30:d=1",
+            "-vf",
+            "setsar=4/3,select='eq(n,0)+eq(n,12)+eq(n,13)+eq(n,24)+eq(n,29)'",
+            "-fps_mode",
+            "vfr",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(&landscape)
+        .output()
+        .await;
+    assert!(make_vfr.unwrap().status.success());
 
     let p1 = commands::prepare_editor_clip_logic(
         ctrl.clone(),
@@ -782,8 +810,8 @@ async fn test_editor_export_heterogeneous_resolutions_odd_dims_fps_ge3() {
                 },
                 TimelineClipSpec {
                     asset_id: p2.asset_id,
-                    trim_start: 0.0,
-                    trim_end: p2.duration,
+                    trim_start: 0.1,
+                    trim_end: 0.35,
                 },
             ],
             preset_id: ExportPresetId::DesktopOriginal,
@@ -799,7 +827,29 @@ async fn test_editor_export_heterogeneous_resolutions_odd_dims_fps_ge3() {
     let probed = Exporter::probe_media(&out_path).await.unwrap();
     assert_eq!((probed.width, probed.height), (182, 322));
     assert_eq!(probed.pix_fmt.as_deref(), Some("yuv420p"));
-    assert!((probed.duration - 2.0).abs() < 0.35);
+    assert!(
+        (probed.duration - 1.25).abs() < 0.06,
+        "expected both clips to contribute frames; got {}s",
+        probed.duration
+    );
+    assert!((probed.fps - 24.0).abs() < 0.01);
+    let sar = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=sample_aspect_ratio",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(&out_path)
+        .output()
+        .await
+        .unwrap();
+    assert!(sar.status.success());
+    assert_eq!(String::from_utf8(sar.stdout).unwrap().trim(), "1:1");
 }
 
 #[tokio::test]
@@ -812,6 +862,27 @@ async fn test_editor_prepare_external_mkv_clip_ge4() {
         &mkv_path, 320, 180, 30, 1.2, "cyan", true, "yuv420p", "mpeg4",
     )
     .await;
+
+    let prepare_before_close = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(mkv_path.to_string_lossy().into_owned()),
+    );
+    tokio::pin!(prepare_before_close);
+    tokio::select! {
+        biased;
+        _ = &mut prepare_before_close => panic!("Preparation completed without yielding"),
+        _ = std::future::ready(()) => {}
+    }
+    commands::release_editor_assets_logic(ctrl.clone(), server.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        prepare_before_close.await.unwrap_err(),
+        "Editor closed while preparing clips"
+    );
+    assert!(ctrl.lock().await.protected_cache_paths().is_empty());
 
     let prepared = commands::prepare_editor_clip_logic(
         ctrl.clone(),
@@ -1122,6 +1193,7 @@ async fn test_editor_export_rejects_input_collision_and_cleans_temp_files_ge7() 
     let out_dir = temp_dir.path().join("exports");
     std::fs::create_dir_all(&out_dir).unwrap();
     let out_file = out_dir.join("clean_export.mp4");
+    std::fs::write(&out_file, b"previous export").unwrap();
     let request = ExportRequest {
         clips: vec![TimelineClipSpec {
             asset_id: prepared.asset_id,
@@ -1137,7 +1209,7 @@ async fn test_editor_export_rejects_input_collision_and_cleans_temp_files_ge7() 
     commands::export_video_logic(ctrl.clone(), request.clone(), tx)
         .await
         .unwrap();
-    assert!(out_file.exists());
+    assert!(Exporter::probe_media(&out_file).await.is_ok());
 
     let directory_target = out_dir.join("directory.mp4");
     std::fs::create_dir(&directory_target).unwrap();

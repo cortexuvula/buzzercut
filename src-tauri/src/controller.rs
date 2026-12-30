@@ -59,6 +59,7 @@ pub struct Controller {
     pub export_semaphore: Arc<Semaphore>,
     /// Cancellation signal for the running export.
     pub active_export_cancel: Option<watch::Sender<bool>>,
+    pub(crate) editor_generation: u64,
     /// Backend-authoritative registry mapping opaque `asset_id`s to clip paths
     /// and probed metadata for editor preview and export.
     pub registered_editor_assets: HashMap<String, RegisteredEditorAsset>,
@@ -109,6 +110,7 @@ impl Controller {
             active_conversion_abort: None,
             export_semaphore: Arc::new(Semaphore::new(1)),
             active_export_cancel: None,
+            editor_generation: 0,
             registered_editor_assets: HashMap::new(),
         })
     }
@@ -140,6 +142,7 @@ impl Controller {
     /// Clear registered editor preview assets when closing the Video Editor so
     /// unused converted preview files can expire during background cleanup.
     pub fn release_editor_assets(&mut self) {
+        self.editor_generation = self.editor_generation.wrapping_add(1);
         self.registered_editor_assets.clear();
     }
 
