@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -9,9 +10,21 @@ use tokio::sync::Semaphore;
 use tokio::task::AbortHandle;
 
 use crate::clipper::Clipper;
+use crate::editor::MediaProbeInfo;
 use crate::error::{AppError, AppResult};
 use crate::settings::Settings;
 use crate::storage::{Clip, ClipStore};
+
+/// Backend-verified clip or external media asset registered for the Video Editor.
+#[derive(Debug, Clone)]
+pub struct RegisteredEditorAsset {
+    pub asset_id: String,
+    pub clip_id: Option<i64>,
+    pub source_path: PathBuf,
+    pub preview_path: PathBuf,
+    pub stream_url: String,
+    pub probe: MediaProbeInfo,
+}
 
 static WRITE_PROBE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -42,6 +55,14 @@ pub struct Controller {
     /// Abort handle for current media probing/conversion so a newer
     /// `open_video` call cancels stale work immediately.
     pub active_conversion_abort: Option<AbortHandle>,
+    /// Single-permit semaphore serializing video editor exports.
+    pub export_semaphore: Arc<Semaphore>,
+    /// Abort handle for the currently running video export so `cancel_export`
+    /// can terminate FFmpeg immediately.
+    pub active_export_abort: Option<AbortHandle>,
+    /// Backend-authoritative registry mapping opaque `asset_id`s to clip paths
+    /// and probed metadata for editor preview and export.
+    pub registered_editor_assets: HashMap<String, RegisteredEditorAsset>,
 }
 
 impl Controller {
@@ -87,12 +108,20 @@ impl Controller {
             clip_semaphore: Arc::new(Semaphore::new(1)),
             open_generation: 0,
             active_conversion_abort: None,
+            export_semaphore: Arc::new(Semaphore::new(1)),
+            active_export_abort: None,
+            registered_editor_assets: HashMap::new(),
         })
     }
 
     /// Returns true if a clip extraction currently holds the clip permit.
     pub fn is_clipping(&self) -> bool {
         self.clip_semaphore.available_permits() == 0
+    }
+
+    /// Returns true if a highlight reel export currently holds the export permit.
+    pub fn is_exporting(&self) -> bool {
+        self.export_semaphore.available_permits() == 0
     }
 
     /// Update application settings with validation.
@@ -197,6 +226,46 @@ impl Controller {
                 }
                 Err(e) => {
                     // Transient I/O or permission error — preserve DB history.
+                    eprintln!(
+                        "[controller] Could not inspect clip {}: {}",
+                        clip_path.display(),
+                        e
+                    );
+                    valid_clips.push(clip);
+                }
+            }
+        }
+
+        if !stale_ids.is_empty() {
+            if let Err(e) = self.store.delete_clips(&stale_ids) {
+                eprintln!("[controller] Failed to prune stale clip entries: {}", e);
+            }
+        }
+
+        Ok(valid_clips)
+    }
+
+    /// Fetch clips across all videos in history, applying the same stale-file
+    /// pruning semantics as `fetch_clips_for_video`.
+    pub fn fetch_all_clips(&self) -> AppResult<Vec<Clip>> {
+        let clips = self.store.get_all_clips()?;
+        let mut valid_clips = Vec::with_capacity(clips.len());
+        let mut stale_ids = Vec::new();
+
+        for clip in clips {
+            let clip_path = Path::new(&clip.clip_path);
+            match std::fs::metadata(clip_path) {
+                Ok(meta) if meta.is_file() => valid_clips.push(clip),
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    let parent_exists = clip_path.parent().map(|p| p.exists()).unwrap_or(false);
+                    if parent_exists {
+                        stale_ids.push(clip.id);
+                    } else {
+                        valid_clips.push(clip);
+                    }
+                }
+                Err(e) => {
                     eprintln!(
                         "[controller] Could not inspect clip {}: {}",
                         clip_path.display(),

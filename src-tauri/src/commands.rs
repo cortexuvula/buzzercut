@@ -7,14 +7,56 @@ use tokio::task::JoinHandle;
 use tokio::time::Duration;
 
 use crate::clipper::{ClipResult, Clipper};
-use crate::controller::Controller;
+use crate::controller::{Controller, RegisteredEditorAsset};
 use crate::converter::{ConversionStatus, Converter};
+use crate::editor::{
+    build_filter_complex, export_presets, validate_transition_secs, EditorDraft, ExportPresetId,
+    ExportPresetInfo, ExportRequest, ExportResult, ExportStatus, Exporter, FramingMode,
+    ResolvedTimelineClip,
+};
 use crate::settings::Settings;
 use crate::storage::Clip;
 use crate::video_server::VideoServer;
 
 const CONVERSION_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
 const CLIP_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const EXPORT_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
+const GLOBAL_DRAFT_KEY: &str = "__global__";
+
+/// Prepared clip/media asset ready for Video Editor preview and export.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PreparedEditorClip {
+    pub asset_id: String,
+    pub clip_id: Option<i64>,
+    pub source_path: String,
+    pub file_name: String,
+    pub stream_url: String,
+    pub duration: f64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub has_audio: bool,
+    pub missing: bool,
+}
+
+/// Hydrated timeline item inside a loaded editor draft.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct LoadedEditorDraftItem {
+    pub clip: PreparedEditorClip,
+    pub trim_start: f64,
+    pub trim_end: f64,
+}
+
+/// Hydrated editor draft returned by `load_editor_draft`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct LoadedEditorDraft {
+    pub source_video_path: String,
+    pub items: Vec<LoadedEditorDraftItem>,
+    pub preset_id: ExportPresetId,
+    pub framing_mode: FramingMode,
+    pub transition_secs: f64,
+    pub updated_at: Option<String>,
+}
 
 /// Response from opening a video, including playback path, authenticated stream
 /// URL, and probed metadata.
@@ -503,6 +545,515 @@ pub async fn save_settings(
     settings: Settings,
 ) -> Result<(), String> {
     save_settings_logic(state.inner().clone(), settings).await
+}
+
+/// Return all curated export presets.
+pub fn get_export_presets_logic() -> Vec<ExportPresetInfo> {
+    export_presets()
+}
+
+#[tauri::command]
+pub async fn get_export_presets() -> Result<Vec<ExportPresetInfo>, String> {
+    Ok(get_export_presets_logic())
+}
+
+/// Core logic for fetching all saved clips across all videos in history.
+pub async fn get_all_clips_logic(controller: Arc<Mutex<Controller>>) -> Result<Vec<Clip>, String> {
+    let ctrl = controller.lock().await;
+    ctrl.fetch_all_clips().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_all_clips(state: State<'_, Arc<Mutex<Controller>>>) -> Result<Vec<Clip>, String> {
+    get_all_clips_logic(state.inner().clone()).await
+}
+
+/// Core 3-phase logic for preparing a clip (from SQLite history by `clip_id`, or
+/// an external video file by `external_path`) for Video Editor preview and export.
+///
+/// - Resolves `clip_id` authoritatively from SQLite.
+/// - Probes metadata via `ffprobe` and converts non-web external clips for preview
+///   (`GE4`) while preserving the original source path for export.
+/// - Registers the preview file under an opaque `asset_id` on `VideoServer` (`GE9`).
+pub async fn prepare_editor_clip_logic(
+    controller: Arc<Mutex<Controller>>,
+    video_server: Arc<Mutex<VideoServer>>,
+    clip_id: Option<i64>,
+    external_path: Option<String>,
+) -> Result<PreparedEditorClip, String> {
+    // Phase 1: Resolve authoritative path and clips cache dir under brief lock
+    let (raw_path, clips_dir) = {
+        let ctrl = controller.lock().await;
+        let path = match (clip_id, external_path) {
+            (Some(id), _) => {
+                let clip = ctrl
+                    .store
+                    .get_clip_by_id(id)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("Clip id={} not found in history", id))?;
+                PathBuf::from(clip.clip_path)
+            }
+            (None, Some(ext)) => {
+                let trimmed = ext.trim();
+                if trimmed.is_empty() {
+                    return Err("External video path cannot be empty".to_string());
+                }
+                PathBuf::from(trimmed)
+            }
+            (None, None) => {
+                return Err("Either clip_id or external_path must be provided".to_string());
+            }
+        };
+        (path, ctrl.clips_dir.clone())
+    }; // Controller lock dropped
+
+    // Phase 2: Probe and convert (if needed for preview) without holding any locks
+    let meta = tokio::fs::metadata(&raw_path)
+        .await
+        .map_err(|e| format!("Clip file not accessible '{}': {}", raw_path.display(), e))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "Clip path is not a regular file: {}",
+            raw_path.display()
+        ));
+    }
+
+    let source_path = std::fs::canonicalize(&raw_path).unwrap_or(raw_path);
+    let probe = Exporter::probe_media(&source_path)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let can_play_directly = Converter::can_play_directly(&source_path)
+        .await
+        .map_err(|e| e.to_string())?;
+    let preview_path = if can_play_directly {
+        source_path.clone()
+    } else {
+        let (noop_tx, mut noop_rx) = mpsc::channel::<ConversionStatus>(32);
+        let drain = tokio::spawn(async move { while noop_rx.recv().await.is_some() {} });
+        let converted = Converter::convert_to_mp4(&source_path, &clips_dir, noop_tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        let _ = drain.await;
+        converted
+    };
+
+    // Phase 3: Lock Controller -> VideoServer in strict hierarchy, register asset
+    let mut ctrl = controller.lock().await;
+    let (asset_id, stream_url) = {
+        let mut server = video_server.lock().await;
+        server.register_asset(preview_path.clone())?
+    };
+
+    let file_name = source_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| source_path.to_string_lossy().to_string());
+
+    let asset = RegisteredEditorAsset {
+        asset_id: asset_id.clone(),
+        clip_id,
+        source_path: source_path.clone(),
+        preview_path,
+        stream_url: stream_url.clone(),
+        probe: probe.clone(),
+    };
+    ctrl.registered_editor_assets
+        .insert(asset_id.clone(), asset);
+
+    Ok(PreparedEditorClip {
+        asset_id,
+        clip_id,
+        source_path: source_path.to_string_lossy().to_string(),
+        file_name,
+        stream_url,
+        duration: probe.duration,
+        width: probe.width,
+        height: probe.height,
+        fps: probe.fps,
+        has_audio: probe.has_audio,
+        missing: false,
+    })
+}
+
+#[tauri::command]
+pub async fn prepare_editor_clip(
+    state: State<'_, Arc<Mutex<Controller>>>,
+    video_server: State<'_, Arc<Mutex<VideoServer>>>,
+    clip_id: Option<i64>,
+    external_path: Option<String>,
+) -> Result<PreparedEditorClip, String> {
+    prepare_editor_clip_logic(
+        state.inner().clone(),
+        video_server.inner().clone(),
+        clip_id,
+        external_path,
+    )
+    .await
+}
+
+fn normalize_draft_key(
+    source_video_path: Option<&str>,
+    current_video: Option<&std::path::Path>,
+) -> String {
+    if let Some(raw) = source_video_path.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw == GLOBAL_DRAFT_KEY {
+            return GLOBAL_DRAFT_KEY.to_string();
+        }
+        let path = PathBuf::from(raw);
+        let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+        return canonical.to_string_lossy().to_string();
+    }
+    if let Some(cur) = current_video {
+        return cur.to_string_lossy().to_string();
+    }
+    GLOBAL_DRAFT_KEY.to_string()
+}
+
+/// Core logic for loading a persisted editor draft from SQLite, hydrating clips
+/// and flagging any deleted/missing files (`GE5`).
+pub async fn load_editor_draft_logic(
+    controller: Arc<Mutex<Controller>>,
+    video_server: Arc<Mutex<VideoServer>>,
+    source_video_path: Option<String>,
+) -> Result<Option<LoadedEditorDraft>, String> {
+    let (draft_key, raw_draft) = {
+        let ctrl = controller.lock().await;
+        let key = normalize_draft_key(source_video_path.as_deref(), ctrl.current_video.as_deref());
+        let stored = ctrl
+            .store
+            .get_editor_draft(&key)
+            .map_err(|e| e.to_string())?;
+        (key, stored)
+    };
+
+    let Some((draft_json, updated_at)) = raw_draft else {
+        return Ok(None);
+    };
+
+    let draft: EditorDraft = serde_json::from_str(&draft_json)
+        .map_err(|e| format!("Failed to parse saved editor draft: {}", e))?;
+
+    let mut hydrated_items = Vec::with_capacity(draft.items.len());
+    for (idx, item) in draft.items.into_iter().enumerate() {
+        // Attempt to prepare using authoritative clip_id if present in DB, else source_path.
+        let prepared = if let Some(cid) = item.clip_id {
+            match prepare_editor_clip_logic(
+                controller.clone(),
+                video_server.clone(),
+                Some(cid),
+                None,
+            )
+            .await
+            {
+                Ok(p) => Ok(p),
+                Err(_) => {
+                    prepare_editor_clip_logic(
+                        controller.clone(),
+                        video_server.clone(),
+                        None,
+                        Some(item.source_path.clone()),
+                    )
+                    .await
+                }
+            }
+        } else {
+            prepare_editor_clip_logic(
+                controller.clone(),
+                video_server.clone(),
+                None,
+                Some(item.source_path.clone()),
+            )
+            .await
+        };
+
+        match prepared {
+            Ok(clip) => {
+                let trim_start = item.trim_start.clamp(0.0, (clip.duration - 0.1).max(0.0));
+                let trim_end = item
+                    .trim_end
+                    .clamp((trim_start + 0.1).min(clip.duration), clip.duration);
+                hydrated_items.push(LoadedEditorDraftItem {
+                    clip,
+                    trim_start,
+                    trim_end,
+                });
+            }
+            Err(_) => {
+                let file_name = std::path::Path::new(&item.source_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| item.source_path.clone());
+                let fallback_dur = (item.trim_end - item.trim_start).max(0.0);
+                hydrated_items.push(LoadedEditorDraftItem {
+                    clip: PreparedEditorClip {
+                        asset_id: format!("missing_{}", idx),
+                        clip_id: item.clip_id,
+                        source_path: item.source_path,
+                        file_name,
+                        stream_url: String::new(),
+                        duration: fallback_dur,
+                        width: 0,
+                        height: 0,
+                        fps: 0.0,
+                        has_audio: false,
+                        missing: true,
+                    },
+                    trim_start: item.trim_start,
+                    trim_end: item.trim_end,
+                });
+            }
+        }
+    }
+
+    Ok(Some(LoadedEditorDraft {
+        source_video_path: draft_key,
+        items: hydrated_items,
+        preset_id: draft.preset_id,
+        framing_mode: draft.framing_mode,
+        transition_secs: draft.transition_secs,
+        updated_at: Some(updated_at),
+    }))
+}
+
+#[tauri::command]
+pub async fn load_editor_draft(
+    state: State<'_, Arc<Mutex<Controller>>>,
+    video_server: State<'_, Arc<Mutex<VideoServer>>>,
+    source_video_path: Option<String>,
+) -> Result<Option<LoadedEditorDraft>, String> {
+    load_editor_draft_logic(
+        state.inner().clone(),
+        video_server.inner().clone(),
+        source_video_path,
+    )
+    .await
+}
+
+/// Core logic for saving an editor draft in SQLite.
+pub async fn save_editor_draft_logic(
+    controller: Arc<Mutex<Controller>>,
+    mut draft: EditorDraft,
+) -> Result<String, String> {
+    validate_transition_secs(draft.transition_secs).map_err(|e| e.to_string())?;
+    let ctrl = controller.lock().await;
+    let key = normalize_draft_key(
+        Some(draft.source_video_path.as_str()),
+        ctrl.current_video.as_deref(),
+    );
+    draft.source_video_path = key.clone();
+    let json = serde_json::to_string(&draft)
+        .map_err(|e| format!("Failed to serialize editor draft: {}", e))?;
+    ctrl.store
+        .save_editor_draft(&key, &json)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn save_editor_draft(
+    state: State<'_, Arc<Mutex<Controller>>>,
+    draft: EditorDraft,
+) -> Result<String, String> {
+    save_editor_draft_logic(state.inner().clone(), draft).await
+}
+
+/// Core 3-phase logic for exporting a highlight reel via FFmpeg.
+///
+/// 1. Brief lock: acquire `export_semaphore`, resolve authoritative asset paths,
+///    validate missing clips (`GE5`), output collision (`GE7`), and filter graph.
+/// 2. No lock: spawn `Exporter::export` in `AbortOnDrop` under `EXPORT_TIMEOUT`
+///    and register `active_export_abort` for cancellation.
+/// 3. Brief lock: clear `active_export_abort`; RAII permit releases on exit.
+pub async fn export_video_logic(
+    controller: Arc<Mutex<Controller>>,
+    request: ExportRequest,
+    progress_tx: mpsc::Sender<ExportStatus>,
+) -> Result<ExportResult, String> {
+    export_video_logic_with_timeout(controller, request, progress_tx, EXPORT_TIMEOUT).await
+}
+
+async fn export_video_logic_with_timeout(
+    controller: Arc<Mutex<Controller>>,
+    request: ExportRequest,
+    progress_tx: mpsc::Sender<ExportStatus>,
+    export_timeout: Duration,
+) -> Result<ExportResult, String> {
+    if request.clips.is_empty() {
+        return Err("Cannot export an empty timeline — add at least one clip".to_string());
+    }
+    let output_path = PathBuf::from(request.output_path.trim());
+    if output_path.as_os_str().is_empty() {
+        return Err("Export output path cannot be empty".to_string());
+    }
+
+    // Phase 1: Acquire export semaphore and resolve authoritative clip paths
+    let (_permit, resolved_clips, active_source_video) = {
+        let ctrl = controller.lock().await;
+        let permit = Arc::clone(&ctrl.export_semaphore)
+            .try_acquire_owned()
+            .map_err(|_| "Export already in progress".to_string())?;
+
+        let mut resolved = Vec::with_capacity(request.clips.len());
+        for (idx, spec) in request.clips.iter().enumerate() {
+            if spec.asset_id.starts_with("missing_") {
+                return Err(format!(
+                    "Timeline clip #{} is missing from disk — remove missing clips before exporting",
+                    idx + 1
+                ));
+            }
+            let asset = ctrl
+                .registered_editor_assets
+                .get(&spec.asset_id)
+                .ok_or_else(|| {
+                    format!(
+                        "Timeline clip #{} is not a registered editor asset (reload editor and try again)",
+                        idx + 1
+                    )
+                })?;
+            if !asset.source_path.is_file() {
+                return Err(format!(
+                    "Timeline clip #{} ('{}') is missing from disk — remove it before exporting",
+                    idx + 1,
+                    asset.source_path.display()
+                ));
+            }
+            resolved.push(ResolvedTimelineClip {
+                source_path: asset.source_path.clone(),
+                trim_start: spec.trim_start,
+                trim_end: spec.trim_end,
+                probe: asset.probe.clone(),
+            });
+        }
+
+        let active_source = ctrl.current_video.clone();
+
+        // Fail fast before spawning FFmpeg if destination collides (`GE7`) or trims/graph are invalid
+        Exporter::validate_output_path(&output_path, &resolved, active_source.as_deref())
+            .map_err(|e| e.to_string())?;
+        build_filter_complex(
+            &resolved,
+            request.preset_id,
+            request.framing_mode,
+            request.transition_secs,
+        )
+        .map_err(|e| e.to_string())?;
+
+        (permit, resolved, active_source)
+    }; // Controller lock dropped; `_permit` stays held through Phase 2 & 3
+
+    // Phase 2: Spawn export without holding Controller mutex
+    let status_tx = progress_tx.clone();
+    let mut export_task = AbortOnDrop::new(tokio::task::spawn({
+        let output_path = output_path.clone();
+        let preset_id = request.preset_id;
+        let framing_mode = request.framing_mode;
+        let transition_secs = request.transition_secs;
+        async move {
+            Exporter::export(
+                &resolved_clips,
+                preset_id,
+                framing_mode,
+                transition_secs,
+                &output_path,
+                active_source_video.as_deref(),
+                progress_tx,
+            )
+            .await
+            .map_err(|e| e.to_string())
+        }
+    }));
+
+    {
+        let mut ctrl = controller.lock().await;
+        ctrl.active_export_abort = Some(export_task.abort_handle());
+    }
+
+    let result = match tokio::time::timeout(export_timeout, &mut export_task.handle).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(join_err)) => {
+            if join_err.is_cancelled() {
+                let _ = status_tx.send(ExportStatus::Cancelled).await;
+                Err("Export cancelled".to_string())
+            } else {
+                let msg = format!("Export task panicked: {:?}", join_err.into_panic());
+                let _ = status_tx.send(ExportStatus::Failed(msg.clone())).await;
+                Err(msg)
+            }
+        }
+        Err(_) => {
+            drop(export_task);
+            let msg = "Export timed out after 4 hours".to_string();
+            let _ = status_tx.send(ExportStatus::Failed(msg.clone())).await;
+            Err(msg)
+        }
+    };
+    drop(status_tx);
+
+    // Phase 3: Clear abort handle; `_permit` releases automatically on return
+    {
+        let mut ctrl = controller.lock().await;
+        ctrl.active_export_abort = None;
+    }
+
+    result
+}
+
+#[tauri::command]
+pub async fn export_video(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<Mutex<Controller>>>,
+    request: ExportRequest,
+) -> Result<ExportResult, String> {
+    let (progress_tx, mut progress_rx) = mpsc::channel::<ExportStatus>(100);
+
+    let app_clone = app.clone();
+    let forwarder = tokio::spawn(async move {
+        while let Some(status) = progress_rx.recv().await {
+            match status {
+                ExportStatus::Started { total_duration } => {
+                    let _ = app_clone.emit("export-started", total_duration);
+                }
+                ExportStatus::Progress(percent) => {
+                    let _ = app_clone.emit("export-progress", percent);
+                }
+                ExportStatus::Completed(result) => {
+                    let _ = app_clone.emit("export-completed", result);
+                }
+                ExportStatus::Failed(error) => {
+                    let _ = app_clone.emit("export-failed", error);
+                }
+                ExportStatus::Cancelled => {
+                    let _ = app_clone.emit("export-cancelled", ());
+                }
+            }
+        }
+    });
+
+    let result = export_video_logic(state.inner().clone(), request, progress_tx).await;
+
+    if let Err(e) = forwarder.await {
+        eprintln!("[commands] Export event forwarder task panicked: {}", e);
+    }
+
+    result
+}
+
+/// Cancel an in-flight export if one is running.
+pub async fn cancel_export_logic(controller: Arc<Mutex<Controller>>) -> Result<bool, String> {
+    let mut ctrl = controller.lock().await;
+    if let Some(abort_handle) = ctrl.active_export_abort.take() {
+        abort_handle.abort();
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+pub async fn cancel_export(state: State<'_, Arc<Mutex<Controller>>>) -> Result<bool, String> {
+    cancel_export_logic(state.inner().clone()).await
 }
 
 #[cfg(test)]

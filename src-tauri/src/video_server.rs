@@ -30,7 +30,10 @@ pub struct VideoServer {
     port: u16,
     token: String,
     version: u64,
+    next_asset_seq: u64,
     video_path: Arc<Mutex<Option<PathBuf>>>,
+    assets: Arc<Mutex<HashMap<String, PathBuf>>>,
+    asset_paths_to_ids: HashMap<PathBuf, String>,
     shutdown: Arc<AtomicBool>,
     accept_thread: Option<thread::JoinHandle<()>>,
 }
@@ -47,7 +50,10 @@ impl VideoServer {
             port: 0,
             token: generate_session_token(),
             version: 0,
+            next_asset_seq: 0,
             video_path: Arc::new(Mutex::new(None)),
+            assets: Arc::new(Mutex::new(HashMap::new())),
+            asset_paths_to_ids: HashMap::new(),
             shutdown: Arc::new(AtomicBool::new(false)),
             accept_thread: None,
         }
@@ -58,17 +64,8 @@ impl VideoServer {
         &self.token
     }
 
-    /// Start (or update) the local video server and return the listening port.
-    pub fn start(&mut self, video_path: PathBuf) -> Result<u16, String> {
-        self.version = self.version.wrapping_add(1);
-
-        // Always update the video path (for both new and existing servers)
-        *self
-            .video_path
-            .lock()
-            .map_err(|e| format!("Mutex poisoned: {}", e))? = Some(video_path);
-
-        // If server already running, return existing port
+    /// Ensure the loopback HTTP listener is running and return its port.
+    fn ensure_started(&mut self) -> Result<u16, String> {
         if self.port != 0 {
             return Ok(self.port);
         }
@@ -88,6 +85,7 @@ impl VideoServer {
         self.shutdown.store(false, Ordering::SeqCst);
 
         let video_path = Arc::clone(&self.video_path);
+        let assets = Arc::clone(&self.assets);
         let shutdown = Arc::clone(&self.shutdown);
         let token = Arc::new(self.token.clone());
         let active_connections = Arc::new(AtomicUsize::new(0));
@@ -122,24 +120,19 @@ impl VideoServer {
                             continue;
                         };
 
-                        let video_path = match video_path.lock() {
-                            Ok(guard) => guard.clone(),
-                            Err(e) => {
-                                eprintln!("[video-server] Mutex poisoned: {}", e);
-                                continue;
-                            }
-                        };
+                        let video_path = Arc::clone(&video_path);
+                        let assets = Arc::clone(&assets);
                         let token = Arc::clone(&token);
 
                         // Handle each request in its own bounded worker thread to
                         // support concurrent range requests from HTML5 <video>.
                         thread::spawn(move || {
                             let _permit = permit;
-                            if let Some(path) = video_path {
-                                if let Err(e) = handle_request(&mut stream, &path, &token) {
-                                    if !is_expected_disconnect(e.as_ref()) {
-                                        eprintln!("[video-server] Error handling request: {}", e);
-                                    }
+                            if let Err(e) =
+                                handle_request(&mut stream, &video_path, &assets, &token)
+                            {
+                                if !is_expected_disconnect(e.as_ref()) {
+                                    eprintln!("[video-server] Error handling request: {}", e);
                                 }
                             }
                         });
@@ -162,6 +155,19 @@ impl VideoServer {
         Ok(port)
     }
 
+    /// Start (or update) the local video server and return the listening port.
+    pub fn start(&mut self, video_path: PathBuf) -> Result<u16, String> {
+        self.version = self.version.wrapping_add(1);
+
+        // Always update the video path (for both new and existing servers)
+        *self
+            .video_path
+            .lock()
+            .map_err(|e| format!("Mutex poisoned: {}", e))? = Some(video_path);
+
+        self.ensure_started()
+    }
+
     /// Start (or update) the local video server and return a ready authenticated
     /// URL containing the per-session token and a monotonic version query param.
     pub fn start_with_url(&mut self, video_path: PathBuf) -> Result<String, String> {
@@ -170,6 +176,38 @@ impl VideoServer {
             "http://127.0.0.1:{}/{}/video?v={}",
             port, self.token, self.version
         ))
+    }
+
+    /// Register a local media file under an opaque asset ID and return `(asset_id, url)`.
+    ///
+    /// Deduplicates by canonical path so re-opening the editor does not leak registry entries.
+    /// Never exposes or accepts raw file paths in HTTP URLs (`GE9`).
+    pub fn register_asset(&mut self, path: PathBuf) -> Result<(String, String), String> {
+        let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+        let port = self.ensure_started()?;
+
+        if let Some(existing_id) = self.asset_paths_to_ids.get(&canonical) {
+            let url = format!(
+                "http://127.0.0.1:{}/{}/asset/{}",
+                port, self.token, existing_id
+            );
+            return Ok((existing_id.clone(), url));
+        }
+
+        self.next_asset_seq = self.next_asset_seq.wrapping_add(1);
+        let asset_id = format!("a{}", self.next_asset_seq);
+
+        self.assets
+            .lock()
+            .map_err(|e| format!("Mutex poisoned: {}", e))?
+            .insert(asset_id.clone(), canonical.clone());
+        self.asset_paths_to_ids.insert(canonical, asset_id.clone());
+
+        let url = format!(
+            "http://127.0.0.1:{}/{}/asset/{}",
+            port, self.token, asset_id
+        );
+        Ok((asset_id, url))
     }
 }
 
@@ -450,9 +488,38 @@ fn is_expected_disconnect(err: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
+fn resolve_request_target(
+    request_path: &str,
+    expected_token: &str,
+    video_path: &Arc<Mutex<Option<PathBuf>>>,
+    assets: &Arc<Mutex<HashMap<String, PathBuf>>>,
+) -> Option<PathBuf> {
+    let prefix_len = expected_token.len() + 2; // "/{token}/"
+    let remainder = request_path.get(prefix_len..)?;
+    let subpath = remainder.split('?').next().unwrap_or("");
+
+    if subpath == "video" {
+        return video_path.lock().ok().and_then(|g| g.clone());
+    }
+
+    if let Some(asset_id) = subpath.strip_prefix("asset/") {
+        if asset_id.is_empty()
+            || asset_id.contains('/')
+            || asset_id.contains('\\')
+            || asset_id.contains("..")
+        {
+            return None;
+        }
+        return assets.lock().ok().and_then(|g| g.get(asset_id).cloned());
+    }
+
+    None
+}
+
 fn handle_request(
     stream: &mut TcpStream,
-    video_path: &Path,
+    video_path: &Arc<Mutex<Option<PathBuf>>>,
+    assets: &Arc<Mutex<HashMap<String, PathBuf>>>,
     expected_token: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     stream.set_read_timeout(Some(READ_TIMEOUT))?;
@@ -564,8 +631,22 @@ fn handle_request(
         return Ok(());
     }
 
+    let Some(resolved_path) = resolve_request_target(path, expected_token, video_path, assets)
+    else {
+        write_error_response(
+            stream,
+            method,
+            404,
+            "Not Found",
+            "Media asset not found",
+            &[],
+            cors_origin,
+        )?;
+        return Ok(());
+    };
+
     // Open the file directly (avoiding exists() TOCTOU race)
-    let mut file = match File::open(video_path) {
+    let mut file = match File::open(&resolved_path) {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => {
             write_error_response(
@@ -624,7 +705,7 @@ fn handle_request(
         return Ok(());
     }
 
-    let mime_type = mime_type_for_path(video_path);
+    let mime_type = mime_type_for_path(&resolved_path);
 
     // Parse Range header per RFC 9110 §14.1.2
     let (start, end, status_code) = match headers.get("range") {

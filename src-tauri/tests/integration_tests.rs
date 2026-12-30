@@ -1,12 +1,20 @@
 use buzzercut::{
     commands,
     controller::Controller,
+    editor::{
+        EditorDraft, EditorDraftItem, ExportPresetId, ExportRequest, ExportStatus, Exporter,
+        FramingMode, TimelineClipSpec,
+    },
     settings::{Settings, Theme},
     video_server::VideoServer,
 };
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::Path;
 use std::sync::Arc;
 use tempfile::TempDir;
-use tokio::sync::Mutex;
+use tokio::process::Command;
+use tokio::sync::{mpsc, Mutex};
 
 // Helper to create an isolated test controller without touching real user config/DB
 fn create_test_controller() -> (Arc<Mutex<Controller>>, TempDir) {
@@ -196,4 +204,972 @@ async fn test_multiple_clips_workflow() {
 
     let remaining_clips = commands::get_clips_logic(controller_state).await.unwrap();
     assert_eq!(remaining_clips.len(), 4);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn make_fixture_video(
+    path: &Path,
+    width: u32,
+    height: u32,
+    fps: u32,
+    duration_secs: f64,
+    color: &str,
+    with_audio: bool,
+    pix_fmt: &str,
+    video_codec: &str,
+) {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        &format!("color=c={color}:s={width}x{height}:r={fps}:d={duration_secs}"),
+    ]);
+    if with_audio {
+        cmd.args([
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("sine=frequency=440:sample_rate=48000:duration={duration_secs}"),
+        ]);
+    }
+    cmd.args(["-c:v", video_codec, "-pix_fmt", pix_fmt]);
+    if with_audio {
+        cmd.args(["-c:a", "aac", "-b:a", "128k"]);
+    }
+    cmd.arg(path.to_str().unwrap());
+
+    let out = cmd
+        .output()
+        .await
+        .expect("ffmpeg must be available for integration tests");
+    assert!(
+        out.status.success(),
+        "Failed to generate fixture {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn export_channel() -> (mpsc::Sender<ExportStatus>, mpsc::Receiver<ExportStatus>) {
+    mpsc::channel(128)
+}
+
+#[tokio::test]
+async fn test_editor_export_all_presets_and_framing_modes() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+
+    let c1_path = temp_dir.path().join("c1.mp4");
+    let c2_path = temp_dir.path().join("c2.mp4");
+    make_fixture_video(
+        &c1_path, 320, 180, 30, 1.5, "red", true, "yuv420p", "libx264",
+    )
+    .await;
+    make_fixture_video(
+        &c2_path, 320, 180, 30, 1.5, "blue", true, "yuv420p", "libx264",
+    )
+    .await;
+
+    let p1 = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(c1_path.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+    let p2 = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(c2_path.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+
+    // 1. Desktop/Original untrimmed -> lossless stream-copy fast-path
+    let desktop_copy_out = temp_dir.path().join("out_desktop_copy.mp4");
+    let (tx, _rx) = export_channel();
+    let res = commands::export_video_logic(
+        ctrl.clone(),
+        ExportRequest {
+            clips: vec![
+                TimelineClipSpec {
+                    asset_id: p1.asset_id.clone(),
+                    trim_start: 0.0,
+                    trim_end: p1.duration,
+                },
+                TimelineClipSpec {
+                    asset_id: p2.asset_id.clone(),
+                    trim_start: 0.0,
+                    trim_end: p2.duration,
+                },
+            ],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            transition_secs: 0.0,
+            output_path: desktop_copy_out.to_string_lossy().to_string(),
+        },
+        tx,
+    )
+    .await
+    .unwrap();
+    assert!(res.used_stream_copy);
+    let probe = Exporter::probe_media(&desktop_copy_out).await.unwrap();
+    assert_eq!((probe.width, probe.height), (320, 180));
+    assert_eq!(probe.video_codec.as_deref(), Some("h264"));
+    assert_eq!(probe.pix_fmt.as_deref(), Some("yuv420p"));
+    assert!(probe.has_audio);
+    assert!((probe.duration - 3.0).abs() < 0.4);
+
+    // 2. Desktop/Original trimmed -> normalized re-encode
+    let desktop_trim_out = temp_dir.path().join("out_desktop_trim.mp4");
+    let (tx, _rx) = export_channel();
+    let res_trim = commands::export_video_logic(
+        ctrl.clone(),
+        ExportRequest {
+            clips: vec![
+                TimelineClipSpec {
+                    asset_id: p1.asset_id.clone(),
+                    trim_start: 0.2,
+                    trim_end: 1.2,
+                },
+                TimelineClipSpec {
+                    asset_id: p2.asset_id.clone(),
+                    trim_start: 0.0,
+                    trim_end: 1.0,
+                },
+            ],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            transition_secs: 0.0,
+            output_path: desktop_trim_out.to_string_lossy().to_string(),
+        },
+        tx,
+    )
+    .await
+    .unwrap();
+    assert!(!res_trim.used_stream_copy);
+    let probe_trim = Exporter::probe_media(&desktop_trim_out).await.unwrap();
+    assert!((probe_trim.duration - 2.0).abs() < 0.35);
+
+    // 3. All social platform presets and framing modes
+    let cases = [
+        (
+            "yt.mp4",
+            ExportPresetId::YouTube1080p,
+            FramingMode::Letterbox,
+            1920,
+            1080,
+        ),
+        (
+            "reels_blur.mp4",
+            ExportPresetId::Vertical9x16,
+            FramingMode::BlurFill,
+            1080,
+            1920,
+        ),
+        (
+            "reels_crop.mp4",
+            ExportPresetId::Vertical9x16,
+            FramingMode::CenterCrop,
+            1080,
+            1920,
+        ),
+        (
+            "reels_lb.mp4",
+            ExportPresetId::Vertical9x16,
+            FramingMode::Letterbox,
+            1080,
+            1920,
+        ),
+        (
+            "ig_sq.mp4",
+            ExportPresetId::InstagramSquare,
+            FramingMode::BlurFill,
+            1080,
+            1080,
+        ),
+        (
+            "ig_port.mp4",
+            ExportPresetId::InstagramPortrait,
+            FramingMode::CenterCrop,
+            1080,
+            1350,
+        ),
+        (
+            "x.mp4",
+            ExportPresetId::TwitterX,
+            FramingMode::Letterbox,
+            1920,
+            1080,
+        ),
+    ];
+
+    for (file, preset, framing, exp_w, exp_h) in cases {
+        let out_path = temp_dir.path().join(file);
+        let (tx, _rx) = export_channel();
+        let out = commands::export_video_logic(
+            ctrl.clone(),
+            ExportRequest {
+                clips: vec![
+                    TimelineClipSpec {
+                        asset_id: p1.asset_id.clone(),
+                        trim_start: 0.0,
+                        trim_end: 0.8,
+                    },
+                    TimelineClipSpec {
+                        asset_id: p2.asset_id.clone(),
+                        trim_start: 0.0,
+                        trim_end: 0.8,
+                    },
+                ],
+                preset_id: preset,
+                framing_mode: framing,
+                transition_secs: 0.0,
+                output_path: out_path.to_string_lossy().to_string(),
+            },
+            tx,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("Preset {:?} ({:?}) failed: {}", preset, framing, e));
+
+        assert!(!out.used_stream_copy);
+        assert!(out.file_size_bytes > 0);
+        let probed = Exporter::probe_media(&out_path).await.unwrap();
+        assert_eq!((probed.width, probed.height), (exp_w, exp_h), "file={file}");
+        assert_eq!(probed.video_codec.as_deref(), Some("h264"), "file={file}");
+        assert_eq!(probed.pix_fmt.as_deref(), Some("yuv420p"), "file={file}");
+        assert!(probed.has_audio, "file={file}");
+        assert_eq!(probed.audio_codec.as_deref(), Some("aac"), "file={file}");
+        assert!(
+            (probed.duration - 1.6).abs() < 0.35,
+            "file={file}, dur={}",
+            probed.duration
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_editor_export_mixed_silent_and_audio_clips_ge1() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+
+    let audio_clip = temp_dir.path().join("with_audio.mp4");
+    let silent_clip = temp_dir.path().join("silent.mp4");
+    make_fixture_video(
+        &audio_clip,
+        320,
+        180,
+        30,
+        1.5,
+        "green",
+        true,
+        "yuv420p",
+        "libx264",
+    )
+    .await;
+    make_fixture_video(
+        &silent_clip,
+        320,
+        180,
+        30,
+        1.5,
+        "yellow",
+        false,
+        "yuv420p",
+        "libx264",
+    )
+    .await;
+
+    let p1 = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(audio_clip.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+    let p2 = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(silent_clip.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+    assert!(p1.has_audio);
+    assert!(!p2.has_audio);
+
+    let out_path = temp_dir.path().join("mixed_audio_ge1.mp4");
+    let (tx, _rx) = export_channel();
+    commands::export_video_logic(
+        ctrl.clone(),
+        ExportRequest {
+            clips: vec![
+                TimelineClipSpec {
+                    asset_id: p1.asset_id,
+                    trim_start: 0.0,
+                    trim_end: p1.duration,
+                },
+                TimelineClipSpec {
+                    asset_id: p2.asset_id,
+                    trim_start: 0.0,
+                    trim_end: p2.duration,
+                },
+            ],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            transition_secs: 0.3,
+            output_path: out_path.to_string_lossy().to_string(),
+        },
+        tx,
+    )
+    .await
+    .unwrap();
+
+    let probed = Exporter::probe_media(&out_path).await.unwrap();
+    assert!(probed.has_audio);
+    assert_eq!(probed.audio_codec.as_deref(), Some("aac"));
+    assert!((probed.duration - 2.7).abs() < 0.35);
+}
+
+#[tokio::test]
+async fn test_editor_export_crossfade_clamping_and_single_clip_ge2() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+
+    let c1 = temp_dir.path().join("clip_a.mp4");
+    let c2 = temp_dir.path().join("clip_b.mp4");
+    make_fixture_video(&c1, 320, 180, 30, 2.0, "blue", true, "yuv420p", "libx264").await;
+    make_fixture_video(&c2, 320, 180, 30, 2.0, "red", true, "yuv420p", "libx264").await;
+
+    let p1 = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(c1.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+    let p2 = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(c2.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+
+    // Single clip with crossfade requested -> succeeds without xfade failure
+    let single_out = temp_dir.path().join("single_ge2.mp4");
+    let (tx, _rx) = export_channel();
+    commands::export_video_logic(
+        ctrl.clone(),
+        ExportRequest {
+            clips: vec![TimelineClipSpec {
+                asset_id: p1.asset_id.clone(),
+                trim_start: 0.0,
+                trim_end: 1.0,
+            }],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            transition_secs: 0.5,
+            output_path: single_out.to_string_lossy().to_string(),
+        },
+        tx,
+    )
+    .await
+    .unwrap();
+    let single_probe = Exporter::probe_media(&single_out).await.unwrap();
+    assert!((single_probe.duration - 1.0).abs() < 0.3);
+
+    // Short trimmed clip (0.5s) with 1.0s requested transition -> clamped to 0.2s overlap (total ~1.3s)
+    let clamped_out = temp_dir.path().join("clamped_ge2.mp4");
+    let (tx, _rx) = export_channel();
+    commands::export_video_logic(
+        ctrl.clone(),
+        ExportRequest {
+            clips: vec![
+                TimelineClipSpec {
+                    asset_id: p1.asset_id,
+                    trim_start: 0.0,
+                    trim_end: 1.0,
+                },
+                TimelineClipSpec {
+                    asset_id: p2.asset_id,
+                    trim_start: 0.0,
+                    trim_end: 0.5,
+                },
+            ],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            transition_secs: 1.0,
+            output_path: clamped_out.to_string_lossy().to_string(),
+        },
+        tx,
+    )
+    .await
+    .unwrap();
+    let clamped_probe = Exporter::probe_media(&clamped_out).await.unwrap();
+    assert!((clamped_probe.duration - 1.3).abs() < 0.35);
+}
+
+#[tokio::test]
+async fn test_editor_export_heterogeneous_resolutions_odd_dims_fps_ge3() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+
+    // Odd-dimension portrait clip (181x321, yuv444p, 24fps) + landscape clip (320x240, 30fps)
+    let odd_portrait = temp_dir.path().join("odd_portrait.mp4");
+    let landscape = temp_dir.path().join("landscape.mp4");
+    make_fixture_video(
+        &odd_portrait,
+        181,
+        321,
+        24,
+        1.0,
+        "purple",
+        false,
+        "yuv444p",
+        "libx264",
+    )
+    .await;
+    make_fixture_video(
+        &landscape, 320, 240, 30, 1.0, "orange", false, "yuv420p", "libx264",
+    )
+    .await;
+
+    let p1 = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(odd_portrait.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+    let p2 = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(landscape.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+
+    // DesktopOriginal rounds first clip's odd 181x321 up to even 182x322 and normalizes to yuv420p
+    let out_path = temp_dir.path().join("hetero_ge3.mp4");
+    let (tx, _rx) = export_channel();
+    commands::export_video_logic(
+        ctrl.clone(),
+        ExportRequest {
+            clips: vec![
+                TimelineClipSpec {
+                    asset_id: p1.asset_id,
+                    trim_start: 0.0,
+                    trim_end: p1.duration,
+                },
+                TimelineClipSpec {
+                    asset_id: p2.asset_id,
+                    trim_start: 0.0,
+                    trim_end: p2.duration,
+                },
+            ],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            transition_secs: 0.0,
+            output_path: out_path.to_string_lossy().to_string(),
+        },
+        tx,
+    )
+    .await
+    .unwrap();
+
+    let probed = Exporter::probe_media(&out_path).await.unwrap();
+    assert_eq!((probed.width, probed.height), (182, 322));
+    assert_eq!(probed.pix_fmt.as_deref(), Some("yuv420p"));
+    assert!((probed.duration - 2.0).abs() < 0.35);
+}
+
+#[tokio::test]
+async fn test_editor_prepare_external_mkv_clip_ge4() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+
+    let mkv_path = temp_dir.path().join("external_clip.mkv");
+    make_fixture_video(
+        &mkv_path, 320, 180, 30, 1.2, "cyan", true, "yuv420p", "mpeg4",
+    )
+    .await;
+
+    let prepared = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(mkv_path.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+
+    assert!(prepared.stream_url.contains("/asset/"));
+    assert!(!prepared.missing);
+    // Source path remains the original MKV while preview path in controller is a converted MP4
+    assert!(prepared.source_path.ends_with(".mkv"));
+    {
+        let guard = ctrl.lock().await;
+        let reg = guard
+            .registered_editor_assets
+            .get(&prepared.asset_id)
+            .unwrap();
+        assert!(reg.source_path.ends_with("external_clip.mkv"));
+        assert!(reg
+            .preview_path
+            .to_string_lossy()
+            .ends_with(".converted.mp4"));
+        assert!(reg.preview_path.exists());
+    }
+
+    let out_path = temp_dir.path().join("from_mkv.mp4");
+    let (tx, _rx) = export_channel();
+    commands::export_video_logic(
+        ctrl.clone(),
+        ExportRequest {
+            clips: vec![TimelineClipSpec {
+                asset_id: prepared.asset_id,
+                trim_start: 0.0,
+                trim_end: prepared.duration,
+            }],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            transition_secs: 0.0,
+            output_path: out_path.to_string_lossy().to_string(),
+        },
+        tx,
+    )
+    .await
+    .unwrap();
+    assert!(out_path.exists());
+}
+
+#[tokio::test]
+async fn test_editor_draft_persistence_and_missing_clip_rejection_ge5() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+
+    let source_game = temp_dir.path().join("game.mp4");
+    std::fs::write(&source_game, b"game").unwrap();
+    let c1 = temp_dir.path().join("clip1.mp4");
+    let c2 = temp_dir.path().join("clip2.mp4");
+    make_fixture_video(&c1, 320, 180, 30, 1.0, "red", false, "yuv420p", "libx264").await;
+    make_fixture_video(&c2, 320, 180, 30, 1.0, "blue", false, "yuv420p", "libx264").await;
+
+    let (id1, id2) = {
+        let guard = ctrl.lock().await;
+        let r1 = guard
+            .store
+            .add_clip(
+                source_game.to_str().unwrap(),
+                c1.to_str().unwrap(),
+                0.0,
+                1.0,
+            )
+            .unwrap();
+        let r2 = guard
+            .store
+            .add_clip(
+                source_game.to_str().unwrap(),
+                c2.to_str().unwrap(),
+                2.0,
+                3.0,
+            )
+            .unwrap();
+        (r1.id, r2.id)
+    };
+
+    commands::save_editor_draft_logic(
+        ctrl.clone(),
+        EditorDraft {
+            source_video_path: source_game.to_string_lossy().to_string(),
+            items: vec![
+                EditorDraftItem {
+                    clip_id: Some(id1),
+                    source_path: c1.to_string_lossy().to_string(),
+                    trim_start: 0.1,
+                    trim_end: 0.9,
+                },
+                EditorDraftItem {
+                    clip_id: Some(id2),
+                    source_path: c2.to_string_lossy().to_string(),
+                    trim_start: 0.0,
+                    trim_end: 1.0,
+                },
+            ],
+            preset_id: ExportPresetId::Vertical9x16,
+            framing_mode: FramingMode::BlurFill,
+            transition_secs: 0.3,
+            updated_at: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Delete clip 2 from disk before reloading draft
+    std::fs::remove_file(&c2).unwrap();
+
+    let loaded = commands::load_editor_draft_logic(
+        ctrl.clone(),
+        server.clone(),
+        Some(source_game.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap()
+    .expect("draft should exist");
+
+    assert_eq!(loaded.items.len(), 2);
+    assert!(!loaded.items[0].clip.missing);
+    assert!(loaded.items[1].clip.missing);
+    assert_eq!(loaded.preset_id, ExportPresetId::Vertical9x16);
+    assert_eq!(loaded.framing_mode, FramingMode::BlurFill);
+
+    // Export must reject timelines containing missing clips
+    let out_path = temp_dir.path().join("should_fail.mp4");
+    let (tx, _rx) = export_channel();
+    let err = commands::export_video_logic(
+        ctrl.clone(),
+        ExportRequest {
+            clips: loaded
+                .items
+                .iter()
+                .map(|i| TimelineClipSpec {
+                    asset_id: i.clip.asset_id.clone(),
+                    trim_start: i.trim_start,
+                    trim_end: i.trim_end,
+                })
+                .collect(),
+            preset_id: loaded.preset_id,
+            framing_mode: loaded.framing_mode,
+            transition_secs: loaded.transition_secs,
+            output_path: out_path.to_string_lossy().to_string(),
+        },
+        tx,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_lowercase().contains("missing"),
+        "unexpected err: {err}"
+    );
+    assert!(!out_path.exists());
+}
+
+#[tokio::test]
+async fn test_editor_export_rejects_input_collision_and_cleans_temp_files_ge7() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+
+    let active_source = temp_dir.path().join("active_game.mp4");
+    let clip_path = temp_dir.path().join("clip_in.mp4");
+    make_fixture_video(
+        &active_source,
+        320,
+        180,
+        30,
+        1.0,
+        "gray",
+        false,
+        "yuv420p",
+        "libx264",
+    )
+    .await;
+    make_fixture_video(
+        &clip_path, 320, 180, 30, 1.5, "red", false, "yuv420p", "libx264",
+    )
+    .await;
+
+    {
+        let mut guard = ctrl.lock().await;
+        guard.current_video = Some(active_source.clone());
+    }
+
+    let prepared = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(clip_path.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+
+    // Destination == input clip must be rejected
+    let (tx, _rx) = export_channel();
+    let err_in = commands::export_video_logic(
+        ctrl.clone(),
+        ExportRequest {
+            clips: vec![TimelineClipSpec {
+                asset_id: prepared.asset_id.clone(),
+                trim_start: 0.0,
+                trim_end: prepared.duration,
+            }],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            transition_secs: 0.0,
+            output_path: clip_path.to_string_lossy().to_string(),
+        },
+        tx,
+    )
+    .await
+    .unwrap_err();
+    assert!(err_in.contains("overwrite"), "err={err_in}");
+
+    // Destination == active source video must be rejected
+    let (tx, _rx) = export_channel();
+    let err_src = commands::export_video_logic(
+        ctrl.clone(),
+        ExportRequest {
+            clips: vec![TimelineClipSpec {
+                asset_id: prepared.asset_id.clone(),
+                trim_start: 0.0,
+                trim_end: prepared.duration,
+            }],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            transition_secs: 0.0,
+            output_path: active_source.to_string_lossy().to_string(),
+        },
+        tx,
+    )
+    .await
+    .unwrap_err();
+    assert!(err_src.contains("overwrite"), "err={err_src}");
+
+    // Clean trimmed export leaves zero temp files behind
+    let out_dir = temp_dir.path().join("exports");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let out_file = out_dir.join("clean_export.mp4");
+    let (tx, _rx) = export_channel();
+    commands::export_video_logic(
+        ctrl.clone(),
+        ExportRequest {
+            clips: vec![TimelineClipSpec {
+                asset_id: prepared.asset_id,
+                trim_start: 0.2,
+                trim_end: 1.2,
+            }],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            transition_secs: 0.0,
+            output_path: out_file.to_string_lossy().to_string(),
+        },
+        tx,
+    )
+    .await
+    .unwrap();
+    assert!(out_file.exists());
+
+    let leftovers: Vec<String> = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|name| {
+            name.ends_with(".exporting.tmp")
+                || name.ends_with(".filter.txt")
+                || name.ends_with(".concat.txt")
+        })
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "Unexpected temp files: {:?}",
+        leftovers
+    );
+}
+
+#[tokio::test]
+async fn test_editor_cancel_export_releases_semaphore_and_cleans_temp_files() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+
+    // Longer fixture + 1080p blur-fill gives a reliable window to cancel mid-encode
+    let c1 = temp_dir.path().join("long1.mp4");
+    let c2 = temp_dir.path().join("long2.mp4");
+    make_fixture_video(&c1, 640, 360, 30, 8.0, "blue", true, "yuv420p", "libx264").await;
+    make_fixture_video(&c2, 640, 360, 30, 8.0, "red", true, "yuv420p", "libx264").await;
+
+    let p1 = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(c1.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+    let p2 = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(c2.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+
+    let out_dir = temp_dir.path().join("cancel_out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let cancelled_out = out_dir.join("cancelled.mp4");
+
+    let (tx, _rx) = export_channel();
+    let export_handle = tokio::spawn(commands::export_video_logic(
+        ctrl.clone(),
+        ExportRequest {
+            clips: vec![
+                TimelineClipSpec {
+                    asset_id: p1.asset_id.clone(),
+                    trim_start: 0.0,
+                    trim_end: p1.duration,
+                },
+                TimelineClipSpec {
+                    asset_id: p2.asset_id.clone(),
+                    trim_start: 0.0,
+                    trim_end: p2.duration,
+                },
+            ],
+            preset_id: ExportPresetId::Vertical9x16,
+            framing_mode: FramingMode::BlurFill,
+            transition_secs: 0.5,
+            output_path: cancelled_out.to_string_lossy().to_string(),
+        },
+        tx,
+    ));
+
+    // Wait until export task registers its abort handle, then cancel immediately
+    let mut cancelled = false;
+    for _ in 0..200 {
+        if commands::cancel_export_logic(ctrl.clone()).await.unwrap() {
+            cancelled = true;
+            break;
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+    }
+    assert!(cancelled, "Expected active_export_abort to be cancellable");
+
+    let res = export_handle.await.unwrap();
+    assert!(res.is_err());
+    assert!(
+        res.unwrap_err().to_lowercase().contains("cancel"),
+        "Expected cancellation error"
+    );
+    assert!(!cancelled_out.exists());
+
+    // Semaphore must be released and zero temp files left behind
+    {
+        let guard = ctrl.lock().await;
+        assert!(!guard.is_exporting());
+        assert_eq!(guard.export_semaphore.available_permits(), 1);
+    }
+    let leftovers: Vec<String> = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "Leftover files after cancel: {:?}",
+        leftovers
+    );
+
+    // Follow-up export must succeed proving semaphore and state recovered cleanly
+    let followup_out = out_dir.join("followup.mp4");
+    let (tx2, _rx2) = export_channel();
+    let followup = commands::export_video_logic(
+        ctrl.clone(),
+        ExportRequest {
+            clips: vec![TimelineClipSpec {
+                asset_id: p1.asset_id,
+                trim_start: 0.0,
+                trim_end: 0.5,
+            }],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            transition_secs: 0.0,
+            output_path: followup_out.to_string_lossy().to_string(),
+        },
+        tx2,
+    )
+    .await;
+    assert!(followup.is_ok(), "Follow-up export failed: {:?}", followup);
+    assert!(followup_out.exists());
+}
+
+#[tokio::test]
+async fn test_video_server_asset_endpoint_auth_range_and_isolation() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+
+    let clip_path = temp_dir.path().join("preview_clip.mp4");
+    make_fixture_video(
+        &clip_path, 320, 180, 30, 1.0, "green", false, "yuv420p", "libx264",
+    )
+    .await;
+
+    let prepared = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(clip_path.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+
+    // Parse host:port and path from http://127.0.0.1:{port}/{token}/asset/{asset_id}
+    let without_scheme = prepared.stream_url.strip_prefix("http://").unwrap();
+    let (addr, req_path) = without_scheme.split_once('/').unwrap();
+    let full_path = format!("/{req_path}");
+    let token = server.lock().await.token().to_string();
+
+    let send_raw = |raw_req: &str| -> String {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.write_all(raw_req.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).unwrap();
+        String::from_utf8_lossy(&buf).to_string()
+    };
+
+    // 1. Authorized Range request returns 206 Partial Content with exact 64 bytes
+    let ok_resp = send_raw(&format!(
+        "GET {full_path} HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-63\r\n\r\n"
+    ));
+    assert!(
+        ok_resp.starts_with("HTTP/1.1 206 Partial Content"),
+        "{ok_resp}"
+    );
+    assert!(ok_resp.contains("Content-Length: 64"), "{ok_resp}");
+
+    // 2. Wrong token returns 403 Forbidden
+    let bad_token_resp = send_raw(&format!(
+        "GET /00000000000000000000000000000000/asset/{} HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        prepared.asset_id
+    ));
+    assert!(
+        bad_token_resp.starts_with("HTTP/1.1 403 Forbidden"),
+        "{bad_token_resp}"
+    );
+
+    // 3. Unknown asset ID returns 404 Not Found
+    let unknown_resp = send_raw(&format!(
+        "GET /{token}/asset/nonexistent_asset HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    ));
+    assert!(
+        unknown_resp.starts_with("HTTP/1.1 404 Not Found"),
+        "{unknown_resp}"
+    );
+
+    // 4. Raw path / traversal attempt returns 404 Not Found
+    let traversal_resp = send_raw(&format!(
+        "GET /{token}/asset/../../etc/passwd HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    ));
+    assert!(
+        traversal_resp.starts_with("HTTP/1.1 404 Not Found"),
+        "{traversal_resp}"
+    );
 }

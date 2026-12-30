@@ -72,6 +72,13 @@ async fn run() {
             commands::start_video_server,
             commands::get_settings,
             commands::save_settings,
+            commands::get_export_presets,
+            commands::get_all_clips,
+            commands::prepare_editor_clip,
+            commands::load_editor_draft,
+            commands::save_editor_draft,
+            commands::export_video,
+            commands::cancel_export,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

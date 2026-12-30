@@ -11,6 +11,7 @@
     probedDuration?: number;
     onPositionChange?: (position: number, duration: number) => void;
     settingsOpen?: boolean;
+    shortcutsEnabled?: boolean;
   }
 
   let {
@@ -21,6 +22,7 @@
     probedDuration = 0,
     onPositionChange,
     settingsOpen = false,
+    shortcutsEnabled = true,
   }: Props = $props();
 
   let videoElement = $state<HTMLVideoElement | undefined>(undefined);
@@ -81,6 +83,16 @@
       isConverting = false;
       conversionProgress = 0;
       isTranscoding = false;
+    }
+  });
+
+  // Pause playback when switching away to Editor mode so audio does not bleed.
+  $effect(() => {
+    if (!shortcutsEnabled) {
+      const el = untrack(() => videoElement);
+      if (el && !el.paused) {
+        el.pause();
+      }
     }
   });
 
@@ -151,6 +163,7 @@
 
     const handleKeydown = (e: KeyboardEvent) => {
       if (
+        !shortcutsEnabled ||
         settingsOpen ||
         isConverting ||
         isOpening ||

@@ -109,6 +109,20 @@ impl ClipStore {
             tx.commit()?;
         }
 
+        if user_version < 3 {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "CREATE TABLE IF NOT EXISTS editor_drafts (
+                    source_video_path TEXT PRIMARY KEY,
+                    draft_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )",
+                [],
+            )?;
+            tx.pragma_update(None, "user_version", 3i64)?;
+            tx.commit()?;
+        }
+
         Ok(())
     }
 
@@ -247,6 +261,114 @@ impl ClipStore {
         Ok(result)
     }
 
+    /// Return all saved clips across all videos, newest first.
+    pub fn get_all_clips(&self) -> AppResult<Vec<Clip>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, video_path, clip_path, start_time, end_time, created_at
+             FROM clips
+             ORDER BY created_at DESC, id DESC",
+        )?;
+
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, f64>(3)?,
+                row.get::<_, f64>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })?;
+
+        let mut result = Vec::new();
+        for row_res in rows {
+            match row_res {
+                Ok((id, vp, clip_path, start_time, end_time, created_str)) => {
+                    match parse_datetime(&created_str) {
+                        Ok(created_at) => {
+                            result.push(Clip {
+                                id,
+                                video_path: vp,
+                                clip_path,
+                                start_time,
+                                end_time,
+                                created_at,
+                            });
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[storage] Skipping clip id={} with corrupt created_at: {}",
+                                id, e
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[storage] Skipping corrupt clip row: {}", e);
+                }
+            }
+        }
+
+        Ok(result)
+    }
+
+    /// Upsert an editor draft JSON payload keyed by `source_video_path`.
+    pub fn save_editor_draft(
+        &self,
+        source_video_path: &str,
+        draft_json: &str,
+    ) -> AppResult<String> {
+        let updated_at = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO editor_drafts (source_video_path, draft_json, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(source_video_path)
+             DO UPDATE SET draft_json = excluded.draft_json, updated_at = excluded.updated_at",
+            params![source_video_path, draft_json, updated_at],
+        )?;
+        Ok(updated_at)
+    }
+
+    /// Fetch the persisted editor draft JSON and `updated_at` timestamp for `source_video_path`.
+    pub fn get_editor_draft(&self, source_video_path: &str) -> AppResult<Option<(String, String)>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        let mut stmt = conn.prepare(
+            "SELECT draft_json, updated_at
+             FROM editor_drafts
+             WHERE source_video_path = ?1",
+        )?;
+        let mut rows = stmt.query(params![source_video_path])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some((row.get(0)?, row.get(1)?)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Remove a persisted editor draft by `source_video_path`.
+    pub fn delete_editor_draft(&self, source_video_path: &str) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        conn.execute(
+            "DELETE FROM editor_drafts WHERE source_video_path = ?1",
+            params![source_video_path],
+        )?;
+        Ok(())
+    }
+
     pub fn delete_clip(&self, id: i64) -> AppResult<()> {
         let conn = self
             .conn
@@ -379,7 +501,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
 
         let idx_count: i64 = conn
             .query_row(
@@ -727,5 +849,73 @@ mod tests {
 
         let result = store.delete_clip(999);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_get_all_clips_across_videos_and_editor_drafts() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("test.db");
+        let store = ClipStore::with_path(&db_path).unwrap();
+
+        store
+            .add_clip("/game1.mp4", "/clips/g1_c1.mp4", 0.0, 5.0)
+            .unwrap();
+        store
+            .add_clip("/game2.mp4", "/clips/g2_c1.mp4", 10.0, 15.0)
+            .unwrap();
+
+        let all = store.get_all_clips().unwrap();
+        assert_eq!(all.len(), 2);
+
+        assert!(store.get_editor_draft("/game1.mp4").unwrap().is_none());
+        let ts1 = store.save_editor_draft("/game1.mp4", r#"{"v":1}"#).unwrap();
+        let (json1, fetched_ts1) = store.get_editor_draft("/game1.mp4").unwrap().unwrap();
+        assert_eq!(json1, r#"{"v":1}"#);
+        assert_eq!(fetched_ts1, ts1);
+
+        // Upsert overwrites cleanly
+        store.save_editor_draft("/game1.mp4", r#"{"v":2}"#).unwrap();
+        let (json2, _) = store.get_editor_draft("/game1.mp4").unwrap().unwrap();
+        assert_eq!(json2, r#"{"v":2}"#);
+
+        store.delete_editor_draft("/game1.mp4").unwrap();
+        assert!(store.get_editor_draft("/game1.mp4").unwrap().is_none());
+    }
+
+    #[test]
+    fn test_migration_v2_to_v3_preserves_clips_and_adds_editor_drafts() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("v2.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE clips (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    video_path TEXT NOT NULL,
+                    clip_path TEXT NOT NULL,
+                    start_time REAL NOT NULL,
+                    end_time REAL NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX idx_clips_video_path_created
+                    ON clips(video_path, created_at DESC, id DESC);
+                CREATE UNIQUE INDEX idx_clips_path ON clips(clip_path);
+                PRAGMA user_version = 2;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO clips (video_path, clip_path, start_time, end_time, created_at)
+                 VALUES ('/game.mp4', '/clip.mp4', 1.0, 6.0, '2026-05-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = ClipStore::with_path(&db_path).unwrap();
+        assert_eq!(store.get_all_clips().unwrap().len(), 1);
+        store
+            .save_editor_draft("/game.mp4", r#"{"items":[]}"#)
+            .unwrap();
+        assert!(store.get_editor_draft("/game.mp4").unwrap().is_some());
     }
 }
