@@ -232,6 +232,11 @@
       if (draftSaveTimer) {
         flushDraft().catch((err) => console.error('Failed to auto-save editor draft:', err));
       }
+      if (!isExporting) {
+        api.releaseEditorAssets().catch((err) => {
+          console.error('Failed to release editor preview assets:', err);
+        });
+      }
       for (const unlisten of unlisteners) {
         unlisten();
       }
@@ -400,6 +405,9 @@
         await exportTask;
       }
       await flushDraft();
+      await api.releaseEditorAssets().catch((err) => {
+        console.error('Failed to release editor preview assets:', err);
+      });
       onBack();
     } catch (err) {
       onToast(`Could not return to Clipping: ${String(err)}`, 'error');

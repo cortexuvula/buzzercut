@@ -209,6 +209,16 @@ impl VideoServer {
         );
         Ok((asset_id, url))
     }
+
+    /// Clear all registered editor clip assets when the Video Editor closes.
+    pub fn clear_assets(&mut self) -> Result<(), String> {
+        self.assets
+            .lock()
+            .map_err(|e| format!("Mutex poisoned: {}", e))?
+            .clear();
+        self.asset_paths_to_ids.clear();
+        Ok(())
+    }
 }
 
 impl Drop for VideoServer {

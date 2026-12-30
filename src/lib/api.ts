@@ -56,4 +56,7 @@ export const api = {
 
   cancelExport: () =>
     invoke<boolean>('cancel_export'),
+
+  releaseEditorAssets: () =>
+    invoke<void>('release_editor_assets'),
 };

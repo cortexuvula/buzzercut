@@ -79,6 +79,7 @@ async fn run() {
             commands::save_editor_draft,
             commands::export_video,
             commands::cancel_export,
+            commands::release_editor_assets,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

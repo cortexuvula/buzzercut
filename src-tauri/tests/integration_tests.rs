@@ -1,5 +1,5 @@
 use buzzercut::{
-    commands,
+    cleanup, commands,
     controller::Controller,
     editor::{
         EditorDraft, EditorDraftItem, ExportPresetId, ExportRequest, ExportStatus, Exporter,
@@ -826,7 +826,7 @@ async fn test_editor_prepare_external_mkv_clip_ge4() {
     assert!(!prepared.missing);
     // Source path remains the original MKV while preview path in controller is a converted MP4
     assert!(prepared.source_path.ends_with(".mkv"));
-    {
+    let (preview_path, clips_dir) = {
         let guard = ctrl.lock().await;
         let reg = guard
             .registered_editor_assets
@@ -838,7 +838,22 @@ async fn test_editor_prepare_external_mkv_clip_ge4() {
             .to_string_lossy()
             .ends_with(".converted.mp4"));
         assert!(reg.preview_path.exists());
-    }
+        (reg.preview_path.clone(), guard.clips_dir.clone())
+    };
+
+    // Age converted preview past 7 days: cleanup must protect it while editor holds the asset
+    let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 24 * 60 * 60);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&preview_path)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+    cleanup::cleanup_old_files_for_controller(&clips_dir, 7, &ctrl).await;
+    assert!(
+        preview_path.exists(),
+        "Converted editor preview must stay protected while registered"
+    );
 
     let out_path = temp_dir.path().join("from_mkv.mp4");
     let (tx, _rx) = export_channel();
@@ -860,6 +875,16 @@ async fn test_editor_prepare_external_mkv_clip_ge4() {
     .await
     .unwrap();
     assert!(out_path.exists());
+
+    // Closing the editor releases cache protection so aged previews can expire
+    commands::release_editor_assets_logic(ctrl.clone(), server.clone())
+        .await
+        .unwrap();
+    cleanup::cleanup_old_files_for_controller(&clips_dir, 7, &ctrl).await;
+    assert!(
+        !preview_path.exists(),
+        "Aged converted preview should expire once editor releases its assets"
+    );
 }
 
 #[tokio::test]

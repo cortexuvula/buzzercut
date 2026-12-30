@@ -1020,6 +1020,29 @@ pub async fn cancel_export(state: State<'_, Arc<Mutex<Controller>>>) -> Result<b
     cancel_export_logic(state.inner().clone()).await
 }
 
+/// Release registered Video Editor preview assets when closing the editor so
+/// unused converted preview files are no longer pinned against cache cleanup.
+pub async fn release_editor_assets_logic(
+    controller: Arc<Mutex<Controller>>,
+    video_server: Arc<Mutex<VideoServer>>,
+) -> Result<(), String> {
+    let mut ctrl = controller.lock().await;
+    if ctrl.is_exporting() {
+        return Err("Cannot release editor assets while export is in progress".to_string());
+    }
+    ctrl.release_editor_assets();
+    let mut server = video_server.lock().await;
+    server.clear_assets()
+}
+
+#[tauri::command]
+pub async fn release_editor_assets(
+    state: State<'_, Arc<Mutex<Controller>>>,
+    video_server: State<'_, Arc<Mutex<VideoServer>>>,
+) -> Result<(), String> {
+    release_editor_assets_logic(state.inner().clone(), video_server.inner().clone()).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

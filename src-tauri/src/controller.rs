@@ -123,6 +123,26 @@ impl Controller {
         self.export_semaphore.available_permits() == 0
     }
 
+    /// Return all cached playback/preview paths currently in use by the active
+    /// Clipping player or an open Video Editor session so background cleanup
+    /// never deletes them mid-use.
+    pub fn protected_cache_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::with_capacity(1 + self.registered_editor_assets.len());
+        if let Some(ref play_path) = self.last_play_path {
+            paths.push(play_path.clone());
+        }
+        for asset in self.registered_editor_assets.values() {
+            paths.push(asset.preview_path.clone());
+        }
+        paths
+    }
+
+    /// Clear registered editor preview assets when closing the Video Editor so
+    /// unused converted preview files can expire during background cleanup.
+    pub fn release_editor_assets(&mut self) {
+        self.registered_editor_assets.clear();
+    }
+
     /// Update application settings with validation.
     ///
     /// Normalizes `output_dir`, validates finite buffer values (0-60 seconds),

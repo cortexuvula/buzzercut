@@ -19,8 +19,9 @@ fn compute_cutoff(now: SystemTime, max_age_days: u64) -> Option<SystemTime> {
 ///
 /// This runs as a background task to prevent accumulation of temporary
 /// converted files during long application sessions. Before removing any
-/// candidate file, it re-checks the controller's `last_play_path` so a file
-/// that was opened mid-sweep is never deleted out from under the player.
+/// candidate file, it re-checks the controller's protected cache paths
+/// (`last_play_path` and any active Video Editor preview files) so a file
+/// that is actively open is never deleted out from under the player or editor.
 pub async fn start_cleanup_task(
     clips_dir: PathBuf,
     max_age_days: u64,
@@ -30,20 +31,31 @@ pub async fn start_cleanup_task(
 
     loop {
         interval.tick().await;
-        cleanup_old_files_with_guard(&clips_dir, max_age_days, || {
-            let controller = Arc::clone(&controller);
-            async move {
-                let ctrl = controller.lock().await;
-                ctrl.last_play_path.clone()
-            }
-        })
-        .await;
+        cleanup_old_files_for_controller(&clips_dir, max_age_days, &controller).await;
     }
+}
+
+/// Run a single cache-cleanup sweep using `controller.protected_cache_paths()`
+/// to protect both the active Clipping playback file and any open Video Editor
+/// converted preview files.
+pub async fn cleanup_old_files_for_controller(
+    clips_dir: &Path,
+    max_age_days: u64,
+    controller: &Arc<Mutex<Controller>>,
+) {
+    cleanup_old_files_with_guard(clips_dir, max_age_days, || {
+        let controller = Arc::clone(controller);
+        async move {
+            let ctrl = controller.lock().await;
+            ctrl.protected_cache_paths()
+        }
+    })
+    .await;
 }
 
 #[cfg(test)]
 async fn cleanup_old_files(clips_dir: &Path, max_age_days: u64, protected: Option<&Path>) {
-    let protected_owned = protected.map(Path::to_path_buf);
+    let protected_owned: Vec<PathBuf> = protected.map(Path::to_path_buf).into_iter().collect();
     cleanup_old_files_with_guard(clips_dir, max_age_days, || {
         let p = protected_owned.clone();
         async move { p }
@@ -57,7 +69,7 @@ async fn cleanup_old_files_with_guard<F, Fut>(
     mut get_protected: F,
 ) where
     F: FnMut() -> Fut,
-    Fut: Future<Output = Option<PathBuf>>,
+    Fut: Future<Output = Vec<PathBuf>>,
 {
     let Some(cutoff) = compute_cutoff(SystemTime::now(), max_age_days) else {
         // Clock skew near UNIX_EPOCH or huge max_age_days: nothing can be older.
@@ -152,12 +164,17 @@ async fn cleanup_old_files_with_guard<F, Fut>(
             continue;
         }
 
-        // Re-check protected `last_play_path` immediately before deletion to
-        // close the TOCTOU window if the user just opened this cached file.
-        if let Some(protected_path) = get_protected().await {
+        // Re-check protected paths (`last_play_path` and open editor previews)
+        // immediately before deletion to close the TOCTOU window.
+        let mut is_protected = false;
+        for protected_path in get_protected().await {
             if files_equal(&path, &protected_path).await {
-                continue;
+                is_protected = true;
+                break;
             }
+        }
+        if is_protected {
+            continue;
         }
 
         // Re-check mtime once more right before deletion in case a cache hit
@@ -516,7 +533,7 @@ mod tests {
             let file_clone = file_clone.clone();
             async move {
                 calls_ref.fetch_add(1, Ordering::SeqCst);
-                Some(file_clone)
+                vec![file_clone]
             }
         })
         .await;

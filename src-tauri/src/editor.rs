@@ -1537,13 +1537,46 @@ impl Exporter {
         }
         let size = meta.len();
 
-        std::fs::rename(out_guard.path(), output_path).map_err(|e| {
-            AppError::Export(format!(
-                "Failed to finalize export file {}: {}",
-                output_path.display(),
-                e
-            ))
-        })?;
+        if let Err(e) = std::fs::rename(out_guard.path(), output_path) {
+            #[cfg(windows)]
+            {
+                let is_existing_regular_file = std::fs::symlink_metadata(output_path)
+                    .map(|m| m.is_file())
+                    .unwrap_or(false);
+                if is_existing_regular_file {
+                    std::fs::remove_file(output_path).map_err(|e_rm| {
+                        AppError::Export(format!(
+                            "Failed to finalize export file {}: {} (initial: {})",
+                            output_path.display(),
+                            e_rm,
+                            e
+                        ))
+                    })?;
+                    std::fs::rename(out_guard.path(), output_path).map_err(|e2| {
+                        AppError::Export(format!(
+                            "Failed to finalize export file {}: {} (initial: {})",
+                            output_path.display(),
+                            e2,
+                            e
+                        ))
+                    })?;
+                } else {
+                    return Err(AppError::Export(format!(
+                        "Failed to finalize export file {}: {}",
+                        output_path.display(),
+                        e
+                    )));
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                return Err(AppError::Export(format!(
+                    "Failed to finalize export file {}: {}",
+                    output_path.display(),
+                    e
+                )));
+            }
+        }
 
         out_guard.disarm();
         Ok(size)
