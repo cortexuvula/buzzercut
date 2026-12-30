@@ -39,16 +39,18 @@
     )
   );
 
-  function setTrimStart(item: TimelineItem, value: number) {
-    if (!Number.isFinite(value)) return;
+  function setTrimStart(item: TimelineItem, value: number): number {
+    if (!Number.isFinite(value)) return item.trim_start;
     const start = Math.min(Math.max(0, item.trim_end - 0.1), Math.max(0, value));
     onUpdateTrim(item.uid, start, item.trim_end);
+    return start;
   }
 
-  function setTrimEnd(item: TimelineItem, value: number) {
-    if (!Number.isFinite(value)) return;
+  function setTrimEnd(item: TimelineItem, value: number): number {
+    if (!Number.isFinite(value)) return item.trim_end;
     const end = Math.min(item.clip.duration, Math.max(item.trim_start + 0.1, value));
     onUpdateTrim(item.uid, item.trim_start, end);
+    return end;
   }
 
   function resetTrim(item: TimelineItem) {
@@ -219,7 +221,10 @@
             max={Math.max(0, selectedItem.trim_end - 0.1)}
             step="any"
             value={selectedItem.trim_start}
-            onchange={(e) => setTrimStart(selectedItem, e.currentTarget.valueAsNumber)}
+            onchange={(e) => {
+              const clamped = setTrimStart(selectedItem, e.currentTarget.valueAsNumber);
+              e.currentTarget.value = String(clamped);
+            }}
             disabled={disabled}
           />
           <input
@@ -242,7 +247,10 @@
             max={selectedItem.clip.duration}
             step="any"
             value={selectedItem.trim_end}
-            onchange={(e) => setTrimEnd(selectedItem, e.currentTarget.valueAsNumber)}
+            onchange={(e) => {
+              const clamped = setTrimEnd(selectedItem, e.currentTarget.valueAsNumber);
+              e.currentTarget.value = String(clamped);
+            }}
             disabled={disabled}
           />
           <input
@@ -430,7 +438,8 @@
     padding: 0.08rem 0.4rem;
     border-radius: 4px;
     font-weight: 700;
-    background: rgba(0, 0, 0, 0.25);
+    background: var(--bg-primary);
+    border: 1px solid var(--danger-text);
     color: var(--danger-text);
   }
 
