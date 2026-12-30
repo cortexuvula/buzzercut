@@ -10,7 +10,7 @@
     onMove: (fromIndex: number, toIndex: number) => void;
     onRemove: (uid: string) => void;
     onUpdateTrim: (uid: string, trimStart: number, trimEnd: number) => void;
-    onOpenAddClips: () => void;
+    onOpenAddClips: (opener: HTMLButtonElement) => void;
   }
 
   let {
@@ -39,47 +39,20 @@
     )
   );
 
-  function clampTrim(start: number, end: number, duration: number): [number, number] {
-    const safeDur = Math.max(0.1, duration);
-    let s = Number.isFinite(start) ? Math.max(0, Math.min(safeDur - 0.1, start)) : 0;
-    let e = Number.isFinite(end) ? Math.max(s + 0.1, Math.min(safeDur, end)) : safeDur;
-    s = Math.round(s * 10) / 10;
-    e = Math.round(e * 10) / 10;
-    if (e - s < 0.1) {
-      e = Math.min(safeDur, Math.round((s + 0.1) * 10) / 10);
-      if (e - s < 0.1) {
-        s = Math.max(0, Math.round((e - 0.1) * 10) / 10);
-      }
-    }
-    return [s, e];
+  function setTrimStart(item: TimelineItem, value: number) {
+    if (!Number.isFinite(value)) return;
+    const start = Math.min(Math.max(0, item.trim_end - 0.1), Math.max(0, value));
+    onUpdateTrim(item.uid, start, item.trim_end);
   }
 
-  function handleTrimStartInput(item: TimelineItem, raw: string) {
-    const val = parseFloat(raw);
-    if (!Number.isFinite(val)) return;
-    const [s, e] = clampTrim(val, item.trim_end, item.clip.duration);
-    onUpdateTrim(item.uid, s, e);
-  }
-
-  function handleTrimEndInput(item: TimelineItem, raw: string) {
-    const val = parseFloat(raw);
-    if (!Number.isFinite(val)) return;
-    const [s, e] = clampTrim(item.trim_start, val, item.clip.duration);
-    onUpdateTrim(item.uid, s, e);
-  }
-
-  function setInFromPlayhead(item: TimelineItem) {
-    const [s, e] = clampTrim(activeClipTime, item.trim_end, item.clip.duration);
-    onUpdateTrim(item.uid, s, e);
-  }
-
-  function setOutFromPlayhead(item: TimelineItem) {
-    const [s, e] = clampTrim(item.trim_start, activeClipTime, item.clip.duration);
-    onUpdateTrim(item.uid, s, e);
+  function setTrimEnd(item: TimelineItem, value: number) {
+    if (!Number.isFinite(value)) return;
+    const end = Math.min(item.clip.duration, Math.max(item.trim_start + 0.1, value));
+    onUpdateTrim(item.uid, item.trim_start, end);
   }
 
   function resetTrim(item: TimelineItem) {
-    onUpdateTrim(item.uid, 0, Math.round(item.clip.duration * 10) / 10);
+    onUpdateTrim(item.uid, 0, item.clip.duration);
   }
 
   function handleDragStart(index: number, e: DragEvent) {
@@ -122,7 +95,7 @@
     <button
       type="button"
       class="add-btn"
-      onclick={onOpenAddClips}
+      onclick={(event) => onOpenAddClips(event.currentTarget)}
       disabled={disabled}
     >
       + Add Clips
@@ -211,7 +184,7 @@
           <button
             type="button"
             class="mini-btn"
-            onclick={() => setInFromPlayhead(selectedItem)}
+            onclick={() => setTrimStart(selectedItem, activeClipTime)}
             disabled={disabled}
             title="Set trim start to current preview playhead"
           >
@@ -220,7 +193,7 @@
           <button
             type="button"
             class="mini-btn"
-            onclick={() => setOutFromPlayhead(selectedItem)}
+            onclick={() => setTrimEnd(selectedItem, activeClipTime)}
             disabled={disabled}
             title="Set trim end to current preview playhead"
           >
@@ -230,7 +203,7 @@
             type="button"
             class="mini-btn"
             onclick={() => resetTrim(selectedItem)}
-            disabled={disabled || (selectedItem.trim_start <= 0.05 && Math.abs(selectedItem.trim_end - selectedItem.clip.duration) <= 0.05)}
+            disabled={disabled || (selectedItem.trim_start === 0 && selectedItem.trim_end === selectedItem.clip.duration)}
           >
             Reset
           </button>
@@ -243,19 +216,19 @@
           <input
             type="number"
             min="0"
-            max={Math.max(0, selectedItem.trim_end - 0.1).toFixed(1)}
-            step="0.1"
-            value={selectedItem.trim_start.toFixed(1)}
-            onchange={(e) => handleTrimStartInput(selectedItem, (e.currentTarget as HTMLInputElement).value)}
+            max={Math.max(0, selectedItem.trim_end - 0.1)}
+            step="any"
+            value={selectedItem.trim_start}
+            onchange={(e) => setTrimStart(selectedItem, e.currentTarget.valueAsNumber)}
             disabled={disabled}
           />
           <input
             type="range"
             min="0"
-            max={selectedItem.clip.duration}
-            step="0.1"
+            max={Math.max(0, selectedItem.trim_end - 0.1)}
+            step="any"
             value={selectedItem.trim_start}
-            oninput={(e) => handleTrimStartInput(selectedItem, (e.currentTarget as HTMLInputElement).value)}
+            oninput={(e) => setTrimStart(selectedItem, e.currentTarget.valueAsNumber)}
             disabled={disabled}
             aria-label="Trim start slider"
           />
@@ -265,20 +238,20 @@
           <span>Out (s)</span>
           <input
             type="number"
-            min={Math.min(selectedItem.clip.duration, selectedItem.trim_start + 0.1).toFixed(1)}
-            max={selectedItem.clip.duration.toFixed(1)}
-            step="0.1"
-            value={selectedItem.trim_end.toFixed(1)}
-            onchange={(e) => handleTrimEndInput(selectedItem, (e.currentTarget as HTMLInputElement).value)}
+            min={Math.min(selectedItem.clip.duration, selectedItem.trim_start + 0.1)}
+            max={selectedItem.clip.duration}
+            step="any"
+            value={selectedItem.trim_end}
+            onchange={(e) => setTrimEnd(selectedItem, e.currentTarget.valueAsNumber)}
             disabled={disabled}
           />
           <input
             type="range"
-            min="0"
+            min={Math.min(selectedItem.clip.duration, selectedItem.trim_start + 0.1)}
             max={selectedItem.clip.duration}
-            step="0.1"
+            step="any"
             value={selectedItem.trim_end}
-            oninput={(e) => handleTrimEndInput(selectedItem, (e.currentTarget as HTMLInputElement).value)}
+            oninput={(e) => setTrimEnd(selectedItem, e.currentTarget.valueAsNumber)}
             disabled={disabled}
             aria-label="Trim end slider"
           />

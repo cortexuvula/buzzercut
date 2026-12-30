@@ -19,7 +19,6 @@
   }: Props = $props();
 
   let dialogEl = $state<HTMLDivElement | undefined>(undefined);
-  let openerEl: HTMLElement | null = null;
 
   let allClips = $state<Clip[]>([]);
   let isLoadingList = $state(false);
@@ -28,16 +27,11 @@
 
   $effect(() => {
     if (open) {
-      openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       errorMessage = null;
       loadAllClips();
       tick().then(() => {
         dialogEl?.focus();
       });
-    } else if (openerEl) {
-      const toRestore = openerEl;
-      openerEl = null;
-      toRestore.focus();
     }
   });
 
@@ -69,6 +63,7 @@
 
   async function importExternalFiles() {
     if (busyMessage) return;
+    busyMessage = 'Choose video files to import…';
     errorMessage = null;
     try {
       const selected = await openFileDialog({
@@ -108,6 +103,23 @@
 
   function handleKeydown(e: KeyboardEvent) {
     if (!open) return;
+    if (e.key === 'Tab' && dialogEl) {
+      const focusable = [...dialogEl.querySelectorAll<HTMLElement>('button:not(:disabled)')];
+      const first = focusable[0];
+      const last = focusable.at(-1);
+      const active = document.activeElement;
+      if (!first || !last) {
+        e.preventDefault();
+        dialogEl.focus();
+      } else if (active === dialogEl || !dialogEl.contains(active)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+      } else if (e.shiftKey ? active === first : active === last) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+      }
+      return;
+    }
     if (e.key === 'Escape' && !busyMessage) {
       e.preventDefault();
       onClose();

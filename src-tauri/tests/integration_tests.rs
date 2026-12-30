@@ -324,6 +324,58 @@ async fn test_editor_export_all_presets_and_framing_modes() {
     assert!(probe.has_audio);
     assert!((probe.duration - 3.0).abs() < 0.4);
 
+    let remuxed_path = temp_dir.path().join("different_time_base.mp4");
+    let remux = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(&c2_path)
+        .args(["-c", "copy", "-video_track_timescale", "90000"])
+        .arg(&remuxed_path)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        remux.status.success(),
+        "{}",
+        String::from_utf8_lossy(&remux.stderr)
+    );
+    let remuxed = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(remuxed_path.to_string_lossy().into_owned()),
+    )
+    .await
+    .unwrap();
+    let mixed_time_base_out = temp_dir.path().join("out_desktop_mixed_time_base.mp4");
+    let (tx, _rx) = export_channel();
+    let mixed_time_base = commands::export_video_logic(
+        ctrl.clone(),
+        ExportRequest {
+            clips: [p1.clone(), remuxed]
+                .into_iter()
+                .map(|clip| TimelineClipSpec {
+                    asset_id: clip.asset_id,
+                    trim_start: 0.0,
+                    trim_end: clip.duration,
+                })
+                .collect(),
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            transition_secs: 0.0,
+            output_path: mixed_time_base_out.to_string_lossy().into_owned(),
+        },
+        tx,
+    )
+    .await
+    .unwrap();
+    assert!(!mixed_time_base.used_stream_copy);
+    let mixed_probe = Exporter::probe_media(&mixed_time_base_out).await.unwrap();
+    assert!(
+        (mixed_probe.duration - 3.0).abs() < 0.067,
+        "duration={}",
+        mixed_probe.duration
+    );
+
     // 2. Desktop/Original trimmed -> normalized re-encode
     let desktop_trim_out = temp_dir.path().join("out_desktop_trim.mp4");
     let (tx, _rx) = export_channel();
@@ -510,12 +562,12 @@ async fn test_editor_export_mixed_silent_and_audio_clips_ge1() {
         ExportRequest {
             clips: vec![
                 TimelineClipSpec {
-                    asset_id: p1.asset_id,
+                    asset_id: p1.asset_id.clone(),
                     trim_start: 0.0,
                     trim_end: p1.duration,
                 },
                 TimelineClipSpec {
-                    asset_id: p2.asset_id,
+                    asset_id: p2.asset_id.clone(),
                     trim_start: 0.0,
                     trim_end: p2.duration,
                 },
@@ -534,6 +586,30 @@ async fn test_editor_export_mixed_silent_and_audio_clips_ge1() {
     assert!(probed.has_audio);
     assert_eq!(probed.audio_codec.as_deref(), Some("aac"));
     assert!((probed.duration - 2.7).abs() < 0.35);
+    for (start, silent) in [("0.25", false), ("2.0", true)] {
+        let audio = Command::new("ffmpeg")
+            .args(["-v", "error", "-ss", start, "-i"])
+            .arg(&out_path)
+            .args([
+                "-t", "0.2", "-map", "0:a:0", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1",
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(audio.status.success() && audio.stdout.len() >= 3000);
+        let peak = audio
+            .stdout
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|bytes| i16::from_le_bytes(*bytes).unsigned_abs())
+            .max()
+            .unwrap();
+        assert!(
+            if silent { peak < 10 } else { peak > 1000 },
+            "start={start} peak={peak}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -594,12 +670,12 @@ async fn test_editor_export_crossfade_clamping_and_single_clip_ge2() {
         ExportRequest {
             clips: vec![
                 TimelineClipSpec {
-                    asset_id: p1.asset_id,
+                    asset_id: p1.asset_id.clone(),
                     trim_start: 0.0,
                     trim_end: 1.0,
                 },
                 TimelineClipSpec {
-                    asset_id: p2.asset_id,
+                    asset_id: p2.asset_id.clone(),
                     trim_start: 0.0,
                     trim_end: 0.5,
                 },
@@ -614,7 +690,40 @@ async fn test_editor_export_crossfade_clamping_and_single_clip_ge2() {
     .await
     .unwrap();
     let clamped_probe = Exporter::probe_media(&clamped_out).await.unwrap();
-    assert!((clamped_probe.duration - 1.3).abs() < 0.35);
+    assert!((clamped_probe.duration - 1.3).abs() < 0.067);
+
+    let mixed_out = temp_dir.path().join("mixed_ge2.mp4");
+    let (tx, _rx) = export_channel();
+    commands::export_video_logic(
+        ctrl,
+        ExportRequest {
+            clips: [
+                (p1.asset_id.clone(), 0.2),
+                (p2.asset_id, 1.0),
+                (p1.asset_id, 1.0),
+            ]
+            .into_iter()
+            .map(|(asset_id, trim_end)| TimelineClipSpec {
+                asset_id,
+                trim_start: 0.0,
+                trim_end,
+            })
+            .collect(),
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            transition_secs: 0.5,
+            output_path: mixed_out.to_string_lossy().into_owned(),
+        },
+        tx,
+    )
+    .await
+    .unwrap();
+    let mixed_probe = Exporter::probe_media(&mixed_out).await.unwrap();
+    assert!(
+        (mixed_probe.duration - 1.8).abs() < 0.067,
+        "duration={}",
+        mixed_probe.duration
+    );
 }
 
 #[tokio::test]
@@ -833,6 +942,20 @@ async fn test_editor_draft_persistence_and_missing_clip_rejection_ge5() {
     assert_eq!(loaded.preset_id, ExportPresetId::Vertical9x16);
     assert_eq!(loaded.framing_mode, FramingMode::BlurFill);
 
+    commands::delete_clip_logic(ctrl.clone(), id2)
+        .await
+        .unwrap();
+    std::fs::copy(&c1, &c2).unwrap();
+    let reused_path = commands::load_editor_draft_logic(
+        ctrl.clone(),
+        server,
+        Some(source_game.to_string_lossy().into_owned()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(reused_path.items[1].clip.missing);
+
     // Export must reject timelines containing missing clips
     let out_path = temp_dir.path().join("should_fail.mp4");
     let (tx, _rx) = export_channel();
@@ -944,29 +1067,68 @@ async fn test_editor_export_rejects_input_collision_and_cleans_temp_files_ge7() 
     .unwrap_err();
     assert!(err_src.contains("overwrite"), "err={err_src}");
 
+    #[cfg(unix)]
+    {
+        let alias = temp_dir.path().join("input_alias.mp4");
+        std::os::unix::fs::symlink(&clip_path, &alias).unwrap();
+        let (tx, _rx) = export_channel();
+        let alias_error = commands::export_video_logic(
+            ctrl.clone(),
+            ExportRequest {
+                clips: vec![TimelineClipSpec {
+                    asset_id: prepared.asset_id.clone(),
+                    trim_start: 0.0,
+                    trim_end: prepared.duration,
+                }],
+                preset_id: ExportPresetId::DesktopOriginal,
+                framing_mode: FramingMode::Letterbox,
+                transition_secs: 0.0,
+                output_path: alias.to_string_lossy().into_owned(),
+            },
+            tx,
+        )
+        .await
+        .unwrap_err();
+        assert!(alias_error.contains("overwrite"), "err={alias_error}");
+        assert!(std::fs::symlink_metadata(&alias).unwrap().is_symlink());
+    }
+
     // Clean trimmed export leaves zero temp files behind
     let out_dir = temp_dir.path().join("exports");
     std::fs::create_dir_all(&out_dir).unwrap();
     let out_file = out_dir.join("clean_export.mp4");
+    let request = ExportRequest {
+        clips: vec![TimelineClipSpec {
+            asset_id: prepared.asset_id,
+            trim_start: 0.2,
+            trim_end: 1.2,
+        }],
+        preset_id: ExportPresetId::DesktopOriginal,
+        framing_mode: FramingMode::Letterbox,
+        transition_secs: 0.0,
+        output_path: out_file.to_string_lossy().to_string(),
+    };
     let (tx, _rx) = export_channel();
-    commands::export_video_logic(
-        ctrl.clone(),
+    commands::export_video_logic(ctrl.clone(), request.clone(), tx)
+        .await
+        .unwrap();
+    assert!(out_file.exists());
+
+    let directory_target = out_dir.join("directory.mp4");
+    std::fs::create_dir(&directory_target).unwrap();
+    let (tx, _rx) = export_channel();
+    let failure = commands::export_video_logic(
+        ctrl,
         ExportRequest {
-            clips: vec![TimelineClipSpec {
-                asset_id: prepared.asset_id,
-                trim_start: 0.2,
-                trim_end: 1.2,
-            }],
-            preset_id: ExportPresetId::DesktopOriginal,
-            framing_mode: FramingMode::Letterbox,
-            transition_secs: 0.0,
-            output_path: out_file.to_string_lossy().to_string(),
+            output_path: directory_target.to_string_lossy().into_owned(),
+            ..request
         },
         tx,
     )
     .await
-    .unwrap();
-    assert!(out_file.exists());
+    .unwrap_err();
+    assert!(failure.contains("Failed to finalize"), "{failure}");
+    assert!(directory_target.is_dir());
 
     let leftovers: Vec<String> = std::fs::read_dir(&out_dir)
         .unwrap()
@@ -1017,7 +1179,7 @@ async fn test_editor_cancel_export_releases_semaphore_and_cleans_temp_files() {
     std::fs::create_dir_all(&out_dir).unwrap();
     let cancelled_out = out_dir.join("cancelled.mp4");
 
-    let (tx, _rx) = export_channel();
+    let (tx, mut rx) = export_channel();
     let export_handle = tokio::spawn(commands::export_video_logic(
         ctrl.clone(),
         ExportRequest {
@@ -1041,16 +1203,17 @@ async fn test_editor_cancel_export_releases_semaphore_and_cleans_temp_files() {
         tx,
     ));
 
-    // Wait until export task registers its abort handle, then cancel immediately
-    let mut cancelled = false;
-    for _ in 0..200 {
-        if commands::cancel_export_logic(ctrl.clone()).await.unwrap() {
-            cancelled = true;
-            break;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while let Some(event) = rx.recv().await {
+            if matches!(event, ExportStatus::Progress(percent) if percent < 100.0) {
+                return;
+            }
         }
-        tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
-    }
-    assert!(cancelled, "Expected active_export_abort to be cancellable");
+        panic!("FFmpeg never emitted in-progress encoding status");
+    })
+    .await
+    .unwrap();
+    assert!(commands::cancel_export_logic(ctrl.clone()).await.unwrap());
 
     let res = export_handle.await.unwrap();
     assert!(res.is_err());

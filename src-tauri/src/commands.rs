@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use tauri::{Emitter, State};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 use tokio::task::JoinHandle;
 use tokio::time::Duration;
 
@@ -10,10 +10,11 @@ use crate::clipper::{ClipResult, Clipper};
 use crate::controller::{Controller, RegisteredEditorAsset};
 use crate::converter::{ConversionStatus, Converter};
 use crate::editor::{
-    build_filter_complex, export_presets, validate_transition_secs, EditorDraft, ExportPresetId,
+    export_presets, validate_transition_secs, EditorDraft, ExportControl, ExportPresetId,
     ExportPresetInfo, ExportRequest, ExportResult, ExportStatus, Exporter, FramingMode,
-    ResolvedTimelineClip,
+    ResolvedTimelineClip, MIN_CLIP_DURATION_SECS,
 };
+use crate::error::AppError;
 use crate::settings::Settings;
 use crate::storage::Clip;
 use crate::video_server::VideoServer;
@@ -594,11 +595,10 @@ pub async fn prepare_editor_clip_logic(
                 PathBuf::from(clip.clip_path)
             }
             (None, Some(ext)) => {
-                let trimmed = ext.trim();
-                if trimmed.is_empty() {
+                if ext.trim().is_empty() {
                     return Err("External video path cannot be empty".to_string());
                 }
-                PathBuf::from(trimmed)
+                PathBuf::from(ext)
             }
             (None, None) => {
                 return Err("Either clip_id or external_path must be provided".to_string());
@@ -622,6 +622,9 @@ pub async fn prepare_editor_clip_logic(
     let probe = Exporter::probe_media(&source_path)
         .await
         .map_err(|e| e.to_string())?;
+    if probe.duration + 1e-9 < MIN_CLIP_DURATION_SECS {
+        return Err("Clip duration must be at least 0.1s".to_string());
+    }
 
     let can_play_directly = Converter::can_play_directly(&source_path)
         .await
@@ -697,7 +700,7 @@ fn normalize_draft_key(
     source_video_path: Option<&str>,
     current_video: Option<&std::path::Path>,
 ) -> String {
-    if let Some(raw) = source_video_path.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(raw) = source_video_path.filter(|s| !s.trim().is_empty()) {
         if raw == GLOBAL_DRAFT_KEY {
             return GLOBAL_DRAFT_KEY.to_string();
         }
@@ -737,43 +740,20 @@ pub async fn load_editor_draft_logic(
 
     let mut hydrated_items = Vec::with_capacity(draft.items.len());
     for (idx, item) in draft.items.into_iter().enumerate() {
-        // Attempt to prepare using authoritative clip_id if present in DB, else source_path.
-        let prepared = if let Some(cid) = item.clip_id {
-            match prepare_editor_clip_logic(
-                controller.clone(),
-                video_server.clone(),
-                Some(cid),
-                None,
-            )
-            .await
-            {
-                Ok(p) => Ok(p),
-                Err(_) => {
-                    prepare_editor_clip_logic(
-                        controller.clone(),
-                        video_server.clone(),
-                        None,
-                        Some(item.source_path.clone()),
-                    )
-                    .await
-                }
-            }
-        } else {
-            prepare_editor_clip_logic(
-                controller.clone(),
-                video_server.clone(),
-                None,
-                Some(item.source_path.clone()),
-            )
-            .await
-        };
+        let prepared = prepare_editor_clip_logic(
+            controller.clone(),
+            video_server.clone(),
+            item.clip_id,
+            item.clip_id.is_none().then(|| item.source_path.clone()),
+        )
+        .await;
 
         match prepared {
             Ok(clip) => {
-                let trim_start = item.trim_start.clamp(0.0, (clip.duration - 0.1).max(0.0));
                 let trim_end = item
                     .trim_end
-                    .clamp((trim_start + 0.1).min(clip.duration), clip.duration);
+                    .clamp(0.1_f64.min(clip.duration), clip.duration);
+                let trim_start = item.trim_start.clamp(0.0, (trim_end - 0.1).max(0.0));
                 hydrated_items.push(LoadedEditorDraftItem {
                     clip,
                     trim_start,
@@ -862,10 +842,9 @@ pub async fn save_editor_draft(
 /// Core 3-phase logic for exporting a highlight reel via FFmpeg.
 ///
 /// 1. Brief lock: acquire `export_semaphore`, resolve authoritative asset paths,
-///    validate missing clips (`GE5`), output collision (`GE7`), and filter graph.
-/// 2. No lock: spawn `Exporter::export` in `AbortOnDrop` under `EXPORT_TIMEOUT`
-///    and register `active_export_abort` for cancellation.
-/// 3. Brief lock: clear `active_export_abort`; RAII permit releases on exit.
+///    and install the cancellation signal.
+/// 2. No lock: validate paths/trims and run `Exporter::export` under `EXPORT_TIMEOUT`.
+/// 3. Brief lock: clear the cancellation signal; RAII permit releases on exit.
 pub async fn export_video_logic(
     controller: Arc<Mutex<Controller>>,
     request: ExportRequest,
@@ -883,14 +862,15 @@ async fn export_video_logic_with_timeout(
     if request.clips.is_empty() {
         return Err("Cannot export an empty timeline — add at least one clip".to_string());
     }
-    let output_path = PathBuf::from(request.output_path.trim());
-    if output_path.as_os_str().is_empty() {
+    if request.output_path.trim().is_empty() {
         return Err("Export output path cannot be empty".to_string());
     }
+    let output_path = PathBuf::from(&request.output_path);
+    let (cancel_tx, cancel_rx) = watch::channel(false);
 
     // Phase 1: Acquire export semaphore and resolve authoritative clip paths
     let (_permit, resolved_clips, active_source_video) = {
-        let ctrl = controller.lock().await;
+        let mut ctrl = controller.lock().await;
         let permit = Arc::clone(&ctrl.export_semaphore)
             .try_acquire_owned()
             .map_err(|_| "Export already in progress".to_string())?;
@@ -912,13 +892,6 @@ async fn export_video_logic_with_timeout(
                         idx + 1
                     )
                 })?;
-            if !asset.source_path.is_file() {
-                return Err(format!(
-                    "Timeline clip #{} ('{}') is missing from disk — remove it before exporting",
-                    idx + 1,
-                    asset.source_path.display()
-                ));
-            }
             resolved.push(ResolvedTimelineClip {
                 source_path: asset.source_path.clone(),
                 trim_start: spec.trim_start,
@@ -929,17 +902,7 @@ async fn export_video_logic_with_timeout(
 
         let active_source = ctrl.current_video.clone();
 
-        // Fail fast before spawning FFmpeg if destination collides (`GE7`) or trims/graph are invalid
-        Exporter::validate_output_path(&output_path, &resolved, active_source.as_deref())
-            .map_err(|e| e.to_string())?;
-        build_filter_complex(
-            &resolved,
-            request.preset_id,
-            request.framing_mode,
-            request.transition_secs,
-        )
-        .map_err(|e| e.to_string())?;
-
+        ctrl.active_export_cancel = Some(cancel_tx.clone());
         (permit, resolved, active_source)
     }; // Controller lock dropped; `_permit` stays held through Phase 2 & 3
 
@@ -951,6 +914,10 @@ async fn export_video_logic_with_timeout(
         let framing_mode = request.framing_mode;
         let transition_secs = request.transition_secs;
         async move {
+            let mut control = ExportControl {
+                progress: progress_tx,
+                cancel: cancel_rx,
+            };
             Exporter::export(
                 &resolved_clips,
                 preset_id,
@@ -958,20 +925,18 @@ async fn export_video_logic_with_timeout(
                 transition_secs,
                 &output_path,
                 active_source_video.as_deref(),
-                progress_tx,
+                &mut control,
             )
             .await
-            .map_err(|e| e.to_string())
         }
     }));
 
-    {
-        let mut ctrl = controller.lock().await;
-        ctrl.active_export_abort = Some(export_task.abort_handle());
-    }
-
     let result = match tokio::time::timeout(export_timeout, &mut export_task.handle).await {
-        Ok(Ok(r)) => r,
+        Ok(Ok(Err(AppError::ExportCancelled))) => {
+            let _ = status_tx.send(ExportStatus::Cancelled).await;
+            Err(AppError::ExportCancelled.to_string())
+        }
+        Ok(Ok(result)) => result.map_err(|e| e.to_string()),
         Ok(Err(join_err)) => {
             if join_err.is_cancelled() {
                 let _ = status_tx.send(ExportStatus::Cancelled).await;
@@ -983,7 +948,8 @@ async fn export_video_logic_with_timeout(
             }
         }
         Err(_) => {
-            drop(export_task);
+            let _ = cancel_tx.send(true);
+            let _ = (&mut export_task.handle).await;
             let msg = "Export timed out after 4 hours".to_string();
             let _ = status_tx.send(ExportStatus::Failed(msg.clone())).await;
             Err(msg)
@@ -991,10 +957,10 @@ async fn export_video_logic_with_timeout(
     };
     drop(status_tx);
 
-    // Phase 3: Clear abort handle; `_permit` releases automatically on return
+    // Phase 3: Clear cancellation state before releasing the permit.
     {
         let mut ctrl = controller.lock().await;
-        ctrl.active_export_abort = None;
+        ctrl.active_export_cancel = None;
     }
 
     result
@@ -1043,12 +1009,10 @@ pub async fn export_video(
 /// Cancel an in-flight export if one is running.
 pub async fn cancel_export_logic(controller: Arc<Mutex<Controller>>) -> Result<bool, String> {
     let mut ctrl = controller.lock().await;
-    if let Some(abort_handle) = ctrl.active_export_abort.take() {
-        abort_handle.abort();
-        Ok(true)
-    } else {
-        Ok(false)
-    }
+    Ok(ctrl
+        .active_export_cancel
+        .take()
+        .is_some_and(|signal| signal.send(true).is_ok()))
 }
 
 #[tauri::command]

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tokio::sync::Semaphore;
+use tokio::sync::{watch, Semaphore};
 use tokio::task::AbortHandle;
 
 use crate::clipper::Clipper;
@@ -57,9 +57,8 @@ pub struct Controller {
     pub active_conversion_abort: Option<AbortHandle>,
     /// Single-permit semaphore serializing video editor exports.
     pub export_semaphore: Arc<Semaphore>,
-    /// Abort handle for the currently running video export so `cancel_export`
-    /// can terminate FFmpeg immediately.
-    pub active_export_abort: Option<AbortHandle>,
+    /// Cancellation signal for the running export.
+    pub active_export_cancel: Option<watch::Sender<bool>>,
     /// Backend-authoritative registry mapping opaque `asset_id`s to clip paths
     /// and probed metadata for editor preview and export.
     pub registered_editor_assets: HashMap<String, RegisteredEditorAsset>,
@@ -109,7 +108,7 @@ impl Controller {
             open_generation: 0,
             active_conversion_abort: None,
             export_semaphore: Arc::new(Semaphore::new(1)),
-            active_export_abort: None,
+            active_export_cancel: None,
             registered_editor_assets: HashMap::new(),
         })
     }

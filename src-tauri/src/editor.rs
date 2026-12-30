@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -5,15 +6,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::error::{ffmpeg_not_found_error, AppError, AppResult};
 
 /// Maximum number of stderr bytes retained from FFmpeg for error reporting.
 const MAX_STDERR_CAPTURE_BYTES: usize = 64 * 1024;
 
-/// Minimum valid trimmed clip duration in seconds (matches `clipper.rs`).
-pub const MIN_CLIP_DURATION_SECS: f64 = 0.099;
+/// Minimum valid trimmed clip duration in seconds.
+pub const MIN_CLIP_DURATION_SECS: f64 = 0.1;
 
 /// Maximum allowed reel-wide crossfade duration in seconds.
 pub const MAX_TRANSITION_SECS: f64 = 3.0;
@@ -69,6 +70,8 @@ pub struct MediaProbeInfo {
     pub video_codec: Option<String>,
     pub audio_codec: Option<String>,
     pub pix_fmt: Option<String>,
+    #[serde(default, skip_serializing)]
+    stream_copy_signature: Option<Vec<serde_json::Value>>,
 }
 
 /// A single timeline clip reference sent by the frontend for export.
@@ -137,6 +140,20 @@ pub enum ExportStatus {
     Completed(ExportResult),
     Failed(String),
     Cancelled,
+}
+
+pub(crate) struct ExportControl {
+    pub progress: mpsc::Sender<ExportStatus>,
+    pub cancel: watch::Receiver<bool>,
+}
+
+impl ExportControl {
+    fn check_cancelled(&self) -> AppResult<()> {
+        if *self.cancel.borrow() {
+            return Err(AppError::ExportCancelled);
+        }
+        Ok(())
+    }
 }
 
 /// Generated FFmpeg `filter_complex` script and stream mapping labels.
@@ -335,7 +352,7 @@ pub fn validate_trim_bounds(
             trim_start, clamped_end
         )));
     }
-    if clamped_end - trim_start < MIN_CLIP_DURATION_SECS {
+    if clamped_end - trim_start + 1e-9 < MIN_CLIP_DURATION_SECS {
         return Err(AppError::Validation(
             "Trimmed clip duration must be at least 0.1s".to_string(),
         ));
@@ -409,6 +426,8 @@ pub fn can_use_stream_copy_fast_path(
         (Some("h264"), Some("yuv420p" | "yuvj420p"))
     );
     if !first_video_ok
+        || first.probe.stream_copy_signature.is_none()
+        || first.probe.fps > 60.0
         || first.probe.width == 0
         || first.probe.height == 0
         || !first.probe.width.is_multiple_of(2)
@@ -428,7 +447,7 @@ pub fn can_use_stream_copy_fast_path(
 
     for clip in clips {
         // Any non-trivial trim requires re-encoding for frame-accurate cuts.
-        if clip.trim_start > 0.001 || (clip.probe.duration - clip.trim_end).abs() > 0.05 {
+        if clip.trim_start > 0.0 || clip.trim_end < clip.probe.duration {
             return false;
         }
         if clip.probe.width != first.probe.width
@@ -437,6 +456,7 @@ pub fn can_use_stream_copy_fast_path(
             || clip.probe.pix_fmt != first.probe.pix_fmt
             || clip.probe.has_audio != first.probe.has_audio
             || clip.probe.audio_codec != first.probe.audio_codec
+            || clip.probe.stream_copy_signature != first.probe.stream_copy_signature
         {
             return false;
         }
@@ -542,6 +562,12 @@ pub fn build_filter_complex(
 
     // Keep gblur sigma valid even on small test resolutions (sigma must stay small relative to dims).
     let blur_sigma = ((target_w.min(target_h) as f64) * 0.025).clamp(4.0, 24.0);
+    let fit_scale = format!(
+        "scale=w='if(gte(dar,{target_w}/{target_h}),{target_w},max(2,2*floor({target_h}*dar/2)))':h='if(gte(dar,{target_w}/{target_h}),max(2,2*floor({target_w}/dar/2)),{target_h})',setsar=1"
+    );
+    let cover_scale = format!(
+        "scale=w='if(gte(dar,{target_w}/{target_h}),2*ceil({target_h}*dar/2),{target_w})':h='if(gte(dar,{target_w}/{target_h}),{target_h},2*ceil({target_w}/dar/2))',setsar=1"
+    );
 
     let mut chains: Vec<String> = Vec::new();
 
@@ -550,7 +576,7 @@ pub fn build_filter_complex(
         let seg_dur = durations[i];
 
         let base_v = format!(
-            "[{i}:v]trim=start={start:.3}:end={end:.3},setpts=PTS-STARTPTS,fps={fps:.3},settb=AVTB,setsar=1",
+            "[{i}:V:0]trim=start={start:.3}:end={end:.3},setpts=PTS-STARTPTS,fps={fps:.3},settb=AVTB",
             i = i,
             start = start,
             end = end,
@@ -561,30 +587,26 @@ pub fn build_filter_complex(
             FramingMode::BlurFill => {
                 chains.push(format!("{base_v},split=2[bg{i}][fg{i}]"));
                 chains.push(format!(
-                    "[bg{i}]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},gblur=sigma={sigma:.1},format=yuv420p[bgb{i}]",
+                    "[bg{i}]{cover_scale},crop={w}:{h},gblur=sigma={sigma:.1},format=yuv420p[bgb{i}]",
                     w = target_w,
                     h = target_h,
                     sigma = blur_sigma,
                 ));
-                chains.push(format!(
-                    "[fg{i}]scale={w}:{h}:force_original_aspect_ratio=decrease,format=yuv420p[fgs{i}]",
-                    w = target_w,
-                    h = target_h,
-                ));
+                chains.push(format!("[fg{i}]{fit_scale},format=yuv420p[fgs{i}]",));
                 chains.push(format!(
                     "[bgb{i}][fgs{i}]overlay=(W-w)/2:(H-h)/2,setsar=1,settb=AVTB,format=yuv420p[v{i}]",
                 ));
             }
             FramingMode::CenterCrop => {
                 chains.push(format!(
-                    "{base_v},scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1,settb=AVTB,format=yuv420p[v{i}]",
+                    "{base_v},{cover_scale},crop={w}:{h},settb=AVTB,format=yuv420p[v{i}]",
                     w = target_w,
                     h = target_h,
                 ));
             }
             FramingMode::Letterbox => {
                 chains.push(format!(
-                    "{base_v},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,settb=AVTB,format=yuv420p[v{i}]",
+                    "{base_v},{fit_scale},pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,settb=AVTB,format=yuv420p[v{i}]",
                     w = target_w,
                     h = target_h,
                 ));
@@ -594,7 +616,7 @@ pub fn build_filter_complex(
         if has_any_audio {
             if clip.probe.has_audio {
                 chains.push(format!(
-                    "[{i}:a]atrim=start={start:.3}:end={end:.3},asetpts=PTS-STARTPTS,aresample=48000:async=1,aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}]",
+                    "[{i}:a:0]atrim=start={start:.3}:end={end:.3},asetpts=PTS-STARTPTS,aresample=48000:async=1,aformat=sample_fmts=fltp:channel_layouts=stereo,apad=whole_dur={seg_dur:.3}[a{i}]",
                 ));
             } else {
                 chains.push(format!(
@@ -708,6 +730,26 @@ impl TempFileGuard {
         Self { path: Some(path) }
     }
 
+    fn write(path: PathBuf, contents: &str) -> AppResult<Self> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        let guard = Self::new(path);
+        let result = file.write_all(contents.as_bytes());
+        drop(file);
+        result?;
+        Ok(guard)
+    }
+
+    fn reserve(path: PathBuf) -> AppResult<Self> {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        Ok(Self::new(path))
+    }
+
     fn path(&self) -> &Path {
         self.path.as_deref().expect("TempFileGuard still armed")
     }
@@ -734,12 +776,7 @@ fn unique_sibling_temp_path(base_path: &Path, suffix: &str) -> AppResult<PathBuf
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| AppError::Export("Output path has no parent directory".to_string()))?;
-    let file_name = base_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty())
-        .ok_or_else(|| AppError::Export("Invalid output filename".to_string()))?;
-    Ok(parent.join(format!(".{}.{}.{}.{}", file_name, pid, seq, suffix)))
+    Ok(parent.join(format!(".buzzercut.{pid}.{seq}.{suffix}")))
 }
 
 /// Escape a path for FFmpeg's concat demuxer `file '...'` syntax.
@@ -747,6 +784,11 @@ fn escape_concat_path(path: &Path) -> AppResult<String> {
     let s = path
         .to_str()
         .ok_or_else(|| AppError::Export("Input path contains non-UTF8 characters".to_string()))?;
+    if s.contains(['\r', '\n']) {
+        return Err(AppError::Export(
+            "Input path cannot be represented in a concat list".to_string(),
+        ));
+    }
     Ok(s.replace('\'', "'\\''"))
 }
 
@@ -851,11 +893,12 @@ fn parse_media_probe_json(json_str: &str) -> AppResult<MediaProbeInfo> {
         })
         .map(|r| r as i32);
 
-    if let Some(rot) = side_data_rotation.or(tag_rotation) {
-        let norm = rot.rem_euclid(360);
-        if norm == 90 || norm == 270 {
-            std::mem::swap(&mut width, &mut height);
-        }
+    let rotation = side_data_rotation
+        .or(tag_rotation)
+        .unwrap_or(0)
+        .rem_euclid(360);
+    if rotation == 90 || rotation == 270 {
+        std::mem::swap(&mut width, &mut height);
     }
 
     if width == 0 || height == 0 {
@@ -895,6 +938,34 @@ fn parse_media_probe_json(json_str: &str) -> AppResult<MediaProbeInfo> {
         .ok_or_else(|| AppError::Export("Could not determine video duration".to_string()))?;
 
     let has_audio = audio_codec.is_some();
+    let stream_copy_signature = (rotation == 0
+        && matches!(
+            v["sample_aspect_ratio"].as_str(),
+            None | Some("1:1" | "N/A")
+        )
+        && streams.len() == 1 + usize::from(has_audio)
+        && v["extradata"].is_string()
+        && streams.iter().all(|stream| stream["time_base"].is_string()))
+    .then(|| {
+        streams
+            .iter()
+            .map(|stream| {
+                serde_json::json!([
+                    stream["codec_type"],
+                    stream["time_base"],
+                    stream["extradata"],
+                    stream["sample_rate"],
+                    stream["channels"],
+                    stream["channel_layout"],
+                    stream["field_order"],
+                    stream["color_range"],
+                    stream["color_space"],
+                    stream["color_transfer"],
+                    stream["color_primaries"],
+                ])
+            })
+            .collect()
+    });
 
     Ok(MediaProbeInfo {
         duration,
@@ -905,6 +976,7 @@ fn parse_media_probe_json(json_str: &str) -> AppResult<MediaProbeInfo> {
         video_codec,
         audio_codec,
         pix_fmt,
+        stream_copy_signature,
     })
 }
 
@@ -933,6 +1005,9 @@ fn canonicalize_destination(output_path: &Path) -> AppResult<PathBuf> {
         )));
     }
 
+    if let Ok(existing) = std::fs::canonicalize(output_path) {
+        return Ok(existing);
+    }
     let canonical_parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
     Ok(canonical_parent.join(file_name))
 }
@@ -965,6 +1040,7 @@ impl Exporter {
             "json",
             "-show_format",
             "-show_streams",
+            "-show_data",
             "-i",
             path_str,
         ])
@@ -1028,15 +1104,16 @@ impl Exporter {
     }
 
     /// Export a highlight reel to `output_path`, emitting real-time `ExportStatus` events.
-    pub async fn export(
+    pub(crate) async fn export(
         clips: &[ResolvedTimelineClip],
         preset_id: ExportPresetId,
         framing_mode: FramingMode,
         transition_secs: f64,
         output_path: &Path,
         active_source_video: Option<&Path>,
-        progress_tx: mpsc::Sender<ExportStatus>,
+        control: &mut ExportControl,
     ) -> AppResult<ExportResult> {
+        control.check_cancelled()?;
         Self::validate_output_path(output_path, clips, active_source_video)?;
 
         // Validate all clips exist before starting FFmpeg.
@@ -1058,7 +1135,8 @@ impl Exporter {
 
         let plan = build_filter_complex(clips, preset_id, framing_mode, transition_secs)?;
 
-        let _ = progress_tx
+        let _ = control
+            .progress
             .send(ExportStatus::Started {
                 total_duration: plan.total_duration,
             })
@@ -1066,13 +1144,8 @@ impl Exporter {
 
         // Automatic lossless stream-copy fast-path for DesktopOriginal when eligible.
         if can_use_stream_copy_fast_path(preset_id, transition_secs, clips) {
-            match Self::run_stream_copy_concat(
-                clips,
-                output_path,
-                plan.total_duration,
-                &progress_tx,
-            )
-            .await
+            match Self::run_stream_copy_concat(clips, output_path, plan.total_duration, control)
+                .await
             {
                 Ok(file_size_bytes) => {
                     let result = ExportResult {
@@ -1082,20 +1155,23 @@ impl Exporter {
                         preset_id,
                         used_stream_copy: true,
                     };
-                    let _ = progress_tx.send(ExportStatus::Progress(100.0)).await;
-                    let _ = progress_tx
+                    let _ = control.progress.send(ExportStatus::Progress(100.0)).await;
+                    let _ = control
+                        .progress
                         .send(ExportStatus::Completed(result.clone()))
                         .await;
                     return Ok(result);
                 }
                 Err(AppError::Ffmpeg(msg)) if msg.contains("FFmpeg not found") => {
                     let err = AppError::Ffmpeg(msg);
-                    let _ = progress_tx
+                    let _ = control
+                        .progress
                         .send(ExportStatus::Failed(err.to_string()))
                         .await;
                     return Err(err);
                 }
                 Err(e) => {
+                    control.check_cancelled()?;
                     eprintln!(
                         "[editor] Stream-copy concat failed ({}), falling back to normalized encode",
                         e
@@ -1104,8 +1180,7 @@ impl Exporter {
             }
         }
 
-        match Self::run_normalized_export(clips, preset_id, &plan, output_path, &progress_tx).await
-        {
+        match Self::run_normalized_export(clips, preset_id, &plan, output_path, control).await {
             Ok(file_size_bytes) => {
                 let result = ExportResult {
                     output_path: output_path.to_string_lossy().to_string(),
@@ -1114,14 +1189,19 @@ impl Exporter {
                     preset_id,
                     used_stream_copy: false,
                 };
-                let _ = progress_tx.send(ExportStatus::Progress(100.0)).await;
-                let _ = progress_tx
+                let _ = control.progress.send(ExportStatus::Progress(100.0)).await;
+                let _ = control
+                    .progress
                     .send(ExportStatus::Completed(result.clone()))
                     .await;
                 Ok(result)
             }
             Err(e) => {
-                let _ = progress_tx.send(ExportStatus::Failed(e.to_string())).await;
+                control.check_cancelled()?;
+                let _ = control
+                    .progress
+                    .send(ExportStatus::Failed(e.to_string()))
+                    .await;
                 Err(e)
             }
         }
@@ -1131,7 +1211,7 @@ impl Exporter {
         clips: &[ResolvedTimelineClip],
         output_path: &Path,
         total_duration: f64,
-        progress_tx: &mpsc::Sender<ExportStatus>,
+        control: &mut ExportControl,
     ) -> AppResult<u64> {
         let list_path = unique_sibling_temp_path(output_path, "concat.txt")?;
         let mut list_content = String::new();
@@ -1139,12 +1219,9 @@ impl Exporter {
             let escaped = escape_concat_path(&clip.source_path)?;
             list_content.push_str(&format!("file '{}'\n", escaped));
         }
-        tokio::fs::write(&list_path, list_content)
-            .await
-            .map_err(AppError::Io)?;
-        let _list_guard = TempFileGuard::new(list_path.clone());
-
-        let list_str = list_path
+        let list_guard = TempFileGuard::write(list_path, &list_content)?;
+        let list_str = list_guard
+            .path()
             .to_str()
             .ok_or_else(|| AppError::Export("Invalid concat list path".to_string()))?;
 
@@ -1153,7 +1230,7 @@ impl Exporter {
             .to_str()
             .ok_or_else(|| AppError::Export("Invalid temporary export path".to_string()))?
             .to_string();
-        let mut out_guard = TempFileGuard::new(temp_out);
+        let mut out_guard = TempFileGuard::reserve(temp_out)?;
 
         let args = vec![
             "-nostdin".to_string(),
@@ -1164,7 +1241,7 @@ impl Exporter {
             "-i".to_string(),
             list_str.to_string(),
             "-map".to_string(),
-            "0:v:0".to_string(),
+            "0:V:0".to_string(),
             "-map".to_string(),
             "0:a:0?".to_string(),
             "-sn".to_string(),
@@ -1182,10 +1259,11 @@ impl Exporter {
             temp_out_str,
         ];
 
-        Self::run_ffmpeg_with_progress(&args, total_duration, progress_tx, "stream-copy export")
+        Self::run_ffmpeg_with_progress(&args, total_duration, control, "stream-copy export")
             .await?;
 
-        let size = Self::finalize_temp_output(&mut out_guard, output_path).await?;
+        control.check_cancelled()?;
+        let size = Self::finalize_temp_output(&mut out_guard, output_path)?;
         Ok(size)
     }
 
@@ -1194,18 +1272,15 @@ impl Exporter {
         preset_id: ExportPresetId,
         plan: &FilterGraphPlan,
         output_path: &Path,
-        progress_tx: &mpsc::Sender<ExportStatus>,
+        control: &mut ExportControl,
     ) -> AppResult<u64> {
         let preset = preset_info(preset_id);
 
         // Always write filter_complex to a script file (`GE6` — avoids Windows 32KB argv limit).
         let script_path = unique_sibling_temp_path(output_path, "filter.txt")?;
-        tokio::fs::write(&script_path, &plan.script)
-            .await
-            .map_err(AppError::Io)?;
-        let _script_guard = TempFileGuard::new(script_path.clone());
-
-        let script_str = script_path
+        let script_guard = TempFileGuard::write(script_path, &plan.script)?;
+        let script_str = script_guard
+            .path()
             .to_str()
             .ok_or_else(|| AppError::Export("Invalid filter script path".to_string()))?;
 
@@ -1214,7 +1289,7 @@ impl Exporter {
             .to_str()
             .ok_or_else(|| AppError::Export("Invalid temporary export path".to_string()))?
             .to_string();
-        let mut out_guard = TempFileGuard::new(temp_out);
+        let mut out_guard = TempFileGuard::reserve(temp_out)?;
 
         let build_args = |script_flag: &str| -> AppResult<Vec<String>> {
             let mut args: Vec<String> = vec!["-nostdin".to_string()];
@@ -1236,13 +1311,13 @@ impl Exporter {
                 args.push(audio_label.clone());
             }
 
+            let macroblocks_per_frame = f64::from(plan.target_width.div_ceil(16))
+                * f64::from(plan.target_height.div_ceil(16));
             args.extend([
                 "-c:v".to_string(),
                 "libx264".to_string(),
                 "-profile:v".to_string(),
                 "high".to_string(),
-                "-level:v".to_string(),
-                "4.1".to_string(),
                 "-pix_fmt".to_string(),
                 "yuv420p".to_string(),
                 "-preset".to_string(),
@@ -1250,6 +1325,11 @@ impl Exporter {
                 "-crf".to_string(),
                 preset.crf.to_string(),
             ]);
+            if macroblocks_per_frame <= 8_192.0
+                && macroblocks_per_frame * plan.target_fps <= 245_760.0
+            {
+                args.extend(["-level:v".to_string(), "4.1".to_string()]);
+            }
 
             if let Some(maxrate) = preset.maxrate_kbps {
                 args.push("-maxrate".to_string());
@@ -1293,7 +1373,7 @@ impl Exporter {
         match Self::run_ffmpeg_with_progress(
             &primary_args,
             plan.total_duration,
-            progress_tx,
+            control,
             "exporting video",
         )
         .await
@@ -1307,7 +1387,7 @@ impl Exporter {
                 Self::run_ffmpeg_with_progress(
                     &legacy_args,
                     plan.total_duration,
-                    progress_tx,
+                    control,
                     "exporting video",
                 )
                 .await?;
@@ -1315,16 +1395,18 @@ impl Exporter {
             Err(e) => return Err(e),
         }
 
-        let size = Self::finalize_temp_output(&mut out_guard, output_path).await?;
+        control.check_cancelled()?;
+        let size = Self::finalize_temp_output(&mut out_guard, output_path)?;
         Ok(size)
     }
 
     async fn run_ffmpeg_with_progress(
         args: &[String],
         total_duration: f64,
-        progress_tx: &mpsc::Sender<ExportStatus>,
+        control: &mut ExportControl,
         operation: &str,
     ) -> AppResult<()> {
+        control.check_cancelled()?;
         let mut cmd = Command::new(crate::util::resolve_binary("ffmpeg"));
         cmd.args(args)
             .stdin(Stdio::null())
@@ -1352,15 +1434,23 @@ impl Exporter {
             .take()
             .ok_or_else(|| AppError::Export("Failed to capture ffmpeg stderr".to_string()))?;
 
-        let (progress_res, stderr_bytes) = tokio::join!(
-            Self::read_progress_stream(stdout, total_duration, progress_tx),
-            Self::drain_bounded(stderr, MAX_STDERR_CAPTURE_BYTES),
-        );
-
-        let status = child
-            .wait()
-            .await
-            .map_err(|e| AppError::Export(format!("Failed to wait for ffmpeg: {}", e)))?;
+        let (progress_res, stderr_bytes, status) = tokio::select! {
+            result = async {
+                let (progress, stderr) = tokio::join!(
+                    Self::read_progress_stream(stdout, total_duration, &control.progress),
+                    Self::drain_bounded(stderr, MAX_STDERR_CAPTURE_BYTES),
+                );
+                (progress, stderr, child.wait().await)
+            } => result,
+            _ = async { let _ = control.cancel.wait_for(|cancel| *cancel).await; } => {
+                child.kill().await.map_err(|e| {
+                    AppError::Export(format!("Failed to stop ffmpeg: {}", e))
+                })?;
+                return Err(AppError::ExportCancelled);
+            }
+        };
+        let status =
+            status.map_err(|e| AppError::Export(format!("Failed to wait for ffmpeg: {}", e)))?;
 
         if !status.success() {
             let stderr_text = String::from_utf8_lossy(&stderr_bytes);
@@ -1433,11 +1523,8 @@ impl Exporter {
         buf
     }
 
-    async fn finalize_temp_output(
-        out_guard: &mut TempFileGuard,
-        output_path: &Path,
-    ) -> AppResult<u64> {
-        let meta = tokio::fs::metadata(out_guard.path()).await.map_err(|e| {
+    fn finalize_temp_output(out_guard: &mut TempFileGuard, output_path: &Path) -> AppResult<u64> {
+        let meta = std::fs::metadata(out_guard.path()).map_err(|e| {
             AppError::Export(format!(
                 "Export finished without producing output file: {}",
                 e
@@ -1450,30 +1537,13 @@ impl Exporter {
         }
         let size = meta.len();
 
-        if let Err(e) = tokio::fs::rename(out_guard.path(), output_path).await {
-            #[cfg(windows)]
-            {
-                let _ = tokio::fs::remove_file(output_path).await;
-                tokio::fs::rename(out_guard.path(), output_path)
-                    .await
-                    .map_err(|e2| {
-                        AppError::Export(format!(
-                            "Failed to finalize export file {}: {} (initial: {})",
-                            output_path.display(),
-                            e2,
-                            e
-                        ))
-                    })?;
-            }
-            #[cfg(not(windows))]
-            {
-                return Err(AppError::Export(format!(
-                    "Failed to finalize export file {}: {}",
-                    output_path.display(),
-                    e
-                )));
-            }
-        }
+        std::fs::rename(out_guard.path(), output_path).map_err(|e| {
+            AppError::Export(format!(
+                "Failed to finalize export file {}: {}",
+                output_path.display(),
+                e
+            ))
+        })?;
 
         out_guard.disarm();
         Ok(size)
@@ -1508,6 +1578,7 @@ mod tests {
                     None
                 },
                 pix_fmt: Some("yuv420p".to_string()),
+                stream_copy_signature: Some(vec![serde_json::json!("1/90000")]),
             },
         }
     }

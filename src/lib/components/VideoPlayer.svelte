@@ -39,6 +39,7 @@
   let isConverting = $state(false);
   let conversionProgress = $state(0);
   let isTranscoding = $state(false);
+  let resumeOnReturn = false;
 
   function withCacheBuster(url: string, key: string): string {
     if (!url) return '';
@@ -88,11 +89,13 @@
 
   // Pause playback when switching away to Editor mode so audio does not bleed.
   $effect(() => {
+    const el = untrack(() => videoElement);
     if (!shortcutsEnabled) {
-      const el = untrack(() => videoElement);
-      if (el && !el.paused) {
-        el.pause();
-      }
+      resumeOnReturn = Boolean(el && !el.paused);
+      if (resumeOnReturn) el?.pause();
+    } else if (resumeOnReturn) {
+      resumeOnReturn = false;
+      el?.play().catch(() => {});
     }
   });
 

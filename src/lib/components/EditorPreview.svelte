@@ -36,17 +36,16 @@
 
   const stageAspectRatio = $derived.by(() => {
     if (preset?.width && preset?.height) {
-      return `${preset.width} / ${preset.height}`;
+      return preset.width / preset.height;
     }
-    if (activeItem && !activeItem.clip.missing && activeItem.clip.width > 0 && activeItem.clip.height > 0) {
-      return `${activeItem.clip.width} / ${activeItem.clip.height}`;
+    const firstClip = items.find((item) => !item.clip.missing)?.clip;
+    if (firstClip && firstClip.width > 0 && firstClip.height > 0) {
+      return Math.ceil(firstClip.width / 2) / Math.ceil(firstClip.height / 2);
     }
-    return '16 / 9';
+    return 16 / 9;
   });
 
-  const effectiveFraming = $derived<FramingMode>(
-    preset?.id === 'desktop_original' ? 'letterbox' : framingMode
-  );
+  const activeUid = $derived(activeItem?.uid ?? '');
 
   const reelTotalDuration = $derived.by(() => {
     let total = 0;
@@ -97,12 +96,13 @@
 
   // Reset playhead when switching clips
   $effect(() => {
-    const item = activeItem;
-    const uid = item?.uid ?? '';
+    const uid = activeUid;
+    const item = untrack(() => activeItem);
     const start = item?.trim_start ?? 0;
 
     playbackError = null;
     clipTime = start;
+    isPlaying = false;
 
     if (!uid || !item || item.clip.missing) {
       isPlaying = false;
@@ -202,7 +202,9 @@
   function handleSeeked() {
     if (!fgVideo || !activeItem || activeItem.clip.missing) return;
     if (Number.isFinite(fgVideo.currentTime)) {
-      clipTime = fgVideo.currentTime;
+      const time = fgVideo.currentTime;
+      clipTime = Math.max(activeItem.trim_start, Math.min(activeItem.trim_end, time));
+      if (time !== clipTime) fgVideo.currentTime = clipTime;
       syncBgVideo(clipTime, !fgVideo.paused);
     }
   }
@@ -252,7 +254,7 @@
     <div
       class="stage-frame"
       class:fading={isFading}
-      style="aspect-ratio: {stageAspectRatio};"
+      style="--stage-aspect: {stageAspectRatio};"
     >
       {#if !activeItem}
         <div class="stage-empty">
@@ -265,7 +267,8 @@
           <p class="empty-hint">{activeItem.clip.file_name} was moved or deleted from disk. Remove it from the timeline to continue.</p>
         </div>
       {:else}
-        {#if effectiveFraming === 'blur_fill'}
+        {#key activeUid}
+        {#if framingMode === 'blur_fill'}
           <video
             bind:this={bgVideo}
             src={activeItem.clip.stream_url}
@@ -294,10 +297,11 @@
             playbackError = 'Unable to decode clip preview.';
           }}
           class="video-fg"
-          class:cover={effectiveFraming === 'center_crop'}
+          class:cover={framingMode === 'center_crop'}
         >
           <track kind="captions" />
         </video>
+        {/key}
 
         {#if playbackError}
           <div class="preview-error" role="alert">
@@ -388,13 +392,13 @@
     padding: 0.5rem;
     overflow: hidden;
     position: relative;
+    container-type: size;
   }
 
   .stage-frame {
     position: relative;
-    max-width: 100%;
-    max-height: 100%;
-    height: 100%;
+    width: min(100%, calc(100cqh * var(--stage-aspect)));
+    aspect-ratio: var(--stage-aspect);
     background: #000;
     border-radius: 6px;
     overflow: hidden;
@@ -421,7 +425,8 @@
   }
 
   .video-fg {
-    position: relative;
+    position: absolute;
+    inset: 0;
     z-index: 1;
     width: 100%;
     height: 100%;

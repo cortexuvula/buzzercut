@@ -39,6 +39,9 @@ pub enum AppError {
 
     #[error("Export already in progress")]
     ExportInProgress,
+
+    #[error("Export cancelled")]
+    ExportCancelled,
 }
 
 impl From<rusqlite::Error> for AppError {

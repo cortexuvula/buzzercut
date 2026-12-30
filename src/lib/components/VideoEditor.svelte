@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import { confirm, save } from '@tauri-apps/plugin-dialog';
   import { api } from '$lib/api';
@@ -53,12 +53,19 @@
 
   let isInitializing = $state(true);
   let addClipsOpen = $state(false);
+  let addClipsOpener: HTMLButtonElement | null = null;
   let exportProgress = $state(0);
   let exportError = $state<string | null>(null);
   let lastExportResult = $state<ExportResult | null>(null);
+  let isChoosingOutput = $state(false);
+  let isLeaving = $state(false);
+  let exportTask: Promise<void> | null = null;
 
   let draftLoaded = false;
   let draftSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingDraft: EditorDraft | null = null;
+  let latestDraft: EditorDraft | null = null;
+  let draftWrite = Promise.resolve();
 
   const activePreset = $derived(
     presets.find((p) => p.id === presetId) ?? null
@@ -88,24 +95,43 @@
 
   function scheduleDraftSave() {
     if (!draftLoaded) return;
+    pendingDraft = {
+      source_video_path: sourceVideoPath || '__global__',
+      items: items.map((item) => ({
+        clip_id: item.clip.clip_id,
+        source_path: item.clip.source_path,
+        trim_start: item.trim_start,
+        trim_end: item.trim_end,
+      })),
+      preset_id: presetId,
+      framing_mode: framingMode,
+      transition_secs: transitionSecs,
+    };
+    latestDraft = pendingDraft;
     if (draftSaveTimer) clearTimeout(draftSaveTimer);
     draftSaveTimer = setTimeout(() => {
-      const draft: EditorDraft = {
-        source_video_path: sourceVideoPath || '__global__',
-        items: items.map((item) => ({
-          clip_id: item.clip.clip_id,
-          source_path: item.clip.source_path,
-          trim_start: item.trim_start,
-          trim_end: item.trim_end,
-        })),
-        preset_id: presetId,
-        framing_mode: framingMode,
-        transition_secs: transitionSecs,
-      };
-      api.saveEditorDraft(draft).catch((err) => {
+      flushDraft().catch((err) => {
         console.error('Failed to auto-save editor draft:', err);
       });
     }, 350);
+  }
+
+  function flushDraft(): Promise<void> {
+    if (draftSaveTimer) clearTimeout(draftSaveTimer);
+    draftSaveTimer = null;
+    const draft = pendingDraft;
+    if (draft) {
+      pendingDraft = null;
+      draftWrite = draftWrite.catch(() => {}).then(async () => {
+        try {
+          await api.saveEditorDraft(draft);
+        } catch (err) {
+          if (latestDraft === draft) pendingDraft = draft;
+          throw err;
+        }
+      });
+    }
+    return draftWrite;
   }
 
   onMount(() => {
@@ -203,7 +229,9 @@
 
     return () => {
       mounted = false;
-      if (draftSaveTimer) clearTimeout(draftSaveTimer);
+      if (draftSaveTimer) {
+        flushDraft().catch((err) => console.error('Failed to auto-save editor draft:', err));
+      }
       for (const unlisten of unlisteners) {
         unlisten();
       }
@@ -302,22 +330,27 @@
       : `${baseDir}${sep}${suggestedFile}`;
   }
 
-  async function handleStartExport() {
-    if (isExporting || items.length === 0 || hasMissingClips) return;
+  function handleStartExport() {
+    if (exportTask || isLeaving || items.length === 0 || hasMissingClips) return;
+    exportTask = runExport().finally(() => { exportTask = null; });
+  }
+
+  async function runExport() {
     exportError = null;
     lastExportResult = null;
 
-    const targetPath = await save({
-      title: 'Export Highlight Video',
-      defaultPath: computeDefaultSavePath(),
-      filters: [{ name: 'MP4 Video', extensions: ['mp4'] }],
-    });
-
-    if (!targetPath) return;
-
-    isExporting = true;
-    exportProgress = 0;
+    isChoosingOutput = true;
     try {
+      const targetPath = await save({
+        title: 'Export Highlight Video',
+        defaultPath: computeDefaultSavePath(),
+        filters: [{ name: 'MP4 Video', extensions: ['mp4'] }],
+      });
+      if (!targetPath || items.length === 0 || hasMissingClips) return;
+
+      isChoosingOutput = false;
+      isExporting = true;
+      exportProgress = 0;
       const result = await api.exportVideo({
         clips: items.map((item) => ({
           asset_id: item.clip.asset_id,
@@ -333,13 +366,14 @@
       onToast('Highlight video exported successfully!', 'success');
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      if (msg.toLowerCase().includes('cancelled')) {
+      if (msg === 'Export cancelled') {
         onToast('Export cancelled', 'success');
       } else {
         exportError = msg;
         onToast('Export failed: ' + msg, 'error');
       }
     } finally {
+      isChoosingOutput = false;
       isExporting = false;
     }
   }
@@ -353,21 +387,31 @@
   }
 
   async function handleBackClick() {
-    if (isExporting) {
-      const proceed = await confirm(
-        'An export is currently in progress. Cancel the export and return to Clipping?',
-        { title: 'Export In Progress', kind: 'warning' }
-      );
-      if (!proceed) return;
-      await handleCancelExport();
+    if (isLeaving || isChoosingOutput) return;
+    isLeaving = true;
+    try {
+      if (isExporting) {
+        const proceed = await confirm(
+          'An export is currently in progress. Cancel the export and return to Clipping?',
+          { title: 'Export In Progress', kind: 'warning' }
+        );
+        if (!proceed) return;
+        await api.cancelExport();
+        await exportTask;
+      }
+      await flushDraft();
+      onBack();
+    } catch (err) {
+      onToast(`Could not return to Clipping: ${String(err)}`, 'error');
+    } finally {
+      isLeaving = false;
     }
-    onBack();
   }
 </script>
 
 <div class="editor-shell">
-  <header class="editor-header">
-    <button type="button" class="back-btn" onclick={handleBackClick}>
+  <header class="editor-header" inert={addClipsOpen}>
+    <button type="button" class="back-btn" onclick={handleBackClick} disabled={isLeaving || isChoosingOutput}>
       ← Back to Clipping
     </button>
     <div class="header-title-group">
@@ -384,7 +428,7 @@
       Preparing clips for editor...
     </div>
   {:else}
-    <div class="editor-body">
+    <div class="editor-body" inert={addClipsOpen}>
       <div class="workspace-col">
         <div class="preview-slot">
           <EditorPreview
@@ -401,12 +445,15 @@
           {items}
           {selectedIndex}
           {activeClipTime}
-          disabled={isExporting}
+          disabled={isExporting || isChoosingOutput || isLeaving}
           onSelect={(idx) => { selectedIndex = idx; }}
           onMove={handleMoveClip}
           onRemove={handleRemoveClip}
           onUpdateTrim={handleUpdateTrim}
-          onOpenAddClips={() => { addClipsOpen = true; }}
+          onOpenAddClips={(opener) => {
+            addClipsOpener = opener;
+            addClipsOpen = true;
+          }}
         />
       </div>
 
@@ -435,7 +482,11 @@
     bind:open={addClipsOpen}
     {existingPaths}
     onAddClip={handleAddClip}
-    onClose={() => { addClipsOpen = false; }}
+    onClose={async () => {
+      addClipsOpen = false;
+      await tick();
+      if (!addClipsOpen) addClipsOpener?.focus();
+    }}
   />
 </div>
 
