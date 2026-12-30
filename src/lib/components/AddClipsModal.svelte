@@ -7,6 +7,7 @@
   interface Props {
     open?: boolean;
     existingPaths: Set<string>;
+    existingClipIds: Set<number>;
     onAddClip: (clip: PreparedEditorClip) => void;
     onClose: () => void;
   }
@@ -14,6 +15,7 @@
   let {
     open = $bindable(false),
     existingPaths,
+    existingClipIds,
     onAddClip,
     onClose,
   }: Props = $props();
@@ -24,26 +26,42 @@
   let isLoadingList = $state(false);
   let busyMessage = $state<string | null>(null);
   let errorMessage = $state<string | null>(null);
+  let loadRequestId = 0;
 
   $effect(() => {
     if (open) {
       errorMessage = null;
       loadAllClips();
       tick().then(() => {
-        dialogEl?.focus();
+        if (open) dialogEl?.focus();
       });
+      return () => {
+        loadRequestId += 1;
+        isLoadingList = false;
+      };
+    } else {
+      loadRequestId += 1;
+      isLoadingList = false;
     }
   });
 
   async function loadAllClips() {
+    const reqId = ++loadRequestId;
     isLoadingList = true;
     errorMessage = null;
     try {
-      allClips = await api.getAllClips();
+      const clips = await api.getAllClips();
+      if (reqId !== loadRequestId || !open) return;
+      allClips = clips;
     } catch (e) {
-      errorMessage = e instanceof Error ? e.message : String(e);
+      if (reqId !== loadRequestId || !open) return;
+      if (!busyMessage && !errorMessage) {
+        errorMessage = e instanceof Error ? e.message : String(e);
+      }
     } finally {
-      isLoadingList = false;
+      if (reqId === loadRequestId && open) {
+        isLoadingList = false;
+      }
     }
   }
 
@@ -82,12 +100,30 @@
           ? [selected]
           : [];
 
+      if (paths.length === 0) return;
+
+      const failures: string[] = [];
+      let addedCount = 0;
+
       for (const path of paths) {
         busyMessage = `Preparing ${basename(path)} (converting if needed for preview)...`;
-        const prepared = await api.prepareEditorClip(null, path);
-        onAddClip(prepared);
+        try {
+          const prepared = await api.prepareEditorClip(null, path);
+          onAddClip(prepared);
+          addedCount += 1;
+        } catch (e) {
+          const reason = e instanceof Error ? e.message : String(e);
+          failures.push(`${basename(path)}: ${reason}`);
+        }
       }
-      if (paths.length > 0) {
+
+      if (failures.length > 0) {
+        const prefix =
+          addedCount > 0
+            ? `Imported ${addedCount} of ${paths.length} files. Failed (${failures.length}): `
+            : `Failed to import ${failures.length} ${failures.length === 1 ? 'file' : 'files'}: `;
+        errorMessage = prefix + failures.join('; ');
+      } else {
         onClose();
       }
     } catch (e) {
@@ -95,6 +131,16 @@
     } finally {
       busyMessage = null;
     }
+  }
+
+  function stripVerbatimPrefix(path: string): string {
+    if (path.startsWith('\\\\?\\UNC\\') || path.startsWith('\\\\?\\unc\\')) {
+      return `\\\\${path.slice(8)}`;
+    }
+    if (path.startsWith('\\\\?\\')) {
+      return path.slice(4);
+    }
+    return path;
   }
 
   function basename(path: string): string {
@@ -183,7 +229,7 @@
         {:else}
           <ul class="library-list">
             {#each allClips as clip (clip.id)}
-              {@const inTimeline = existingPaths.has(clip.clip_path)}
+              {@const inTimeline = existingClipIds.has(clip.id) || existingPaths.has(stripVerbatimPrefix(clip.clip_path))}
               <li class="library-item">
                 <div class="library-info">
                   <div class="library-name">{basename(clip.clip_path)}</div>

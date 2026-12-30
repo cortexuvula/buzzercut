@@ -3,10 +3,10 @@ use std::fs::OpenOptions;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{watch, Mutex, Semaphore};
 use tokio::task::AbortHandle;
 
 use crate::clipper::Clipper;
@@ -60,6 +60,19 @@ pub struct Controller {
     /// Cancellation signal for the running export.
     pub active_export_cancel: Option<watch::Sender<bool>>,
     pub(crate) editor_generation: u64,
+    /// Monotonic ID generator for active editor clip preparation tasks.
+    pub(crate) next_editor_prep_id: u64,
+    /// Abort handles for in-flight editor clip preparation tasks so
+    /// `release_editor_assets()` cancels them immediately.
+    pub(crate) active_editor_prep_aborts: HashMap<u64, AbortHandle>,
+    /// Reference-counted cache output paths currently being probed or converted
+    /// in Phase 2 (before Phase 3 registration). Included in
+    /// `protected_cache_paths()` so background cleanup never deletes them.
+    pub(crate) in_flight_preview_paths: HashMap<PathBuf, usize>,
+    /// Per-cache-output-path async locks serializing concurrent conversions
+    /// targeting the same `.converted.mp4` file across `open_video` and editor
+    /// clip preparation. Stored as `Weak` so idle entries are pruned.
+    pub(crate) conversion_locks: HashMap<PathBuf, Weak<Mutex<()>>>,
     /// Backend-authoritative registry mapping opaque `asset_id`s to clip paths
     /// and probed metadata for editor preview and export.
     pub registered_editor_assets: HashMap<String, RegisteredEditorAsset>,
@@ -111,6 +124,10 @@ impl Controller {
             export_semaphore: Arc::new(Semaphore::new(1)),
             active_export_cancel: None,
             editor_generation: 0,
+            next_editor_prep_id: 0,
+            active_editor_prep_aborts: HashMap::new(),
+            in_flight_preview_paths: HashMap::new(),
+            conversion_locks: HashMap::new(),
             registered_editor_assets: HashMap::new(),
         })
     }
@@ -126,23 +143,80 @@ impl Controller {
     }
 
     /// Return all cached playback/preview paths currently in use by the active
-    /// Clipping player or an open Video Editor session so background cleanup
-    /// never deletes them mid-use.
+    /// Clipping player, an open Video Editor session, or in-flight Phase 2
+    /// conversions so background cleanup never deletes them mid-use.
     pub fn protected_cache_paths(&self) -> Vec<PathBuf> {
-        let mut paths = Vec::with_capacity(1 + self.registered_editor_assets.len());
+        let mut paths = Vec::with_capacity(
+            1 + self.registered_editor_assets.len() + self.in_flight_preview_paths.len(),
+        );
         if let Some(ref play_path) = self.last_play_path {
             paths.push(play_path.clone());
         }
         for asset in self.registered_editor_assets.values() {
             paths.push(asset.preview_path.clone());
         }
+        for path in self.in_flight_preview_paths.keys() {
+            paths.push(path.clone());
+        }
         paths
     }
 
-    /// Clear registered editor preview assets when closing the Video Editor so
-    /// unused converted preview files can expire during background cleanup.
+    /// Register an abort handle for an active editor clip preparation task and
+    /// return its unique tracking ID.
+    pub(crate) fn register_editor_prep_abort(&mut self, abort: AbortHandle) -> u64 {
+        self.next_editor_prep_id = self.next_editor_prep_id.wrapping_add(1);
+        let id = self.next_editor_prep_id;
+        self.active_editor_prep_aborts.insert(id, abort);
+        id
+    }
+
+    /// Remove a completed/cancelled editor clip preparation abort handle.
+    pub(crate) fn unregister_editor_prep_abort(&mut self, id: u64) {
+        self.active_editor_prep_aborts.remove(&id);
+    }
+
+    /// Increment the in-flight protection refcount for a cache output path
+    /// spanning Phase 2 conversion through Phase 3 registration.
+    pub(crate) fn track_in_flight_preview_path(&mut self, path: &Path) -> PathBuf {
+        let key = normalize_cache_path(path);
+        *self.in_flight_preview_paths.entry(key.clone()).or_insert(0) += 1;
+        key
+    }
+
+    /// Decrement the in-flight protection refcount for a cache output path.
+    pub(crate) fn untrack_in_flight_preview_path(&mut self, path: &Path) {
+        let key = normalize_cache_path(path);
+        if let Some(count) = self.in_flight_preview_paths.get_mut(&key) {
+            if *count <= 1 {
+                self.in_flight_preview_paths.remove(&key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    /// Obtain (or create) the per-path async mutex serializing conversions
+    /// targeting the same `.converted.mp4` cache path.
+    pub(crate) fn conversion_lock_for(&mut self, output_path: &Path) -> Arc<Mutex<()>> {
+        let key = normalize_cache_path(output_path);
+        self.conversion_locks
+            .retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = self.conversion_locks.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        self.conversion_locks.insert(key, Arc::downgrade(&lock));
+        lock
+    }
+
+    /// Clear registered editor preview assets and abort all in-flight editor
+    /// clip preparations when closing the Video Editor so orphaned FFmpeg
+    /// transcodes stop immediately and unused previews can expire.
     pub fn release_editor_assets(&mut self) {
         self.editor_generation = self.editor_generation.wrapping_add(1);
+        for (_, abort) in self.active_editor_prep_aborts.drain() {
+            abort.abort();
+        }
         self.registered_editor_assets.clear();
     }
 
@@ -347,6 +421,20 @@ impl Controller {
 
         self.store.delete_clip(id)
     }
+}
+
+/// Normalize a cache file path for consistent map keys even before the target
+/// file exists on disk by canonicalizing its parent directory when possible.
+pub(crate) fn normalize_cache_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            return canon_parent.join(name);
+        }
+    }
+    path.to_path_buf()
 }
 
 /// Probe directory writability using a unique `create_new(true)` temporary file
@@ -946,5 +1034,58 @@ mod tests {
         assert!(controller.current_video.is_none());
         assert_eq!(controller.settings.buffer_before, 5.0);
         assert_eq!(controller.settings.buffer_after, 5.0);
+    }
+
+    #[test]
+    fn test_in_flight_preview_paths_refcounted_and_protected() {
+        let (mut controller, temp_dir) = create_test_controller();
+        let preview = temp_dir.path().join("clips").join("clip_abc.converted.mp4");
+
+        let tracked_1 = controller.track_in_flight_preview_path(&preview);
+        let tracked_2 = controller.track_in_flight_preview_path(&preview);
+        assert_eq!(tracked_1, tracked_2);
+        assert!(controller.protected_cache_paths().contains(&tracked_1));
+
+        // First untrack leaves the second concurrent caller protected.
+        controller.untrack_in_flight_preview_path(&preview);
+        assert!(controller.protected_cache_paths().contains(&tracked_1));
+
+        // Final untrack removes protection cleanly.
+        controller.untrack_in_flight_preview_path(&preview);
+        assert!(controller.protected_cache_paths().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_release_editor_assets_aborts_active_editor_prep_handles() {
+        let (mut controller, _temp_dir) = create_test_controller();
+        let task = tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        });
+        let id = controller.register_editor_prep_abort(task.abort_handle());
+        assert!(controller.active_editor_prep_aborts.contains_key(&id));
+
+        controller.release_editor_assets();
+        assert!(controller.active_editor_prep_aborts.is_empty());
+
+        let join_err = task.await.unwrap_err();
+        assert!(join_err.is_cancelled());
+    }
+
+    #[test]
+    fn test_conversion_lock_for_reuses_live_and_prunes_dropped() {
+        let (mut controller, temp_dir) = create_test_controller();
+        let p1 = temp_dir.path().join("clips").join("a.converted.mp4");
+        let p2 = temp_dir.path().join("clips").join("b.converted.mp4");
+
+        let lock_a1 = controller.conversion_lock_for(&p1);
+        let lock_a2 = controller.conversion_lock_for(&p1);
+        assert!(Arc::ptr_eq(&lock_a1, &lock_a2));
+
+        drop(lock_a1);
+        drop(lock_a2);
+
+        // Requesting another path prunes the dead Weak entry for p1.
+        let _lock_b = controller.conversion_lock_for(&p2);
+        assert_eq!(controller.conversion_locks.len(), 1);
     }
 }

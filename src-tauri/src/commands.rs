@@ -12,7 +12,7 @@ use crate::converter::{ConversionStatus, Converter};
 use crate::editor::{
     export_presets, validate_transition_secs, EditorDraft, ExportControl, ExportPresetId,
     ExportPresetInfo, ExportRequest, ExportResult, ExportStatus, Exporter, FramingMode,
-    ResolvedTimelineClip, MIN_CLIP_DURATION_SECS,
+    ResolvedTimelineClip, MAX_TRANSITION_SECS, MIN_CLIP_DURATION_SECS,
 };
 use crate::error::AppError;
 use crate::settings::Settings;
@@ -22,6 +22,7 @@ use crate::video_server::VideoServer;
 const CONVERSION_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
 const CLIP_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
+const EXPORT_CANCEL_GRACE: Duration = Duration::from_secs(5);
 const GLOBAL_DRAFT_KEY: &str = "__global__";
 
 /// Prepared clip/media asset ready for Video Editor preview and export.
@@ -98,6 +99,134 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
+/// RAII guard that keeps an in-flight cache path protected in
+/// `Controller::in_flight_preview_paths` (and optionally its editor prep
+/// `AbortHandle` in `Controller::active_editor_prep_aborts`) across Phase 2
+/// through Phase 3 registration, releasing both even on cancellation or panic.
+struct EditorPrepGuard {
+    controller: Arc<Mutex<Controller>>,
+    prep_id: Option<u64>,
+    in_flight_path: Option<PathBuf>,
+}
+
+impl EditorPrepGuard {
+    fn new(
+        controller: Arc<Mutex<Controller>>,
+        prep_id: Option<u64>,
+        in_flight_path: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            controller,
+            prep_id,
+            in_flight_path,
+        }
+    }
+
+    fn release_with_locked(&mut self, ctrl: &mut Controller) {
+        if let Some(id) = self.prep_id.take() {
+            ctrl.unregister_editor_prep_abort(id);
+        }
+        if let Some(path) = self.in_flight_path.take() {
+            ctrl.untrack_in_flight_preview_path(&path);
+        }
+    }
+
+    async fn release_async(&mut self) {
+        if self.prep_id.is_none() && self.in_flight_path.is_none() {
+            return;
+        }
+        let controller = Arc::clone(&self.controller);
+        let mut ctrl = controller.lock().await;
+        self.release_with_locked(&mut ctrl);
+    }
+}
+
+impl Drop for EditorPrepGuard {
+    fn drop(&mut self) {
+        let prep_id = self.prep_id.take();
+        let in_flight_path = self.in_flight_path.take();
+        if prep_id.is_none() && in_flight_path.is_none() {
+            return;
+        }
+        if let Ok(mut ctrl) = self.controller.try_lock() {
+            if let Some(id) = prep_id {
+                ctrl.unregister_editor_prep_abort(id);
+            }
+            if let Some(path) = in_flight_path {
+                ctrl.untrack_in_flight_preview_path(&path);
+            }
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let controller = Arc::clone(&self.controller);
+            handle.spawn(async move {
+                let mut ctrl = controller.lock().await;
+                if let Some(id) = prep_id {
+                    ctrl.unregister_editor_prep_abort(id);
+                }
+                if let Some(path) = in_flight_path {
+                    ctrl.untrack_in_flight_preview_path(&path);
+                }
+            });
+        }
+    }
+}
+
+/// Internal typed error for editor clip preparation so `load_editor_draft_logic`
+/// only marks genuinely missing/unreadable/corrupt clip files as `missing: true`
+/// and propagates infrastructure errors (missing FFmpeg, SQLite, VideoServer,
+/// disk/conversion failures, timeouts, editor closure) cleanly.
+#[derive(Debug)]
+enum EditorClipPrepError {
+    MissingOrInvalidClip(String),
+    EditorClosed(String),
+    Infrastructure(String),
+}
+
+impl EditorClipPrepError {
+    fn into_message(self) -> String {
+        match self {
+            Self::MissingOrInvalidClip(msg)
+            | Self::EditorClosed(msg)
+            | Self::Infrastructure(msg) => msg,
+        }
+    }
+}
+
+fn classify_probe_error(err: AppError) -> EditorClipPrepError {
+    match err {
+        AppError::Ffmpeg(_) | AppError::Io(_) | AppError::Storage(_) => {
+            EditorClipPrepError::Infrastructure(err.to_string())
+        }
+        AppError::Export(ref msg) if msg.starts_with("Failed to run ffprobe:") => {
+            EditorClipPrepError::Infrastructure(err.to_string())
+        }
+        other => EditorClipPrepError::MissingOrInvalidClip(other.to_string()),
+    }
+}
+
+fn classify_direct_play_error(err: AppError) -> EditorClipPrepError {
+    match err {
+        AppError::Ffmpeg(_) | AppError::Io(_) | AppError::Storage(_) => {
+            EditorClipPrepError::Infrastructure(err.to_string())
+        }
+        AppError::Clip(ref msg) if msg.starts_with("Failed to run ffprobe:") => {
+            EditorClipPrepError::Infrastructure(err.to_string())
+        }
+        other => EditorClipPrepError::MissingOrInvalidClip(other.to_string()),
+    }
+}
+
+fn classify_convert_error(err: AppError) -> EditorClipPrepError {
+    match err {
+        AppError::Clip(ref msg)
+            if msg.starts_with("Cannot access input video")
+                || msg.starts_with("Input path is not a regular file") =>
+        {
+            EditorClipPrepError::MissingOrInvalidClip(err.to_string())
+        }
+        other => EditorClipPrepError::Infrastructure(other.to_string()),
+    }
+}
+
 /// Core logic for opening a video, separated from Tauri event emission.
 ///
 /// The caller provides a `progress_tx` channel so conversion progress events
@@ -137,54 +266,59 @@ async fn open_video_logic_with_timeout(
     // Canonicalize so symlinks/relative paths share consistent SQLite history keys
     let source_path = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
 
-    // Phase 1: Quick check, generation bump, and cancel any prior conversion
-    let (generation, clips_dir) = {
+    // Phase 1: Quick check, generation bump, cancel any prior conversion, and
+    // spawn Phase 2 with per-cache-path serialization and in-flight cleanup
+    // protection already registered before releasing the Controller lock.
+    let timeout_tx = progress_tx.clone();
+    let (generation, mut media_task, mut cache_guard) = {
         let mut ctrl = controller.lock().await;
         ctrl.open_generation = ctrl.open_generation.wrapping_add(1);
         let generation = ctrl.open_generation;
         if let Some(prev_abort) = ctrl.active_conversion_abort.take() {
             prev_abort.abort();
         }
-        (generation, ctrl.clips_dir.clone())
-    }; // Lock released here
+        let clips_dir = ctrl.clips_dir.clone();
+        let expected_cache_path = Converter::get_output_path(&source_path, &clips_dir).ok();
+        let path_lock = expected_cache_path
+            .as_deref()
+            .map(|p| ctrl.conversion_lock_for(p));
+        let in_flight_path = expected_cache_path
+            .as_deref()
+            .map(|p| ctrl.track_in_flight_preview_path(p));
 
-    // Phase 2: Codec probing, conversion, and duration probing all run without
-    // the controller lock and share cancellation/timeout handling. An MP4
-    // container alone does not guarantee that its streams are web-compatible.
-    let timeout_tx = progress_tx.clone();
-    let source_for_task = source_path.clone();
-    let mut media_task = AbortOnDrop::new(tokio::task::spawn(async move {
-        let converted = !Converter::can_play_directly(&source_for_task).await?;
-        let play_path = if converted {
-            Converter::convert_to_mp4(&source_for_task, &clips_dir, progress_tx).await?
-        } else {
-            drop(progress_tx);
-            source_for_task
-        };
-        // Probe the file actually played, since source containers may lack a
-        // duration even when the converted MP4 has one.
-        let duration = Converter::get_duration(&play_path).await?;
-        Ok::<_, crate::error::AppError>((play_path, converted, duration))
-    }));
+        let source_for_task = source_path.clone();
+        let media_task = AbortOnDrop::new(tokio::task::spawn(async move {
+            let converted = !Converter::can_play_directly(&source_for_task).await?;
+            let play_path = if converted {
+                let _path_guard = match path_lock {
+                    Some(ref lock) => Some(lock.lock().await),
+                    None => None,
+                };
+                Converter::convert_to_mp4(&source_for_task, &clips_dir, progress_tx).await?
+            } else {
+                drop(progress_tx);
+                source_for_task
+            };
+            // Probe the file actually played, since source containers may lack a
+            // duration even when the converted MP4 has one.
+            let duration = Converter::get_duration(&play_path).await?;
+            Ok::<_, crate::error::AppError>((play_path, converted, duration))
+        }));
 
-    // Register abort handle unless a newer open_video already superseded us.
-    {
-        let mut ctrl = controller.lock().await;
-        if ctrl.open_generation != generation {
-            return Err("Video open superseded by newer request".to_string());
-        }
         ctrl.active_conversion_abort = Some(media_task.abort_handle());
-    }
+        let cache_guard = EditorPrepGuard::new(Arc::clone(&controller), None, in_flight_path);
+        (generation, media_task, cache_guard)
+    }; // Lock released here
 
     let (play_path, converted, duration) =
         match tokio::time::timeout(conversion_timeout, &mut media_task.handle).await {
             Ok(Ok(Ok(result))) => result,
             Ok(Ok(Err(e))) => {
-                clear_conversion_abort_if_current(&controller, generation).await;
+                clear_conversion_abort_if_current(&controller, generation, &mut cache_guard).await;
                 return Err(e.to_string());
             }
             Ok(Err(join_err)) => {
-                clear_conversion_abort_if_current(&controller, generation).await;
+                clear_conversion_abort_if_current(&controller, generation, &mut cache_guard).await;
                 if join_err.is_cancelled() {
                     return Err("Video open superseded by newer request".to_string());
                 }
@@ -195,7 +329,7 @@ async fn open_video_logic_with_timeout(
             Err(_) => {
                 // Dropping the task aborts probing/conversion and kills FFmpeg.
                 drop(media_task);
-                clear_conversion_abort_if_current(&controller, generation).await;
+                clear_conversion_abort_if_current(&controller, generation, &mut cache_guard).await;
                 let msg = "Conversion timed out after 4 hours".to_string();
                 let _ = timeout_tx.send(ConversionStatus::Failed(msg.clone())).await;
                 return Err(msg);
@@ -207,25 +341,38 @@ async fn open_video_logic_with_timeout(
     // mutating Controller state so any Phase 3 failure leaves state intact.
     let mut ctrl = controller.lock().await;
     if ctrl.open_generation != generation {
+        cache_guard.release_with_locked(&mut ctrl);
         return Err("Video open superseded by newer request".to_string());
     }
 
-    let clips = ctrl
-        .fetch_clips_for_video(&source_path)
-        .map_err(|e| e.to_string())?;
-
-    let stream_url = {
-        let mut server = video_server.lock().await;
-        server.start_with_url(play_path.clone())?
+    let clips = match ctrl.fetch_clips_for_video(&source_path) {
+        Ok(clips) => clips,
+        Err(e) => {
+            cache_guard.release_with_locked(&mut ctrl);
+            return Err(e.to_string());
+        }
     };
 
-    // Commit state atomically only after every fallible step succeeded
+    let server_res = {
+        let mut server = video_server.lock().await;
+        server.start_with_url(play_path.clone())
+    };
+    let stream_url = match server_res {
+        Ok(url) => url,
+        Err(e) => {
+            cache_guard.release_with_locked(&mut ctrl);
+            return Err(e);
+        }
+    };
+
+    // Commit state atomically only after every fallible step succeeded.
+    // `last_play_path` is set before releasing `cache_guard` under the same
+    // lock so cleanup protection transfers with zero gap.
     ctrl.current_video = Some(source_path.clone());
-    // Record the file being played so the background cleanup task never
-    // deletes the converted MP4 out from under the player.
     ctrl.last_play_path = Some(play_path.clone());
     ctrl.clip_count = clips.len() as i32;
     ctrl.active_conversion_abort = None;
+    cache_guard.release_with_locked(&mut ctrl);
 
     Ok(OpenVideoResponse {
         play_path: play_path.to_string_lossy().to_string(),
@@ -236,11 +383,16 @@ async fn open_video_logic_with_timeout(
     })
 }
 
-async fn clear_conversion_abort_if_current(controller: &Arc<Mutex<Controller>>, generation: u64) {
+async fn clear_conversion_abort_if_current(
+    controller: &Arc<Mutex<Controller>>,
+    generation: u64,
+    cache_guard: &mut EditorPrepGuard,
+) {
     let mut ctrl = controller.lock().await;
     if ctrl.open_generation == generation {
         ctrl.active_conversion_abort = None;
     }
+    cache_guard.release_with_locked(&mut ctrl);
 }
 
 /// Open a video file, converting if necessary for web playback.
@@ -582,7 +734,16 @@ pub async fn prepare_editor_clip_logic(
     clip_id: Option<i64>,
     external_path: Option<String>,
 ) -> Result<PreparedEditorClip, String> {
-    prepare_editor_clip_for_generation(controller, video_server, clip_id, external_path, None).await
+    prepare_editor_clip_for_generation(
+        controller,
+        video_server,
+        clip_id,
+        external_path,
+        None,
+        CONVERSION_TIMEOUT,
+    )
+    .await
+    .map_err(EditorClipPrepError::into_message)
 }
 
 async fn prepare_editor_clip_for_generation(
@@ -591,83 +752,185 @@ async fn prepare_editor_clip_for_generation(
     clip_id: Option<i64>,
     external_path: Option<String>,
     draft_generation: Option<u64>,
-) -> Result<PreparedEditorClip, String> {
+    conversion_timeout: Duration,
+) -> Result<PreparedEditorClip, EditorClipPrepError> {
     // Phase 1: Resolve authoritative path and clips cache dir under brief lock
     let (raw_path, clips_dir, generation) = {
         let ctrl = controller.lock().await;
         if draft_generation.is_some_and(|generation| generation != ctrl.editor_generation) {
-            return Err("Editor closed while preparing clips".to_string());
+            return Err(EditorClipPrepError::EditorClosed(
+                "Editor closed while preparing clips".to_string(),
+            ));
         }
         let path = match (clip_id, external_path) {
             (Some(id), _) => {
                 let clip = ctrl
                     .store
                     .get_clip_by_id(id)
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("Clip id={} not found in history", id))?;
+                    .map_err(|e| EditorClipPrepError::Infrastructure(e.to_string()))?
+                    .ok_or_else(|| {
+                        EditorClipPrepError::MissingOrInvalidClip(format!(
+                            "Clip id={} not found in history",
+                            id
+                        ))
+                    })?;
                 PathBuf::from(clip.clip_path)
             }
             (None, Some(ext)) => {
                 if ext.trim().is_empty() {
-                    return Err("External video path cannot be empty".to_string());
+                    return Err(EditorClipPrepError::MissingOrInvalidClip(
+                        "External video path cannot be empty".to_string(),
+                    ));
                 }
                 PathBuf::from(ext)
             }
             (None, None) => {
-                return Err("Either clip_id or external_path must be provided".to_string());
+                return Err(EditorClipPrepError::MissingOrInvalidClip(
+                    "Either clip_id or external_path must be provided".to_string(),
+                ));
             }
         };
         (path, ctrl.clips_dir.clone(), ctrl.editor_generation)
     }; // Controller lock dropped
 
-    // Phase 2: Probe and convert (if needed for preview) without holding any locks
-    let meta = tokio::fs::metadata(&raw_path)
-        .await
-        .map_err(|e| format!("Clip file not accessible '{}': {}", raw_path.display(), e))?;
+    // Verify file accessibility without holding any locks
+    let meta = tokio::fs::metadata(&raw_path).await.map_err(|e| {
+        EditorClipPrepError::MissingOrInvalidClip(format!(
+            "Clip file not accessible '{}': {}",
+            raw_path.display(),
+            e
+        ))
+    })?;
     if !meta.is_file() {
-        return Err(format!(
+        return Err(EditorClipPrepError::MissingOrInvalidClip(format!(
             "Clip path is not a regular file: {}",
             raw_path.display()
-        ));
+        )));
     }
 
-    let source_path = std::fs::canonicalize(&raw_path).unwrap_or(raw_path);
-    let probe = Exporter::probe_media(&source_path)
-        .await
-        .map_err(|e| e.to_string())?;
-    if probe.duration + 1e-9 < MIN_CLIP_DURATION_SECS {
-        return Err("Clip duration must be at least 0.1s".to_string());
-    }
+    let source_path = tokio::fs::canonicalize(&raw_path).await.unwrap_or(raw_path);
+    let expected_cache_path = Converter::get_output_path(&source_path, &clips_dir).ok();
 
-    let can_play_directly = Converter::can_play_directly(&source_path)
-        .await
-        .map_err(|e| e.to_string())?;
-    let preview_path = if can_play_directly {
-        source_path.clone()
-    } else {
-        let (noop_tx, mut noop_rx) = mpsc::channel::<ConversionStatus>(32);
-        let drain = tokio::spawn(async move { while noop_rx.recv().await.is_some() {} });
-        let converted = Converter::convert_to_mp4(&source_path, &clips_dir, noop_tx)
-            .await
-            .map_err(|e| e.to_string())?;
-        let _ = drain.await;
-        converted
-    };
+    // Register in-flight cache protection, per-path conversion lock, and
+    // cancellable Phase 2 task under a single brief Controller lock so
+    // `release_editor_assets()` can immediately abort FFmpeg and `cleanup.rs`
+    // cannot delete the preview path mid-conversion.
+    let (mut prep_task, mut prep_guard) = {
+        let mut ctrl = controller.lock().await;
+        if ctrl.editor_generation != generation {
+            return Err(EditorClipPrepError::EditorClosed(
+                "Editor closed while preparing clips".to_string(),
+            ));
+        }
+        let path_lock = expected_cache_path
+            .as_deref()
+            .map(|p| ctrl.conversion_lock_for(p));
+        let in_flight_path = expected_cache_path
+            .as_deref()
+            .map(|p| ctrl.track_in_flight_preview_path(p));
+
+        let source_for_task = source_path.clone();
+        let clips_dir_for_task = clips_dir.clone();
+        let prep_task = AbortOnDrop::new(tokio::task::spawn(async move {
+            let probe = Exporter::probe_media(&source_for_task)
+                .await
+                .map_err(classify_probe_error)?;
+            if probe.duration + 1e-9 < MIN_CLIP_DURATION_SECS {
+                return Err(EditorClipPrepError::MissingOrInvalidClip(
+                    "Clip duration must be at least 0.1s".to_string(),
+                ));
+            }
+
+            let can_play_directly = Converter::can_play_directly(&source_for_task)
+                .await
+                .map_err(classify_direct_play_error)?;
+            let (preview_path, converted) = if can_play_directly {
+                (source_for_task, false)
+            } else {
+                let _path_guard = match path_lock {
+                    Some(ref lock) => Some(lock.lock().await),
+                    None => None,
+                };
+                let (noop_tx, mut noop_rx) = mpsc::channel::<ConversionStatus>(32);
+                let mut drain = AbortOnDrop::new(tokio::spawn(async move {
+                    while noop_rx.recv().await.is_some() {}
+                }));
+                let converted =
+                    Converter::convert_to_mp4(&source_for_task, &clips_dir_for_task, noop_tx)
+                        .await
+                        .map_err(classify_convert_error)?;
+                let _ = (&mut drain.handle).await;
+                (converted, true)
+            };
+
+            Ok::<_, EditorClipPrepError>((probe, preview_path, converted))
+        }));
+
+        let prep_id = ctrl.register_editor_prep_abort(prep_task.abort_handle());
+        let prep_guard =
+            EditorPrepGuard::new(Arc::clone(&controller), Some(prep_id), in_flight_path);
+        (prep_task, prep_guard)
+    }; // Controller lock dropped
+
+    // Phase 2: Await probe/conversion bounded by `conversion_timeout`
+    let (probe, preview_path, converted) =
+        match tokio::time::timeout(conversion_timeout, &mut prep_task.handle).await {
+            Ok(Ok(Ok(result))) => result,
+            Ok(Ok(Err(err))) => {
+                prep_guard.release_async().await;
+                return Err(err);
+            }
+            Ok(Err(join_err)) => {
+                prep_guard.release_async().await;
+                if join_err.is_cancelled() {
+                    return Err(EditorClipPrepError::EditorClosed(
+                        "Editor closed while preparing clips".to_string(),
+                    ));
+                }
+                return Err(EditorClipPrepError::Infrastructure(format!(
+                    "Clip preparation panicked: {:?}",
+                    join_err.into_panic()
+                )));
+            }
+            Err(_) => {
+                drop(prep_task);
+                prep_guard.release_async().await;
+                return Err(EditorClipPrepError::Infrastructure(
+                    "Clip preview conversion timed out after 4 hours".to_string(),
+                ));
+            }
+        };
 
     // Phase 3: Lock Controller -> VideoServer in strict hierarchy, register asset
     let mut ctrl = controller.lock().await;
     if ctrl.editor_generation != generation {
-        return Err("Editor closed while preparing clips".to_string());
-    }
-    if !preview_path.is_file() {
-        return Err(format!(
-            "Clip preview is no longer available: {}",
-            preview_path.display()
+        prep_guard.release_with_locked(&mut ctrl);
+        return Err(EditorClipPrepError::EditorClosed(
+            "Editor closed while preparing clips".to_string(),
         ));
     }
-    let (asset_id, stream_url) = {
+    if !preview_path.is_file() {
+        prep_guard.release_with_locked(&mut ctrl);
+        let msg = format!(
+            "Clip preview is no longer available: {}",
+            preview_path.display()
+        );
+        return Err(if converted {
+            EditorClipPrepError::Infrastructure(msg)
+        } else {
+            EditorClipPrepError::MissingOrInvalidClip(msg)
+        });
+    }
+    let register_res = {
         let mut server = video_server.lock().await;
-        server.register_asset(preview_path.clone())?
+        server.register_asset(preview_path.clone())
+    };
+    let (asset_id, stream_url) = match register_res {
+        Ok(res) => res,
+        Err(e) => {
+            prep_guard.release_with_locked(&mut ctrl);
+            return Err(EditorClipPrepError::Infrastructure(e));
+        }
     };
 
     let file_name = source_path
@@ -686,6 +949,9 @@ async fn prepare_editor_clip_for_generation(
     };
     ctrl.registered_editor_assets
         .insert(asset_id.clone(), asset);
+    // Transfer protection from `in_flight_preview_paths` to
+    // `registered_editor_assets` atomically under the same Controller lock.
+    prep_guard.release_with_locked(&mut ctrl);
 
     Ok(PreparedEditorClip {
         asset_id,
@@ -723,7 +989,7 @@ fn normalize_draft_key(
     current_video: Option<&std::path::Path>,
 ) -> String {
     if let Some(raw) = source_video_path.filter(|s| !s.trim().is_empty()) {
-        if raw == GLOBAL_DRAFT_KEY {
+        if raw.trim() == GLOBAL_DRAFT_KEY {
             return GLOBAL_DRAFT_KEY.to_string();
         }
         let path = PathBuf::from(raw);
@@ -757,8 +1023,23 @@ pub async fn load_editor_draft_logic(
         return Ok(None);
     };
 
-    let draft: EditorDraft = serde_json::from_str(&draft_json)
-        .map_err(|e| format!("Failed to parse saved editor draft: {}", e))?;
+    let draft: EditorDraft = match serde_json::from_str(&draft_json) {
+        Ok(draft) => draft,
+        Err(e) => {
+            eprintln!(
+                "[commands] Corrupt or incompatible editor draft for '{}': {}; resetting draft",
+                draft_key, e
+            );
+            let ctrl = controller.lock().await;
+            if let Err(del_err) = ctrl.store.delete_editor_draft(&draft_key) {
+                eprintln!(
+                    "[commands] Failed to delete corrupt editor draft '{}': {}",
+                    draft_key, del_err
+                );
+            }
+            return Ok(None);
+        }
+    };
 
     let mut hydrated_items = Vec::with_capacity(draft.items.len());
     for (idx, item) in draft.items.into_iter().enumerate() {
@@ -768,6 +1049,7 @@ pub async fn load_editor_draft_logic(
             item.clip_id,
             item.clip_id.is_none().then(|| item.source_path.clone()),
             Some(generation),
+            CONVERSION_TIMEOUT,
         )
         .await;
         if controller.lock().await.editor_generation != generation {
@@ -776,23 +1058,41 @@ pub async fn load_editor_draft_logic(
 
         match prepared {
             Ok(clip) => {
-                let trim_end = item
-                    .trim_end
-                    .clamp(0.1_f64.min(clip.duration), clip.duration);
-                let trim_start = item.trim_start.clamp(0.0, (trim_end - 0.1).max(0.0));
+                let raw_end = if item.trim_end.is_finite() {
+                    item.trim_end
+                } else {
+                    clip.duration
+                };
+                let raw_start = if item.trim_start.is_finite() {
+                    item.trim_start
+                } else {
+                    0.0
+                };
+                let trim_end = raw_end.clamp(0.1_f64.min(clip.duration), clip.duration);
+                let trim_start = raw_start.clamp(0.0, (trim_end - 0.1).max(0.0));
                 hydrated_items.push(LoadedEditorDraftItem {
                     clip,
                     trim_start,
                     trim_end,
                 });
             }
-            Err(_) => {
+            Err(EditorClipPrepError::MissingOrInvalidClip(_)) => {
                 let file_name = std::path::Path::new(&item.source_path)
                     .file_name()
                     .and_then(|n| n.to_str())
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| item.source_path.clone());
-                let fallback_dur = (item.trim_end - item.trim_start).max(0.0);
+                let safe_start = if item.trim_start.is_finite() {
+                    item.trim_start.max(0.0)
+                } else {
+                    0.0
+                };
+                let safe_end = if item.trim_end.is_finite() {
+                    item.trim_end.max(safe_start)
+                } else {
+                    safe_start
+                };
+                let fallback_dur = (safe_end - safe_start).max(0.0);
                 hydrated_items.push(LoadedEditorDraftItem {
                     clip: PreparedEditorClip {
                         asset_id: format!("missing_{}", idx),
@@ -807,19 +1107,31 @@ pub async fn load_editor_draft_logic(
                         has_audio: false,
                         missing: true,
                     },
-                    trim_start: item.trim_start,
-                    trim_end: item.trim_end,
+                    trim_start: safe_start,
+                    trim_end: safe_end,
                 });
+            }
+            Err(EditorClipPrepError::EditorClosed(_)) => {
+                return Err("Editor closed while loading draft".to_string());
+            }
+            Err(EditorClipPrepError::Infrastructure(msg)) => {
+                return Err(msg);
             }
         }
     }
+
+    let transition_secs = if draft.transition_secs.is_finite() {
+        draft.transition_secs.clamp(0.0, MAX_TRANSITION_SECS)
+    } else {
+        0.0
+    };
 
     Ok(Some(LoadedEditorDraft {
         source_video_path: draft_key,
         items: hydrated_items,
         preset_id: draft.preset_id,
         framing_mode: draft.framing_mode,
-        transition_secs: draft.transition_secs,
+        transition_secs,
         updated_at: Some(updated_at),
     }))
 }
@@ -844,6 +1156,22 @@ pub async fn save_editor_draft_logic(
     mut draft: EditorDraft,
 ) -> Result<String, String> {
     validate_transition_secs(draft.transition_secs).map_err(|e| e.to_string())?;
+    for (idx, item) in draft.items.iter().enumerate() {
+        if !item.trim_start.is_finite() || item.trim_start < 0.0 {
+            return Err(format!(
+                "Draft clip #{} has invalid trim_start ({:?}): must be finite and non-negative",
+                idx + 1,
+                item.trim_start
+            ));
+        }
+        if !item.trim_end.is_finite() || item.trim_end < 0.0 {
+            return Err(format!(
+                "Draft clip #{} has invalid trim_end ({:?}): must be finite and non-negative",
+                idx + 1,
+                item.trim_end
+            ));
+        }
+    }
     let ctrl = controller.lock().await;
     let key = normalize_draft_key(
         Some(draft.source_video_path.as_str()),
@@ -884,6 +1212,23 @@ async fn export_video_logic_with_timeout(
     request: ExportRequest,
     progress_tx: mpsc::Sender<ExportStatus>,
     export_timeout: Duration,
+) -> Result<ExportResult, String> {
+    export_video_logic_with_timeouts(
+        controller,
+        request,
+        progress_tx,
+        export_timeout,
+        EXPORT_CANCEL_GRACE,
+    )
+    .await
+}
+
+async fn export_video_logic_with_timeouts(
+    controller: Arc<Mutex<Controller>>,
+    request: ExportRequest,
+    progress_tx: mpsc::Sender<ExportStatus>,
+    export_timeout: Duration,
+    cancel_grace: Duration,
 ) -> Result<ExportResult, String> {
     if request.clips.is_empty() {
         return Err("Cannot export an empty timeline — add at least one clip".to_string());
@@ -975,10 +1320,19 @@ async fn export_video_logic_with_timeout(
         }
         Err(_) => {
             let _ = cancel_tx.send(true);
-            let _ = (&mut export_task.handle).await;
-            let msg = "Export timed out after 4 hours".to_string();
-            let _ = status_tx.send(ExportStatus::Failed(msg.clone())).await;
-            Err(msg)
+            match tokio::time::timeout(cancel_grace, &mut export_task.handle).await {
+                Ok(Ok(Ok(res))) => Ok(res),
+                grace_outcome => {
+                    if grace_outcome.is_err() {
+                        // Graceful cancel did not exit in time; drop `AbortOnDrop`
+                        // to abort the task and release `_permit`.
+                        drop(export_task);
+                    }
+                    let msg = "Export timed out after 4 hours".to_string();
+                    let _ = status_tx.send(ExportStatus::Failed(msg.clone())).await;
+                    Err(msg)
+                }
+            }
         }
     };
     drop(status_tx);
@@ -1973,5 +2327,315 @@ mod tests {
         let clips = get_clips_logic(controller).await.unwrap();
         assert_eq!(clips.len(), 1);
         assert_eq!(clips[0].clip_path, second.path);
+    }
+
+    #[tokio::test]
+    async fn test_prepare_editor_clip_timeout_clears_aborts_and_in_flight_paths() {
+        let (controller, temp_dir) = create_test_controller();
+        let video_server = create_test_video_server();
+
+        let mkv_path = temp_dir.path().join("timeout_clip.mkv");
+        create_test_video(&mkv_path, 2, "purple").await;
+
+        let err = prepare_editor_clip_for_generation(
+            controller.clone(),
+            video_server,
+            None,
+            Some(mkv_path.to_string_lossy().to_string()),
+            None,
+            Duration::from_nanos(1),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            matches!(err, EditorClipPrepError::Infrastructure(ref msg) if msg.contains("timed out")),
+            "expected Infrastructure timeout error, got {:?}",
+            err
+        );
+
+        let ctrl = controller.lock().await;
+        assert!(ctrl.active_editor_prep_aborts.is_empty());
+        assert!(ctrl.in_flight_preview_paths.is_empty());
+        assert!(ctrl.protected_cache_paths().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_prepare_editor_clip_serializes_concurrent_same_cache_conversions() {
+        let (controller, temp_dir) = create_test_controller();
+        let video_server = create_test_video_server();
+
+        let mkv_path = temp_dir.path().join("shared_clip.mkv");
+        create_test_video(&mkv_path, 2, "cyan").await;
+        let path_str = mkv_path.to_string_lossy().to_string();
+
+        let (r1, r2) = tokio::join!(
+            prepare_editor_clip_logic(
+                controller.clone(),
+                video_server.clone(),
+                None,
+                Some(path_str.clone()),
+            ),
+            prepare_editor_clip_logic(
+                controller.clone(),
+                video_server.clone(),
+                None,
+                Some(path_str),
+            ),
+        );
+
+        let p1 = r1.expect("first concurrent prepare should succeed");
+        let p2 = r2.expect("second concurrent prepare should succeed");
+        assert_eq!(p1.asset_id, p2.asset_id);
+        assert_eq!(p1.stream_url, p2.stream_url);
+
+        let ctrl = controller.lock().await;
+        assert!(ctrl.active_editor_prep_aborts.is_empty());
+        assert!(ctrl.in_flight_preview_paths.is_empty());
+        let reg = ctrl.registered_editor_assets.get(&p1.asset_id).unwrap();
+        assert!(reg.preview_path.is_file());
+    }
+
+    #[tokio::test]
+    async fn test_load_editor_draft_propagates_infrastructure_error_instead_of_missing() {
+        let (controller, temp_dir) = create_test_controller();
+        let video_server = create_test_video_server();
+
+        let mkv_path = temp_dir.path().join("infra_fail.mkv");
+        create_test_video(&mkv_path, 2, "orange").await;
+
+        let source_key = temp_dir.path().join("game.mp4");
+        std::fs::write(&source_key, b"game").unwrap();
+
+        save_editor_draft_logic(
+            controller.clone(),
+            EditorDraft {
+                source_video_path: source_key.to_string_lossy().to_string(),
+                items: vec![crate::editor::EditorDraftItem {
+                    clip_id: None,
+                    source_path: mkv_path.to_string_lossy().to_string(),
+                    trim_start: 0.0,
+                    trim_end: 2.0,
+                }],
+                preset_id: ExportPresetId::DesktopOriginal,
+                framing_mode: FramingMode::Letterbox,
+                transition_secs: 0.0,
+                updated_at: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // Point clips_dir at a non-existent nested path so preview conversion
+        // fails with an infrastructure I/O error rather than missing clip.
+        {
+            let mut ctrl = controller.lock().await;
+            ctrl.clips_dir = temp_dir.path().join("missing_parent").join("clips");
+        }
+
+        let err = load_editor_draft_logic(
+            controller,
+            video_server,
+            Some(source_key.to_string_lossy().to_string()),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            !err.is_empty(),
+            "infrastructure error must propagate instead of fabricating missing: true"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_save_editor_draft_rejects_invalid_trims() {
+        let (controller, _temp_dir) = create_test_controller();
+
+        for (trim_start, trim_end) in [
+            (f64::NAN, 1.0),
+            (0.0, f64::NAN),
+            (f64::INFINITY, 1.0),
+            (0.0, f64::INFINITY),
+            (f64::NEG_INFINITY, 1.0),
+            (-0.1, 1.0),
+            (0.0, -0.5),
+        ] {
+            let err = save_editor_draft_logic(
+                controller.clone(),
+                EditorDraft {
+                    source_video_path: GLOBAL_DRAFT_KEY.to_string(),
+                    items: vec![crate::editor::EditorDraftItem {
+                        clip_id: None,
+                        source_path: "/tmp/clip.mp4".to_string(),
+                        trim_start,
+                        trim_end,
+                    }],
+                    preset_id: ExportPresetId::DesktopOriginal,
+                    framing_mode: FramingMode::Letterbox,
+                    transition_secs: 0.0,
+                    updated_at: None,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.contains("invalid trim_"),
+                "expected invalid trim error for ({:?}, {:?}), got {}",
+                trim_start,
+                trim_end,
+                err
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_load_editor_draft_resets_and_deletes_corrupt_json() {
+        let (controller, _temp_dir) = create_test_controller();
+        let video_server = create_test_video_server();
+
+        {
+            let ctrl = controller.lock().await;
+            ctrl.store
+                .save_editor_draft(GLOBAL_DRAFT_KEY, "{not valid json or old enum")
+                .unwrap();
+        }
+
+        let loaded = load_editor_draft_logic(
+            controller.clone(),
+            video_server,
+            Some(GLOBAL_DRAFT_KEY.to_string()),
+        )
+        .await
+        .expect("corrupt draft should recover cleanly with Ok(None)");
+        assert!(loaded.is_none());
+
+        let ctrl = controller.lock().await;
+        assert!(
+            ctrl.store
+                .get_editor_draft(GLOBAL_DRAFT_KEY)
+                .unwrap()
+                .is_none(),
+            "corrupt draft row must be deleted from SQLite"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_normalize_draft_key_trims_global_and_clamps_transition_secs() {
+        assert_eq!(
+            normalize_draft_key(Some("  __global__  "), None),
+            GLOBAL_DRAFT_KEY
+        );
+
+        let (controller, _temp_dir) = create_test_controller();
+        let video_server = create_test_video_server();
+
+        // Insert a draft with an out-of-range transition_secs directly in SQLite.
+        let out_of_range = serde_json::json!({
+            "source_video_path": "__global__",
+            "items": [],
+            "preset_id": "desktop_original",
+            "framing_mode": "letterbox",
+            "transition_secs": 99.5,
+            "updated_at": null
+        });
+        {
+            let ctrl = controller.lock().await;
+            ctrl.store
+                .save_editor_draft(GLOBAL_DRAFT_KEY, &out_of_range.to_string())
+                .unwrap();
+        }
+
+        let loaded = load_editor_draft_logic(
+            controller.clone(),
+            video_server.clone(),
+            Some(" __global__ ".to_string()),
+        )
+        .await
+        .unwrap()
+        .expect("draft should load");
+        assert_eq!(loaded.source_video_path, GLOBAL_DRAFT_KEY);
+        assert_eq!(loaded.transition_secs, MAX_TRANSITION_SECS);
+
+        // Negative transition_secs clamps to 0.0.
+        let negative = serde_json::json!({
+            "source_video_path": "__global__",
+            "items": [],
+            "preset_id": "desktop_original",
+            "framing_mode": "letterbox",
+            "transition_secs": -5.0,
+            "updated_at": null
+        });
+        {
+            let ctrl = controller.lock().await;
+            ctrl.store
+                .save_editor_draft(GLOBAL_DRAFT_KEY, &negative.to_string())
+                .unwrap();
+        }
+        let loaded_neg = load_editor_draft_logic(controller, video_server, None)
+            .await
+            .unwrap()
+            .expect("draft should load");
+        assert_eq!(loaded_neg.transition_secs, 0.0);
+    }
+
+    #[tokio::test]
+    async fn test_export_video_timeout_bounds_cancel_wait_and_releases_permit() {
+        let (controller, temp_dir) = create_test_controller();
+        let video_server = create_test_video_server();
+
+        let clip_path = temp_dir.path().join("clip.mp4");
+        create_test_video(&clip_path, 2, "green").await;
+
+        let prepared = prepare_editor_clip_logic(
+            controller.clone(),
+            video_server,
+            None,
+            Some(clip_path.to_string_lossy().to_string()),
+        )
+        .await
+        .unwrap();
+
+        let out_path = temp_dir.path().join("timed_out.mp4");
+        let (tx, mut rx) = mpsc::channel::<ExportStatus>(64);
+        let res = export_video_logic_with_timeouts(
+            controller.clone(),
+            ExportRequest {
+                clips: vec![crate::editor::TimelineClipSpec {
+                    asset_id: prepared.asset_id,
+                    trim_start: 0.0,
+                    trim_end: prepared.duration,
+                }],
+                preset_id: ExportPresetId::YouTube1080p,
+                framing_mode: FramingMode::BlurFill,
+                transition_secs: 0.0,
+                output_path: out_path.to_string_lossy().to_string(),
+            },
+            tx,
+            Duration::from_nanos(1),
+            Duration::from_millis(50),
+        )
+        .await;
+
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("timed out"));
+
+        let mut saw_failed = false;
+        let mut saw_completed = false;
+        while let Some(status) = rx.recv().await {
+            match status {
+                ExportStatus::Failed(msg) if msg.contains("timed out") => saw_failed = true,
+                ExportStatus::Completed(_) => saw_completed = true,
+                _ => {}
+            }
+        }
+        assert!(saw_failed, "timeout should emit ExportStatus::Failed");
+        assert!(
+            !saw_completed,
+            "timed out export must not emit contradictory Completed event"
+        );
+
+        let ctrl = controller.lock().await;
+        assert!(!ctrl.is_exporting());
+        assert_eq!(ctrl.export_semaphore.available_permits(), 1);
+        assert!(ctrl.active_export_cancel.is_none());
     }
 }

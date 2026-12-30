@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import type { ExportPresetInfo, FramingMode, TimelineItem } from '$lib/types';
 
   interface Props {
@@ -22,13 +22,50 @@
     onPlayheadChange,
   }: Props = $props();
 
+  const SEEK_TOLERANCE = 0.02;
+
   let fgVideo = $state<HTMLVideoElement | undefined>(undefined);
   let bgVideo = $state<HTMLVideoElement | undefined>(undefined);
   let isPlaying = $state(false);
   let isFading = $state(false);
   let clipTime = $state(0);
   let playbackError = $state<string | null>(null);
-  let pendingAutoplay = $state(false);
+  let pendingAutoplayUid: string | null = null;
+  let advancedUid: string | null = null;
+  let fadeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  onMount(() => {
+    return () => {
+      if (fadeTimer) {
+        clearTimeout(fadeTimer);
+        fadeTimer = null;
+      }
+    };
+  });
+
+  function isAbortError(err: unknown): boolean {
+    return (
+      typeof err === 'object' &&
+      err !== null &&
+      'name' in err &&
+      (err as { name?: unknown }).name === 'AbortError'
+    );
+  }
+
+  function getClampedBounds(
+    item: TimelineItem,
+    video?: HTMLVideoElement
+  ): { start: number; end: number } {
+    const mediaDuration =
+      video && Number.isFinite(video.duration) && video.duration >= 0
+        ? video.duration
+        : item.clip.duration;
+    const maxDuration =
+      Number.isFinite(mediaDuration) && mediaDuration >= 0 ? mediaDuration : item.trim_end;
+    const start = Math.max(0, Math.min(item.trim_start, maxDuration));
+    const end = Math.max(start, Math.min(item.trim_end, maxDuration));
+    return { start, end };
+  }
 
   const activeItem = $derived(
     selectedIndex >= 0 && selectedIndex < items.length ? items[selectedIndex] : null
@@ -103,10 +140,13 @@
     playbackError = null;
     clipTime = start;
     isPlaying = false;
+    advancedUid = null;
+
+    if (!uid || !item || item.clip.missing || pendingAutoplayUid !== uid) {
+      pendingAutoplayUid = null;
+    }
 
     if (!uid || !item || item.clip.missing) {
-      isPlaying = false;
-      pendingAutoplay = false;
       const fg = untrack(() => fgVideo);
       if (fg) fg.pause();
       const bg = untrack(() => bgVideo);
@@ -118,17 +158,19 @@
   $effect(() => {
     const item = activeItem;
     if (!item || item.clip.missing) return;
-    if (clipTime < item.trim_start) {
-      clipTime = item.trim_start;
-      const fg = untrack(() => fgVideo);
-      if (fg && fg.readyState >= 1) {
-        fg.currentTime = item.trim_start;
+    const current = untrack(() => clipTime);
+    const fg = untrack(() => fgVideo);
+    const { start, end } = getClampedBounds(item, fg && fg.readyState >= 1 ? fg : undefined);
+
+    if (current < start) {
+      clipTime = start;
+      if (fg && fg.readyState >= 1 && Math.abs((fg.currentTime || 0) - start) > SEEK_TOLERANCE) {
+        fg.currentTime = start;
       }
-    } else if (clipTime > item.trim_end) {
-      clipTime = item.trim_end;
-      const fg = untrack(() => fgVideo);
-      if (fg && fg.readyState >= 1) {
-        fg.currentTime = item.trim_end;
+    } else if (current > end) {
+      clipTime = end;
+      if (fg && fg.readyState >= 1 && Math.abs((fg.currentTime || 0) - end) > SEEK_TOLERANCE) {
+        fg.currentTime = end;
       }
     }
   });
@@ -147,84 +189,121 @@
   }
 
   function handleLoadedMetadata() {
-    if (!fgVideo || !activeItem || activeItem.clip.missing) return;
+    const video = fgVideo;
+    const item = activeItem;
+    if (!video || !item || item.clip.missing) return;
     playbackError = null;
-    const target = Math.max(0, Math.min(activeItem.trim_start, fgVideo.duration || activeItem.clip.duration));
-    fgVideo.currentTime = target;
+    const { start: target } = getClampedBounds(item, video);
+    if (Math.abs((video.currentTime || 0) - target) > SEEK_TOLERANCE) {
+      video.currentTime = target;
+    }
     clipTime = target;
     syncBgVideo(target, false);
 
-    if (pendingAutoplay) {
-      pendingAutoplay = false;
-      fgVideo.play().then(() => {
+    if (pendingAutoplayUid === item.uid) {
+      pendingAutoplayUid = null;
+      video.play().then(() => {
+        if (fgVideo !== video) return;
         isPlaying = true;
-        syncBgVideo(target, true);
-      }).catch(() => {
+        syncBgVideo(video.currentTime, true);
+      }).catch((err) => {
+        if (fgVideo !== video) return;
+        if (isAbortError(err)) return;
         isPlaying = false;
       });
     }
   }
 
-  function advanceToNextClip() {
+  function advanceToNextClip(uid: string) {
+    if (!uid || uid !== activeUid || advancedUid === uid) return;
+    advancedUid = uid;
     const nextIdx = findNextPlayableIndex(selectedIndex, 1);
     if (nextIdx !== -1) {
       if (transitionSecs > 0) {
         isFading = true;
-        setTimeout(() => { isFading = false; }, Math.min(350, transitionSecs * 500));
+        if (fadeTimer) clearTimeout(fadeTimer);
+        fadeTimer = setTimeout(() => {
+          fadeTimer = null;
+          isFading = false;
+        }, Math.min(350, transitionSecs * 500));
       }
-      pendingAutoplay = true;
+      pendingAutoplayUid = items[nextIdx].uid;
       onSelectIndex(nextIdx);
     } else {
+      pendingAutoplayUid = null;
       isPlaying = false;
       fgVideo?.pause();
       bgVideo?.pause();
       if (activeItem) {
-        clipTime = activeItem.trim_start;
-        if (fgVideo) fgVideo.currentTime = activeItem.trim_start;
+        const { start } = getClampedBounds(activeItem, fgVideo);
+        clipTime = start;
+        if (fgVideo && Math.abs((fgVideo.currentTime || 0) - start) > SEEK_TOLERANCE) {
+          fgVideo.currentTime = start;
+        }
       }
     }
   }
 
-  function handleTimeUpdate() {
-    if (!fgVideo || !activeItem || activeItem.clip.missing) return;
-    const t = fgVideo.currentTime;
+  function handleTimeUpdate(e: Event) {
+    const video = fgVideo;
+    const item = activeItem;
+    if (!video || !item || item.clip.missing) return;
+    const uid = (e.currentTarget as HTMLVideoElement).dataset.uid ?? item.uid;
+    if (uid !== activeUid) return;
+    const t = video.currentTime;
     if (!Number.isFinite(t)) return;
     clipTime = t;
-    syncBgVideo(t, !fgVideo.paused);
+    syncBgVideo(t, !video.paused);
 
-    if (!fgVideo.paused && t >= activeItem.trim_end - 0.04) {
-      fgVideo.pause();
+    const { end } = getClampedBounds(item, video);
+    if (!video.paused && t >= end - 0.04) {
+      video.pause();
       bgVideo?.pause();
-      advanceToNextClip();
+      advanceToNextClip(uid);
     }
   }
 
   function handleSeeked() {
-    if (!fgVideo || !activeItem || activeItem.clip.missing) return;
-    if (Number.isFinite(fgVideo.currentTime)) {
-      const time = fgVideo.currentTime;
-      clipTime = Math.max(activeItem.trim_start, Math.min(activeItem.trim_end, time));
-      if (time !== clipTime) fgVideo.currentTime = clipTime;
-      syncBgVideo(clipTime, !fgVideo.paused);
+    const video = fgVideo;
+    const item = activeItem;
+    if (!video || !item || item.clip.missing) return;
+    if (Number.isFinite(video.currentTime)) {
+      const time = video.currentTime;
+      const { start, end } = getClampedBounds(item, video);
+      clipTime = Math.max(start, Math.min(end, time));
+      if (Math.abs(time - clipTime) > SEEK_TOLERANCE) {
+        video.currentTime = clipTime;
+      }
+      syncBgVideo(clipTime, !video.paused);
     }
   }
 
   function togglePlay() {
-    if (!fgVideo || !activeItem || activeItem.clip.missing) return;
-    if (fgVideo.paused) {
-      if (fgVideo.currentTime >= activeItem.trim_end - 0.05 || fgVideo.currentTime < activeItem.trim_start) {
-        fgVideo.currentTime = activeItem.trim_start;
-        clipTime = activeItem.trim_start;
+    const video = fgVideo;
+    const item = activeItem;
+    if (!video || !item || item.clip.missing) return;
+    pendingAutoplayUid = null;
+    if (video.paused) {
+      advancedUid = null;
+      const { start, end } = getClampedBounds(item, video);
+      if (video.currentTime >= end - 0.05 || video.currentTime < start - SEEK_TOLERANCE) {
+        if (Math.abs((video.currentTime || 0) - start) > SEEK_TOLERANCE) {
+          video.currentTime = start;
+        }
+        clipTime = start;
       }
-      fgVideo.play().then(() => {
+      video.play().then(() => {
+        if (fgVideo !== video) return;
         isPlaying = true;
-        syncBgVideo(fgVideo!.currentTime, true);
+        syncBgVideo(video.currentTime, true);
       }).catch((err) => {
+        if (fgVideo !== video) return;
+        if (isAbortError(err)) return;
         isPlaying = false;
         playbackError = err instanceof Error ? err.message : 'Unable to play clip preview.';
       });
     } else {
-      fgVideo.pause();
+      video.pause();
       bgVideo?.pause();
       isPlaying = false;
     }
@@ -233,7 +312,7 @@
   function stepClip(direction: 1 | -1) {
     const next = findNextPlayableIndex(selectedIndex, direction);
     if (next !== -1) {
-      pendingAutoplay = isPlaying;
+      pendingAutoplayUid = isPlaying ? items[next].uid : null;
       onSelectIndex(next);
     }
   }
@@ -242,7 +321,8 @@
     if (!activeItem || activeItem.clip.missing || !fgVideo) return;
     const val = parseFloat((e.currentTarget as HTMLInputElement).value);
     if (!Number.isFinite(val)) return;
-    const clamped = Math.max(activeItem.trim_start, Math.min(activeItem.trim_end, val));
+    const { start, end } = getClampedBounds(activeItem, fgVideo);
+    const clamped = Math.max(start, Math.min(end, val));
     fgVideo.currentTime = clamped;
     clipTime = clamped;
     syncBgVideo(clamped, !fgVideo.paused);
@@ -287,15 +367,35 @@
 
         <video
           bind:this={fgVideo}
+          data-uid={activeUid}
           src={activeItem.clip.stream_url}
           playsinline
           onloadedmetadata={handleLoadedMetadata}
           ontimeupdate={handleTimeUpdate}
           onseeked={handleSeeked}
-          onplay={() => { isPlaying = true; playbackError = null; }}
-          onpause={() => { isPlaying = false; }}
-          onended={advanceToNextClip}
-          onerror={() => {
+          onplay={(e) => {
+            const uid = (e.currentTarget as HTMLVideoElement).dataset.uid ?? activeUid;
+            if (uid !== activeUid) return;
+            advancedUid = null;
+            isPlaying = true;
+            playbackError = null;
+          }}
+          onpause={(e) => {
+            const uid = (e.currentTarget as HTMLVideoElement).dataset.uid ?? activeUid;
+            if (uid !== activeUid) return;
+            if (pendingAutoplayUid === uid) {
+              pendingAutoplayUid = null;
+            }
+            isPlaying = false;
+          }}
+          onended={(e) => {
+            const uid = (e.currentTarget as HTMLVideoElement).dataset.uid ?? activeUid;
+            advanceToNextClip(uid);
+          }}
+          onerror={(e) => {
+            const uid = (e.currentTarget as HTMLVideoElement).dataset.uid ?? activeUid;
+            if (uid !== activeUid) return;
+            pendingAutoplayUid = null;
             isPlaying = false;
             playbackError = 'Unable to decode clip preview.';
           }}

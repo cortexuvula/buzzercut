@@ -1433,3 +1433,291 @@ async fn test_video_server_asset_endpoint_auth_range_and_isolation() {
         "{traversal_resp}"
     );
 }
+
+#[tokio::test]
+async fn test_editor_export_frame_quantized_xfade_preserves_all_clips_and_av_sync() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+
+    let src_path = temp_dir.path().join("src_30fps.mp4");
+    make_fixture_video(
+        &src_path, 320, 180, 30, 2.0, "blue", true, "yuv420p", "libx264",
+    )
+    .await;
+
+    let prepared = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server,
+        None,
+        Some(src_path.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+
+    // 7x 0.216s (each quantizes to 6 frames = 0.200s @ 30fps, hard cut) + 1.0s + 1.0s
+    // with 0.1s crossfade on the final boundary -> expected 3.300s video & audio.
+    let mut clips: Vec<TimelineClipSpec> = (0..7)
+        .map(|_| TimelineClipSpec {
+            asset_id: prepared.asset_id.clone(),
+            trim_start: 0.0,
+            trim_end: 0.216,
+        })
+        .collect();
+    clips.push(TimelineClipSpec {
+        asset_id: prepared.asset_id.clone(),
+        trim_start: 0.0,
+        trim_end: 1.0,
+    });
+    clips.push(TimelineClipSpec {
+        asset_id: prepared.asset_id,
+        trim_start: 0.0,
+        trim_end: 1.0,
+    });
+
+    let out_path = temp_dir.path().join("quantized_xfade.mp4");
+    let (tx, _rx) = export_channel();
+    let result = commands::export_video_logic(
+        ctrl,
+        ExportRequest {
+            clips,
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            transition_secs: 0.1,
+            output_path: out_path.to_string_lossy().to_string(),
+        },
+        tx,
+    )
+    .await
+    .unwrap();
+    assert!(!result.used_stream_copy);
+    assert!((result.duration - 3.3).abs() < 0.01);
+
+    let probe_out = Command::new("ffprobe")
+        .args(["-v", "error", "-print_format", "json", "-show_streams"])
+        .arg(&out_path)
+        .output()
+        .await
+        .unwrap();
+    assert!(probe_out.status.success());
+
+    let root: serde_json::Value = serde_json::from_slice(&probe_out.stdout).unwrap();
+    let streams = root["streams"].as_array().unwrap();
+    let stream_dur = |kind: &str| -> f64 {
+        streams
+            .iter()
+            .find(|s| s["codec_type"].as_str() == Some(kind))
+            .and_then(|s| s["duration"].as_str())
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or_else(|| panic!("missing {kind} duration in {root}"))
+    };
+    let video_dur = stream_dur("video");
+    let audio_dur = stream_dur("audio");
+
+    assert!(
+        (video_dur - 3.3).abs() < 0.07,
+        "expected full ~3.3s video (no dropped final clip), got {video_dur}s"
+    );
+    assert!(
+        (audio_dur - 3.3).abs() < 0.07,
+        "expected ~3.3s audio, got {audio_dur}s"
+    );
+    assert!(
+        (video_dur - audio_dur).abs() < 0.07,
+        "A/V duration desync: video={video_dur}s audio={audio_dur}s"
+    );
+}
+
+#[tokio::test]
+async fn test_editor_export_rejects_stream_copy_for_edit_list_and_display_vflip() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+
+    // 6s base MP4 with default GOP so `-ss 2.0 -t 3.0 -c copy` produces an edit-list pre-roll
+    let base_path = temp_dir.path().join("base_6s.mp4");
+    make_fixture_video(
+        &base_path, 320, 180, 30, 6.0, "green", true, "yuv420p", "libx264",
+    )
+    .await;
+
+    let elst_path = temp_dir.path().join("edit_list.mp4");
+    let elst_cmd = Command::new("ffmpeg")
+        .args(["-v", "error", "-ss", "2.0", "-i"])
+        .arg(&base_path)
+        .args(["-t", "3.0", "-c", "copy", "-y"])
+        .arg(&elst_path)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        elst_cmd.status.success(),
+        "{}",
+        String::from_utf8_lossy(&elst_cmd.stderr)
+    );
+
+    // Clean 1.5s clip remuxed with `-display_vflip` (Display Matrix with rotation: 0)
+    let short_path = temp_dir.path().join("short_clean.mp4");
+    make_fixture_video(
+        &short_path,
+        320,
+        180,
+        30,
+        1.5,
+        "red",
+        true,
+        "yuv420p",
+        "libx264",
+    )
+    .await;
+    let vflip_path = temp_dir.path().join("vflip.mp4");
+    let vflip_cmd = Command::new("ffmpeg")
+        .args(["-v", "error", "-display_vflip", "-i"])
+        .arg(&short_path)
+        .args(["-c", "copy", "-y"])
+        .arg(&vflip_path)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        vflip_cmd.status.success(),
+        "{}",
+        String::from_utf8_lossy(&vflip_cmd.stderr)
+    );
+
+    let elst_prep = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(elst_path.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+    let vflip_prep = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server,
+        None,
+        Some(vflip_path.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+
+    // 1. Edit-list clip must fall back to normalized encode (no leaked pre-roll)
+    let elst_out = temp_dir.path().join("elst_out.mp4");
+    let (tx, _rx) = export_channel();
+    let elst_res = commands::export_video_logic(
+        ctrl.clone(),
+        ExportRequest {
+            clips: vec![
+                TimelineClipSpec {
+                    asset_id: elst_prep.asset_id.clone(),
+                    trim_start: 0.0,
+                    trim_end: elst_prep.duration,
+                },
+                TimelineClipSpec {
+                    asset_id: elst_prep.asset_id,
+                    trim_start: 0.0,
+                    trim_end: elst_prep.duration,
+                },
+            ],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            transition_secs: 0.0,
+            output_path: elst_out.to_string_lossy().to_string(),
+        },
+        tx,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !elst_res.used_stream_copy,
+        "edit-list clip must not use stream-copy fast-path"
+    );
+    let elst_probed = Exporter::probe_media(&elst_out).await.unwrap();
+    let expected_elst_dur = elst_prep.duration * 2.0;
+    assert!(
+        (elst_probed.duration - expected_elst_dur).abs() < 0.25,
+        "expected ~{expected_elst_dur}s without leaked pre-roll, got {}s",
+        elst_probed.duration
+    );
+
+    // 2. Display Matrix vertical flip (rotation: 0) must not use stream-copy fast-path
+    let vflip_out = temp_dir.path().join("vflip_out.mp4");
+    let (tx, _rx) = export_channel();
+    let vflip_res = commands::export_video_logic(
+        ctrl,
+        ExportRequest {
+            clips: vec![
+                TimelineClipSpec {
+                    asset_id: vflip_prep.asset_id.clone(),
+                    trim_start: 0.0,
+                    trim_end: vflip_prep.duration,
+                },
+                TimelineClipSpec {
+                    asset_id: vflip_prep.asset_id,
+                    trim_start: 0.0,
+                    trim_end: vflip_prep.duration,
+                },
+            ],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            transition_secs: 0.0,
+            output_path: vflip_out.to_string_lossy().to_string(),
+        },
+        tx,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !vflip_res.used_stream_copy,
+        "-display_vflip clip must not use stream-copy fast-path"
+    );
+    let vflip_probed = Exporter::probe_media(&vflip_out).await.unwrap();
+    assert!(
+        (vflip_probed.duration - 3.0).abs() < 0.2,
+        "expected ~3.0s vflip output, got {}s",
+        vflip_probed.duration
+    );
+}
+
+#[tokio::test]
+async fn test_editor_probe_mkv_prefers_stream_tags_duration_over_format_duration() {
+    let temp_dir = TempDir::new().unwrap();
+    let mkv_path = temp_dir.path().join("skewed_streams.mkv");
+
+    // MKV with 1.0s video stream + 3.0s audio stream (format.duration ~= 3.0s, v.tags.DURATION = 1.0s)
+    let mkv_cmd = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=320x180:r=30:d=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=440:d=3",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-y",
+        ])
+        .arg(&mkv_path)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        mkv_cmd.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mkv_cmd.stderr)
+    );
+
+    let probed = Exporter::probe_media(&mkv_path).await.unwrap();
+    assert!(
+        (probed.duration - 1.0).abs() < 0.15,
+        "expected ~1.0s video stream tags.DURATION instead of ~3.0s format.duration, got {}s",
+        probed.duration
+    );
+}

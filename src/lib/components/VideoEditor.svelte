@@ -68,13 +68,33 @@
   let latestDraft: EditorDraft | null = null;
   let draftWrite = Promise.resolve();
 
+  function stripVerbatimPrefix(path: string): string {
+    if (path.startsWith('\\\\?\\UNC\\') || path.startsWith('\\\\?\\unc\\')) {
+      return `\\\\${path.slice(8)}`;
+    }
+    if (path.startsWith('\\\\?\\')) {
+      return path.slice(4);
+    }
+    return path;
+  }
+
   const activePreset = $derived(
     presets.find((p) => p.id === presetId) ?? null
   );
 
   const hasMissingClips = $derived(items.some((item) => item.clip.missing));
 
-  const existingPaths = $derived(new Set(items.map((item) => item.clip.source_path)));
+  const existingPaths = $derived(
+    new Set(items.map((item) => stripVerbatimPrefix(item.clip.source_path)))
+  );
+
+  const existingClipIds = $derived(
+    new Set(
+      items
+        .map((item) => item.clip.clip_id)
+        .filter((id): id is number => id !== null)
+    )
+  );
 
   // Mirror backend `GE2` clamped transition math for accurate UI duration preview
   const estimatedTotalDuration = $derived.by(() => {
@@ -140,7 +160,10 @@
     const unlisteners: UnlistenFn[] = [];
 
     const registerListener = <T>(eventName: string, handler: (payload: T) => void) => {
-      listen<T>(eventName, (event) => handler(event.payload))
+      listen<T>(eventName, (event) => {
+        if (!mounted || !isExporting) return;
+        handler(event.payload);
+      })
         .then((unlisten) => {
           if (!mounted) {
             unlisten();
@@ -154,26 +177,29 @@
     };
 
     registerListener<number>('export-started', () => {
+      if (!mounted || !isExporting) return;
       exportProgress = 0;
       exportError = null;
     });
 
     registerListener<number>('export-progress', (pct) => {
+      if (!mounted || !isExporting) return;
       if (Number.isFinite(pct)) {
         exportProgress = Math.max(0, Math.min(100, pct));
       }
     });
 
-    registerListener<ExportResult>('export-completed', (res) => {
+    registerListener<ExportResult>('export-completed', () => {
+      if (!mounted || !isExporting) return;
       exportProgress = 100;
-      lastExportResult = res;
     });
 
-    registerListener<string>('export-failed', (err) => {
-      exportError = err;
+    registerListener<string>('export-failed', () => {
+      if (!mounted || !isExporting) return;
     });
 
     registerListener<void>('export-cancelled', () => {
+      if (!mounted || !isExporting) return;
       exportProgress = 0;
     });
 
@@ -233,7 +259,7 @@
 
     return () => {
       mounted = false;
-      if (draftSaveTimer) {
+      if (draftSaveTimer || pendingDraft) {
         flushDraft().catch((err) => console.error('Failed to auto-save editor draft:', err));
       }
       if (!assetsReleased && !isExporting) {
@@ -318,22 +344,26 @@
 
   function computeDefaultSavePath(): string {
     const suffix = activePreset?.filename_suffix ?? 'highlights';
-    const rawBase = sourceVideoPath || items[0]?.clip.source_path || 'highlights.mp4';
+    const rawBase = stripVerbatimPrefix(sourceVideoPath || items[0]?.clip.source_path || 'highlights.mp4');
     const fileName = rawBase.split(/[\\/]/).pop() ?? 'highlights.mp4';
     const stem = fileName.replace(/\.[^.]+$/, '') || 'highlights';
     const suggestedFile = `${stem}_highlights_${suffix}.mp4`;
 
-    let baseDir = outputDir?.trim() || '';
+    let baseDir = stripVerbatimPrefix(outputDir?.trim() || '');
     if (!baseDir) {
-      const refPath = sourceVideoPath || items[0]?.clip.source_path || '';
+      const refPath = stripVerbatimPrefix(sourceVideoPath || items[0]?.clip.source_path || '');
       const lastSep = Math.max(refPath.lastIndexOf('/'), refPath.lastIndexOf('\\'));
       if (lastSep > 0) {
         baseDir = refPath.slice(0, lastSep);
+      } else if (lastSep === 0 && refPath.startsWith('/')) {
+        baseDir = '/';
       }
     }
 
     if (!baseDir) return suggestedFile;
-    const sep = baseDir.includes('\\') && !baseDir.includes('/') ? '\\' : '/';
+    const isWindowsPath =
+      /^[A-Za-z]:$/.test(baseDir) || (baseDir.includes('\\') && !baseDir.includes('/'));
+    const sep = isWindowsPath ? '\\' : '/';
     return baseDir.endsWith('/') || baseDir.endsWith('\\')
       ? `${baseDir}${suggestedFile}`
       : `${baseDir}${sep}${suggestedFile}`;
@@ -371,11 +401,13 @@
         transition_secs: transitionSecs,
         output_path: targetPath,
       });
+      exportProgress = 100;
       lastExportResult = result;
       onToast('Highlight video exported successfully!', 'success');
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       if (msg === 'Export cancelled') {
+        exportProgress = 0;
         onToast('Export cancelled', 'success');
       } else {
         exportError = msg;
@@ -492,6 +524,7 @@
   <AddClipsModal
     bind:open={addClipsOpen}
     {existingPaths}
+    {existingClipIds}
     onAddClip={handleAddClip}
     onClose={async () => {
       addClipsOpen = false;

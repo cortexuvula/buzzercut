@@ -391,7 +391,7 @@ impl Converter {
 
     /// Compute the deterministic, collision-resistant cache output path:
     /// `{stem}_{fnv1a_64_hex}.converted.mp4`.
-    fn get_output_path(input_path: &Path, output_dir: &Path) -> AppResult<PathBuf> {
+    pub(crate) fn get_output_path(input_path: &Path, output_dir: &Path) -> AppResult<PathBuf> {
         let stem = input_path
             .file_stem()
             .and_then(|s| s.to_str())

@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -70,6 +71,8 @@ pub struct MediaProbeInfo {
     pub video_codec: Option<String>,
     pub audio_codec: Option<String>,
     pub pix_fmt: Option<String>,
+    #[serde(default, skip_serializing)]
+    sample_aspect_ratio: Option<(u32, u32)>,
     #[serde(default, skip_serializing)]
     stream_copy_signature: Option<Vec<serde_json::Value>>,
 }
@@ -284,6 +287,17 @@ pub fn resolve_target_dimensions(
     first_clip_width: u32,
     first_clip_height: u32,
 ) -> AppResult<(u32, u32)> {
+    resolve_target_dimensions_with_sar(preset_id, first_clip_width, first_clip_height, None)
+}
+
+/// Resolve even square-pixel target output dimensions, accounting for anamorphic
+/// `sample_aspect_ratio` on `DesktopOriginal`.
+fn resolve_target_dimensions_with_sar(
+    preset_id: ExportPresetId,
+    first_clip_width: u32,
+    first_clip_height: u32,
+    sample_aspect_ratio: Option<(u32, u32)>,
+) -> AppResult<(u32, u32)> {
     let info = preset_info(preset_id);
     match (info.width, info.height) {
         (Some(w), Some(h)) => Ok((even_dimension(w), even_dimension(h))),
@@ -293,10 +307,27 @@ pub fn resolve_target_dimensions(
                     "First clip has invalid video dimensions (0x0)".to_string(),
                 ));
             }
-            Ok((
-                even_dimension(first_clip_width),
-                even_dimension(first_clip_height),
-            ))
+            let (display_w, display_h) = match sample_aspect_ratio {
+                Some((sar_num, sar_den)) if sar_num > 0 && sar_den > 0 && sar_num != sar_den => {
+                    if sar_num > sar_den {
+                        let scaled_w = ((f64::from(first_clip_width) * f64::from(sar_num))
+                            / f64::from(sar_den))
+                        .round()
+                        .clamp(2.0, f64::from(u32::MAX))
+                            as u32;
+                        (scaled_w, first_clip_height)
+                    } else {
+                        let scaled_h = ((f64::from(first_clip_height) * f64::from(sar_den))
+                            / f64::from(sar_num))
+                        .round()
+                        .clamp(2.0, f64::from(u32::MAX))
+                            as u32;
+                        (first_clip_width, scaled_h)
+                    }
+                }
+                _ => (first_clip_width, first_clip_height),
+            };
+            Ok((even_dimension(display_w), even_dimension(display_h)))
         }
     }
 }
@@ -389,10 +420,10 @@ pub fn compute_effective_transitions(durations: &[f64], requested_secs: f64) -> 
         .map(|pair| {
             let max_allowed = (pair[0] * 0.4).min(pair[1] * 0.4);
             let effective = requested_secs.min(max_allowed);
-            if effective < 0.1 {
+            if effective + 1e-9 < 0.1 {
                 0.0
             } else {
-                effective
+                (effective * 1_000.0).round() / 1_000.0
             }
         })
         .collect()
@@ -413,8 +444,21 @@ pub fn can_use_stream_copy_fast_path(
     transition_secs: f64,
     clips: &[ResolvedTimelineClip],
 ) -> bool {
-    if preset_id != ExportPresetId::DesktopOriginal || transition_secs > 0.0 || clips.is_empty() {
+    if preset_id != ExportPresetId::DesktopOriginal || clips.is_empty() {
         return false;
+    }
+
+    if transition_secs > 0.0 {
+        let durations: Vec<f64> = clips
+            .iter()
+            .map(|c| (c.trim_end - c.trim_start).max(0.0))
+            .collect();
+        if compute_effective_transitions(&durations, transition_secs)
+            .iter()
+            .any(|&t| t > 0.0)
+        {
+            return false;
+        }
     }
 
     let first = &clips[0];
@@ -544,20 +588,52 @@ pub fn build_filter_complex(
     let requested_transition = validate_transition_secs(requested_transition_secs)?;
 
     let mut trimmed_bounds = Vec::with_capacity(clips.len());
-    let mut durations = Vec::with_capacity(clips.len());
     for (idx, clip) in clips.iter().enumerate() {
         let (start, end) =
             validate_trim_bounds(clip.trim_start, clip.trim_end, clip.probe.duration)
                 .map_err(|e| AppError::Validation(format!("Clip #{}: {}", idx + 1, e)))?;
         trimmed_bounds.push((start, end));
-        durations.push(end - start);
     }
 
-    let (target_w, target_h) =
-        resolve_target_dimensions(preset_id, clips[0].probe.width, clips[0].probe.height)?;
+    let (target_w, target_h) = resolve_target_dimensions_with_sar(
+        preset_id,
+        clips[0].probe.width,
+        clips[0].probe.height,
+        clips[0].probe.sample_aspect_ratio,
+    )?;
     let target_fps = (resolve_target_fps(preset_id, clips) * 1_000.0).round() / 1_000.0;
-    let effective_transitions = compute_effective_transitions(&durations, requested_transition);
-    let total_duration = compute_total_duration(&durations, &effective_transitions);
+
+    // Quantize every clip's video and audio trim bounds onto the `target_fps` frame grid
+    // so video frame counts, audio durations, and xfade offsets never drift apart.
+    struct QuantizedTrim {
+        first_frame: f64,
+        end_frame: f64,
+        actual_start: f64,
+        actual_end: f64,
+        actual_dur: f64,
+    }
+    let mut quantized_trims = Vec::with_capacity(clips.len());
+    let mut quantized_durations = Vec::with_capacity(clips.len());
+    for &(start, end) in &trimmed_bounds {
+        let raw_seg_dur = end - start;
+        let first_frame = (start * target_fps).floor();
+        let frame_count = (raw_seg_dur * target_fps).round().max(1.0);
+        let end_frame = first_frame + frame_count;
+        let actual_start = first_frame / target_fps;
+        let actual_dur = frame_count / target_fps;
+        let actual_end = actual_start + actual_dur;
+        quantized_durations.push(actual_dur);
+        quantized_trims.push(QuantizedTrim {
+            first_frame,
+            end_frame,
+            actual_start,
+            actual_end,
+            actual_dur,
+        });
+    }
+
+    let effective_transitions =
+        compute_effective_transitions(&quantized_durations, requested_transition);
     let has_any_audio = clips.iter().any(|c| c.probe.has_audio);
 
     // Keep gblur sigma valid even on small test resolutions (sigma must stay small relative to dims).
@@ -572,13 +648,12 @@ pub fn build_filter_complex(
     let mut chains: Vec<String> = Vec::new();
 
     for (i, clip) in clips.iter().enumerate() {
-        let (start, end) = trimmed_bounds[i];
-        let seg_dur = durations[i];
-        let first_frame = (start * target_fps).floor();
-        let end_frame = first_frame + (seg_dur * target_fps).round().max(1.0);
+        let qt = &quantized_trims[i];
 
         let base_v = format!(
             "[{i}:V:0]fps={target_fps:.3}:start_time=0:round=up,trim=start_frame={first_frame:.0}:end_frame={end_frame:.0},setpts=PTS-STARTPTS,settb=AVTB",
+            first_frame = qt.first_frame,
+            end_frame = qt.end_frame,
         );
 
         match framing_mode {
@@ -615,16 +690,20 @@ pub fn build_filter_complex(
             if clip.probe.has_audio {
                 chains.push(format!(
                     "[{i}:a:0]atrim=start={start:.6}:end={end:.6},asetpts=PTS-{start:.6}/TB,aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo,apad=whole_dur={seg_dur:.6},atrim=duration={seg_dur:.6}[a{i}]",
+                    start = qt.actual_start,
+                    end = qt.actual_end,
+                    seg_dur = qt.actual_dur,
                 ));
             } else {
                 chains.push(format!(
-                    "anullsrc=r=48000:cl=stereo,atrim=0:{seg_dur:.3},asetpts=PTS-STARTPTS,aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}]",
+                    "anullsrc=r=48000:cl=stereo,atrim=0:{seg_dur:.6},asetpts=PTS-STARTPTS,aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}]",
+                    seg_dur = qt.actual_dur,
                 ));
             }
         }
     }
 
-    let (video_out_label, audio_out_label) = if clips.len() == 1 {
+    let (video_out_label, audio_out_label, total_duration) = if clips.len() == 1 {
         (
             "[v0]".to_string(),
             if has_any_audio {
@@ -632,6 +711,7 @@ pub fn build_filter_complex(
             } else {
                 None
             },
+            quantized_durations[0],
         )
     } else if effective_transitions.iter().all(|&t| t <= 0.0) {
         let mut concat_inputs = String::new();
@@ -641,23 +721,24 @@ pub fn build_filter_complex(
                 concat_inputs.push_str(&format!("[a{i}]"));
             }
         }
+        let total = compute_total_duration(&quantized_durations, &effective_transitions);
         if has_any_audio {
             chains.push(format!(
                 "{concat_inputs}concat=n={}:v=1:a=1[vout][aout]",
                 clips.len()
             ));
-            ("[vout]".to_string(), Some("[aout]".to_string()))
+            ("[vout]".to_string(), Some("[aout]".to_string()), total)
         } else {
             chains.push(format!(
                 "{concat_inputs}concat=n={}:v=1:a=0[vout]",
                 clips.len()
             ));
-            ("[vout]".to_string(), None)
+            ("[vout]".to_string(), None, total)
         }
     } else {
         let mut cur_v = "v0".to_string();
         let mut cur_a = "a0".to_string();
-        let mut timeline_dur = durations[0];
+        let mut timeline_dur = quantized_durations[0];
 
         for i in 1..clips.len() {
             let is_last = i == clips.len() - 1;
@@ -674,7 +755,11 @@ pub fn build_filter_complex(
             let fade = effective_transitions[i - 1];
 
             if fade > 0.0 {
-                let offset = (timeline_dur - fade).max(0.0);
+                // Keep xfade offset strictly below the accumulated quantized video duration
+                // so input 1 never reaches EOF before the transition begins.
+                let max_offset = ((timeline_dur - 0.001).max(0.0) * 1_000.0).floor() / 1_000.0;
+                let offset =
+                    (((timeline_dur - fade) * 1_000.0).round() / 1_000.0).clamp(0.0, max_offset);
                 chains.push(format!(
                     "[{cur_v}][v{i}]xfade=transition=fade:duration={fade:.3}:offset={offset:.3}[{next_v}]"
                 ));
@@ -683,13 +768,13 @@ pub fn build_filter_complex(
                         "[{cur_a}][a{i}]acrossfade=d={fade:.3}:c1=tri:c2=tri[{next_a}]"
                     ));
                 }
-                timeline_dur = timeline_dur + durations[i] - fade;
+                timeline_dur = offset + quantized_durations[i];
             } else {
                 chains.push(format!("[{cur_v}][v{i}]concat=n=2:v=1:a=0[{next_v}]"));
                 if has_any_audio {
                     chains.push(format!("[{cur_a}][a{i}]concat=n=2:v=0:a=1[{next_a}]"));
                 }
-                timeline_dur += durations[i];
+                timeline_dur += quantized_durations[i];
             }
 
             cur_v = next_v;
@@ -703,6 +788,7 @@ pub fn build_filter_complex(
             } else {
                 None
             },
+            timeline_dur.max(0.0),
         )
     };
 
@@ -778,8 +864,18 @@ fn unique_sibling_temp_path(base_path: &Path, suffix: &str) -> AppResult<PathBuf
 }
 
 /// Escape a path for FFmpeg's concat demuxer `file '...'` syntax.
+///
+/// Relative paths are absolutized against the current working directory so
+/// concat lists written beside `output_path` always resolve to the same file.
 fn escape_concat_path(path: &Path) -> AppResult<String> {
-    let s = path
+    let abs_path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| AppError::Export(format!("Failed to resolve working directory: {}", e)))?
+            .join(path)
+    };
+    let s = abs_path
         .to_str()
         .ok_or_else(|| AppError::Export("Input path contains non-UTF8 characters".to_string()))?;
     if s.contains(['\r', '\n']) {
@@ -788,6 +884,175 @@ fn escape_concat_path(path: &Path) -> AppResult<String> {
         ));
     }
     Ok(s.replace('\'', "'\\''"))
+}
+
+/// Parse an ffprobe sample aspect ratio string (e.g. `"32:27"`, `"4:3"`).
+fn parse_ffprobe_sar(sar: &str) -> Option<(u32, u32)> {
+    let trimmed = sar.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("N/A") {
+        return None;
+    }
+    let (num_s, den_s) = trimmed
+        .split_once(':')
+        .or_else(|| trimmed.split_once('/'))?;
+    let num: u32 = num_s.trim().parse().ok()?;
+    let den: u32 = den_s.trim().parse().ok()?;
+    if num == 0 || den == 0 {
+        return None;
+    }
+    Some((num, den))
+}
+
+/// Parse an FFmpeg/Matroska `DURATION` tag (`HH:MM:SS[.fff]` or decimal seconds).
+fn parse_ffmpeg_duration_tag(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains(':') {
+        let mut parts = trimmed.split(':');
+        let h_s = parts.next()?.trim();
+        let m_s = parts.next()?.trim();
+        let s_s = parts.next()?.trim();
+        if parts.next().is_some()
+            || h_s.starts_with('-')
+            || m_s.starts_with('-')
+            || s_s.starts_with('-')
+        {
+            return None;
+        }
+        let h: f64 = h_s.parse().ok()?;
+        let m: f64 = m_s.parse().ok()?;
+        let s: f64 = s_s.parse().ok()?;
+        if !h.is_finite() || !m.is_finite() || !s.is_finite() || h < 0.0 || m < 0.0 || s < 0.0 {
+            return None;
+        }
+        let total = h * 3600.0 + m * 60.0 + s;
+        if total.is_finite() && total > 0.0 {
+            Some(total)
+        } else {
+            None
+        }
+    } else {
+        let val: f64 = trimmed.parse().ok()?;
+        if val.is_finite() && val > 0.0 {
+            Some(val)
+        } else {
+            None
+        }
+    }
+}
+
+/// Extract per-stream duration from `stream.duration` or MKV/WebM `stream.tags.DURATION*`.
+fn parse_stream_duration(stream: &serde_json::Value) -> Option<f64> {
+    if let Some(d) = stream
+        .get("duration")
+        .and_then(|x| x.as_str())
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|d| d.is_finite() && *d > 0.0)
+    {
+        return Some(d);
+    }
+
+    let tags = stream.get("tags")?.as_object()?;
+    if let Some(d) = tags
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("DURATION"))
+        .find_map(|(_, v)| v.as_str().and_then(parse_ffmpeg_duration_tag))
+    {
+        return Some(d);
+    }
+
+    let mut prefixed: Vec<(&str, &str)> = tags
+        .iter()
+        .filter_map(|(k, v)| {
+            if k.get(..9)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("duration-"))
+            {
+                v.as_str().map(|val| (k.as_str(), val))
+            } else {
+                None
+            }
+        })
+        .collect();
+    prefixed.sort_by_key(|(k, _)| *k);
+    prefixed
+        .into_iter()
+        .find_map(|(_, val)| parse_ffmpeg_duration_tag(val))
+}
+
+/// Check probed initial packets for MP4 edit-list pre-roll (discarded frames or
+/// negative timestamps beyond normal B-frame reorder / single AAC priming packet).
+fn has_edit_list_preroll_packets(root: &serde_json::Value, has_b_frames: i64, fps: f64) -> bool {
+    let Some(packets) = root.get("packets").and_then(|p| p.as_array()) else {
+        return false;
+    };
+
+    let max_video_bframe_reorder = if has_b_frames > 0 {
+        (has_b_frames as f64) / fps.max(1.0) + 0.01
+    } else {
+        0.001
+    };
+
+    let mut audio_packets_seen = 0usize;
+
+    for packet in packets {
+        let codec_type = packet
+            .get("codec_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let flags = packet
+            .get("flags")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let is_discard = flags.contains('D');
+        let pts_time = packet
+            .get("pts_time")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|t| t.is_finite());
+        let dts_time = packet
+            .get("dts_time")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|t| t.is_finite());
+
+        if codec_type == "video" {
+            if is_discard
+                || pts_time.is_some_and(|pts| pts < -0.001)
+                || dts_time.is_some_and(|dts| dts < -max_video_bframe_reorder)
+            {
+                return true;
+            }
+        } else if codec_type == "audio" {
+            let idx = audio_packets_seen;
+            audio_packets_seen += 1;
+
+            let is_negative = pts_time.is_some_and(|pts| pts < -0.001)
+                || dts_time.is_some_and(|dts| dts < -0.001);
+            if is_discard || is_negative {
+                let has_skip_samples = packet
+                    .get("side_data_list")
+                    .and_then(|list| list.as_array())
+                    .is_some_and(|arr| {
+                        arr.iter().any(|entry| {
+                            entry
+                                .get("side_data_type")
+                                .and_then(|t| t.as_str())
+                                .is_some_and(|t| t.eq_ignore_ascii_case("Skip Samples"))
+                        })
+                    });
+                let within_priming_window = pts_time.is_none_or(|pts| pts >= -0.05)
+                    && dts_time.is_none_or(|dts| dts >= -0.05);
+
+                if !(idx == 0 && has_skip_samples && within_priming_window) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
 }
 
 /// Parse an ffprobe rational or decimal frame-rate string (e.g. `"30000/1001"`, `"60/1"`).
@@ -836,6 +1101,7 @@ fn parse_media_probe_json(json_str: &str) -> AppResult<MediaProbeInfo> {
         .ok_or_else(|| AppError::Export("ffprobe output missing streams array".to_string()))?;
 
     let mut video_stream: Option<&serde_json::Value> = None;
+    let mut audio_stream: Option<&serde_json::Value> = None;
     let mut audio_codec: Option<String> = None;
 
     for stream in streams {
@@ -854,7 +1120,8 @@ fn parse_media_probe_json(json_str: &str) -> AppResult<MediaProbeInfo> {
             if !is_attached_pic {
                 video_stream = Some(stream);
             }
-        } else if codec_type == "audio" && audio_codec.is_none() {
+        } else if codec_type == "audio" && audio_stream.is_none() {
+            audio_stream = Some(stream);
             audio_codec = stream
                 .get("codec_name")
                 .and_then(|v| v.as_str())
@@ -890,6 +1157,23 @@ fn parse_media_probe_json(json_str: &str) -> AppResult<MediaProbeInfo> {
                 .find_map(|entry| entry.get("rotation").and_then(|r| r.as_i64()))
         })
         .map(|r| r as i32);
+    let has_display_matrix = v
+        .get("side_data_list")
+        .and_then(|list| list.as_array())
+        .is_some_and(|arr| {
+            arr.iter().any(|entry| {
+                entry
+                    .get("side_data_type")
+                    .and_then(|t| t.as_str())
+                    .is_some_and(|t| t.eq_ignore_ascii_case("Display Matrix"))
+                    || entry.get("displaymatrix").is_some()
+            })
+        });
+
+    let mut sample_aspect_ratio = v
+        .get("sample_aspect_ratio")
+        .and_then(|x| x.as_str())
+        .and_then(parse_ffprobe_sar);
 
     let rotation = side_data_rotation
         .or(tag_rotation)
@@ -897,6 +1181,9 @@ fn parse_media_probe_json(json_str: &str) -> AppResult<MediaProbeInfo> {
         .rem_euclid(360);
     if rotation == 90 || rotation == 270 {
         std::mem::swap(&mut width, &mut height);
+        if let Some((num, den)) = sample_aspect_ratio {
+            sample_aspect_ratio = Some((den, num));
+        }
     }
 
     if width == 0 || height == 0 {
@@ -925,22 +1212,56 @@ fn parse_media_probe_json(json_str: &str) -> AppResult<MediaProbeInfo> {
         })
         .unwrap_or(30.0);
 
-    let stream_duration = v
-        .get("duration")
-        .and_then(|x| x.as_str())
-        .and_then(|s| s.parse::<f64>().ok())
-        .filter(|d| d.is_finite() && *d > 0.0);
-
-    let duration = stream_duration
+    let video_stream_duration = parse_stream_duration(v);
+    let duration = video_stream_duration
         .or(format_duration)
         .ok_or_else(|| AppError::Export("Could not determine video duration".to_string()))?;
 
     let has_audio = audio_codec.is_some();
+    let audio_stream_duration = audio_stream.and_then(parse_stream_duration);
+
+    let has_duration_skew = (has_audio
+        && audio_stream_duration.is_some_and(|ad| (duration - ad).abs() > 0.1))
+        || format_duration.is_some_and(|fd| (duration - fd).abs() > 0.1);
+
+    let parse_start_time = |stream: &serde_json::Value| -> Option<f64> {
+        stream
+            .get("start_time")
+            .and_then(|x| x.as_str())
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|t| t.is_finite())
+    };
+    let video_start_time = parse_start_time(v);
+    let audio_start_time = audio_stream.and_then(parse_start_time);
+    let has_start_time_skew = video_start_time.is_some_and(|t| t < -0.001)
+        || audio_start_time.is_some_and(|t| t < -0.05)
+        || match (video_start_time, audio_start_time) {
+            (Some(vt), Some(at)) => (vt - at).abs() > 0.1,
+            _ => false,
+        };
+
+    let has_nb_frames_skew = v
+        .get("nb_frames")
+        .and_then(|x| x.as_str())
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .is_some_and(|nb_frames| {
+            let expected = duration * fps;
+            expected.is_finite()
+                && expected > 0.0
+                && (nb_frames as f64) > expected + (fps * 0.1).max(3.0)
+        });
+
+    let has_b_frames = v.get("has_b_frames").and_then(|x| x.as_i64()).unwrap_or(0);
+    let has_preroll_packets = has_edit_list_preroll_packets(&root, has_b_frames, fps);
+
     let stream_copy_signature = (rotation == 0
-        && matches!(
-            v["sample_aspect_ratio"].as_str(),
-            None | Some("1:1" | "N/A")
-        )
+        && !has_display_matrix
+        && !has_duration_skew
+        && !has_start_time_skew
+        && !has_nb_frames_skew
+        && !has_preroll_packets
+        && sample_aspect_ratio.is_none_or(|(num, den)| num == den)
         && streams.len() == 1 + usize::from(has_audio)
         && v["extradata"].is_string()
         && streams.iter().all(|stream| stream["time_base"].is_string()))
@@ -974,6 +1295,7 @@ fn parse_media_probe_json(json_str: &str) -> AppResult<MediaProbeInfo> {
         video_codec,
         audio_codec,
         pix_fmt,
+        sample_aspect_ratio,
         stream_copy_signature,
     })
 }
@@ -1010,6 +1332,13 @@ fn canonicalize_destination(output_path: &Path) -> AppResult<PathBuf> {
     Ok(canonical_parent.join(file_name))
 }
 
+/// Distinguishes permanent spawn/IO/finalization/cancellation errors (abort
+/// immediately without re-encoding) from retryable stream-copy muxing failures.
+enum StreamCopyError {
+    Permanent(AppError),
+    Retryable(AppError),
+}
+
 /// FFmpeg highlight reel exporter.
 pub struct Exporter;
 
@@ -1039,6 +1368,11 @@ impl Exporter {
             "-show_format",
             "-show_streams",
             "-show_data",
+            "-show_packets",
+            "-show_entries",
+            "format:stream:packet=codec_type,stream_index,pts_time,dts_time,flags",
+            "-read_intervals",
+            "%+#8",
             "-i",
             path_str,
         ])
@@ -1140,8 +1474,10 @@ impl Exporter {
             })
             .await;
 
-        // Automatic lossless stream-copy fast-path for DesktopOriginal when eligible.
-        if can_use_stream_copy_fast_path(preset_id, transition_secs, clips) {
+        // Automatic lossless stream-copy fast-path for DesktopOriginal when eligible
+        // and no active crossfade transitions remain in the quantized plan.
+        let has_active_transitions = plan.effective_transitions.iter().any(|&t| t > 0.0);
+        if !has_active_transitions && can_use_stream_copy_fast_path(preset_id, 0.0, clips) {
             match Self::run_stream_copy_concat(clips, output_path, plan.total_duration, control)
                 .await
             {
@@ -1160,15 +1496,17 @@ impl Exporter {
                         .await;
                     return Ok(result);
                 }
-                Err(AppError::Ffmpeg(msg)) if msg.contains("FFmpeg not found") => {
-                    let err = AppError::Ffmpeg(msg);
+                Err(StreamCopyError::Permanent(AppError::ExportCancelled)) => {
+                    return Err(AppError::ExportCancelled);
+                }
+                Err(StreamCopyError::Permanent(err)) => {
                     let _ = control
                         .progress
                         .send(ExportStatus::Failed(err.to_string()))
                         .await;
                     return Err(err);
                 }
-                Err(e) => {
+                Err(StreamCopyError::Retryable(e)) => {
                     control.check_cancelled()?;
                     eprintln!(
                         "[editor] Stream-copy concat failed ({}), falling back to normalized encode",
@@ -1210,27 +1548,39 @@ impl Exporter {
         output_path: &Path,
         total_duration: f64,
         control: &mut ExportControl,
-    ) -> AppResult<u64> {
-        let list_path = unique_sibling_temp_path(output_path, "concat.txt")?;
+    ) -> Result<u64, StreamCopyError> {
+        let list_path = unique_sibling_temp_path(output_path, "concat.txt")
+            .map_err(StreamCopyError::Permanent)?;
         let mut list_content = String::new();
         for clip in clips {
-            let escaped = escape_concat_path(&clip.source_path)?;
+            let escaped = escape_concat_path(&clip.source_path).map_err(|e| match &e {
+                AppError::Export(msg) if msg.contains("concat list") => {
+                    StreamCopyError::Retryable(e)
+                }
+                _ => StreamCopyError::Permanent(e),
+            })?;
             list_content.push_str(&format!("file '{}'\n", escaped));
         }
-        let list_guard = TempFileGuard::write(list_path, &list_content)?;
-        let list_str = list_guard
-            .path()
-            .to_str()
-            .ok_or_else(|| AppError::Export("Invalid concat list path".to_string()))?;
+        let list_guard =
+            TempFileGuard::write(list_path, &list_content).map_err(StreamCopyError::Permanent)?;
+        let list_str = list_guard.path().to_str().ok_or_else(|| {
+            StreamCopyError::Permanent(AppError::Export("Invalid concat list path".to_string()))
+        })?;
 
-        let temp_out = unique_sibling_temp_path(output_path, "exporting.tmp")?;
+        let temp_out = unique_sibling_temp_path(output_path, "exporting.tmp")
+            .map_err(StreamCopyError::Permanent)?;
         let temp_out_str = temp_out
             .to_str()
-            .ok_or_else(|| AppError::Export("Invalid temporary export path".to_string()))?
+            .ok_or_else(|| {
+                StreamCopyError::Permanent(AppError::Export(
+                    "Invalid temporary export path".to_string(),
+                ))
+            })?
             .to_string();
-        let mut out_guard = TempFileGuard::reserve(temp_out)?;
+        let mut out_guard = TempFileGuard::reserve(temp_out).map_err(StreamCopyError::Permanent)?;
 
         let args = vec![
+            "-hide_banner".to_string(),
             "-nostdin".to_string(),
             "-f".to_string(),
             "concat".to_string(),
@@ -1258,10 +1608,22 @@ impl Exporter {
         ];
 
         Self::run_ffmpeg_with_progress(&args, total_duration, control, "stream-copy export")
-            .await?;
+            .await
+            .map_err(|e| match &e {
+                AppError::ExportCancelled | AppError::Ffmpeg(_) => StreamCopyError::Permanent(e),
+                AppError::Export(msg) if msg.starts_with("Failed to spawn ffmpeg:") => {
+                    StreamCopyError::Permanent(e)
+                }
+                _ => StreamCopyError::Retryable(e),
+            })?;
 
-        control.check_cancelled()?;
-        let size = Self::finalize_temp_output(&mut out_guard, output_path)?;
+        control
+            .check_cancelled()
+            .map_err(StreamCopyError::Permanent)?;
+        let size = Self::verify_non_empty_temp_output(out_guard.path())
+            .map_err(StreamCopyError::Retryable)?;
+        Self::commit_temp_output(&mut out_guard, output_path)
+            .map_err(StreamCopyError::Permanent)?;
         Ok(size)
     }
 
@@ -1291,6 +1653,7 @@ impl Exporter {
 
         let build_args = |script_flag: &str| -> AppResult<Vec<String>> {
             let mut args: Vec<String> = vec![
+                "-hide_banner".to_string(),
                 "-nostdin".to_string(),
                 "-abort_on".to_string(),
                 "empty_output_stream".to_string(),
@@ -1444,10 +1807,13 @@ impl Exporter {
                 );
                 (progress, stderr, child.wait().await)
             } => result,
-            _ = async { let _ = control.cancel.wait_for(|cancel| *cancel).await; } => {
-                child.kill().await.map_err(|e| {
-                    AppError::Export(format!("Failed to stop ffmpeg: {}", e))
-                })?;
+            _ = async {
+                if control.cancel.wait_for(|cancel| *cancel).await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
                 return Err(AppError::ExportCancelled);
             }
         };
@@ -1509,24 +1875,33 @@ impl Exporter {
         mut reader: R,
         max_bytes: usize,
     ) -> Vec<u8> {
-        let mut buf = Vec::new();
+        let mut buf = VecDeque::new();
         let mut chunk = [0u8; 4096];
         loop {
             match reader.read(&mut chunk).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if buf.len() < max_bytes {
-                        let keep = (max_bytes - buf.len()).min(n);
-                        buf.extend_from_slice(&chunk[..keep]);
+                    if max_bytes == 0 {
+                        continue;
+                    }
+                    if n >= max_bytes {
+                        buf.clear();
+                        buf.extend(&chunk[n - max_bytes..n]);
+                    } else {
+                        let overflow = buf.len().saturating_add(n).saturating_sub(max_bytes);
+                        if overflow > 0 {
+                            buf.drain(..overflow);
+                        }
+                        buf.extend(&chunk[..n]);
                     }
                 }
             }
         }
-        buf
+        buf.into_iter().collect()
     }
 
-    fn finalize_temp_output(out_guard: &mut TempFileGuard, output_path: &Path) -> AppResult<u64> {
-        let meta = std::fs::metadata(out_guard.path()).map_err(|e| {
+    fn verify_non_empty_temp_output(temp_path: &Path) -> AppResult<u64> {
+        let meta = std::fs::metadata(temp_path).map_err(|e| {
             AppError::Export(format!(
                 "Export finished without producing output file: {}",
                 e
@@ -1537,8 +1912,10 @@ impl Exporter {
                 "FFmpeg produced an empty output file".to_string(),
             ));
         }
-        let size = meta.len();
+        Ok(meta.len())
+    }
 
+    fn commit_temp_output(out_guard: &mut TempFileGuard, output_path: &Path) -> AppResult<()> {
         std::fs::rename(out_guard.path(), output_path).map_err(|err| {
             AppError::Export(format!(
                 "Failed to finalize export file {}: {}",
@@ -1546,8 +1923,13 @@ impl Exporter {
                 err
             ))
         })?;
-
         out_guard.disarm();
+        Ok(())
+    }
+
+    fn finalize_temp_output(out_guard: &mut TempFileGuard, output_path: &Path) -> AppResult<u64> {
+        let size = Self::verify_non_empty_temp_output(out_guard.path())?;
+        Self::commit_temp_output(out_guard, output_path)?;
         Ok(size)
     }
 }
@@ -1580,6 +1962,7 @@ mod tests {
                     None
                 },
                 pix_fmt: Some("yuv420p".to_string()),
+                sample_aspect_ratio: None,
                 stream_copy_signature: Some(vec![serde_json::json!("1/90000")]),
             },
         }
@@ -1870,5 +2253,255 @@ mod tests {
 
         assert!(!p1.exists());
         assert!(p2.exists());
+    }
+
+    #[test]
+    fn test_build_filter_complex_quantizes_frame_grid_offsets_and_audio() {
+        // Repro for #32 #1: 7x 0.216s (rounds to 6 frames = 0.200s at 30fps) + 1.0s + 1.0s
+        let mut clips: Vec<ResolvedTimelineClip> = (0..7)
+            .map(|_| sample_clip(0.216, 1920, 1080, 30.0, true))
+            .collect();
+        clips.push(sample_clip(1.0, 1920, 1080, 30.0, true));
+        clips.push(sample_clip(1.0, 1920, 1080, 30.0, true));
+
+        let plan = build_filter_complex(
+            &clips,
+            ExportPresetId::DesktopOriginal,
+            FramingMode::Letterbox,
+            0.1,
+        )
+        .unwrap();
+
+        // Video before final xfade is 7 * 0.200 + 1.000 = 2.400s -> offset must be 2.300s < 2.400s
+        assert!(
+            plan.script
+                .contains("xfade=transition=fade:duration=0.100:offset=2.300"),
+            "script={}",
+            plan.script
+        );
+        assert!(plan.script.contains("apad=whole_dur=0.200000"));
+        assert!((plan.total_duration - 3.3).abs() < 1e-6);
+
+        // Non-frame-aligned trim_start aligns both video start_frame and audio atrim start
+        let mut trimmed = sample_clip(2.0, 1920, 1080, 30.0, true);
+        trimmed.trim_start = 0.517; // floor(0.517 * 30) = 15 -> 0.500s
+        trimmed.trim_end = 1.517;
+        let single_plan = build_filter_complex(
+            &[trimmed],
+            ExportPresetId::DesktopOriginal,
+            FramingMode::Letterbox,
+            0.0,
+        )
+        .unwrap();
+        assert!(single_plan
+            .script
+            .contains("trim=start_frame=15:end_frame=45"));
+        assert!(single_plan
+            .script
+            .contains("atrim=start=0.500000:end=1.500000,asetpts=PTS-0.500000/TB"));
+        assert!((single_plan.total_duration - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_parse_media_probe_json_mkv_tags_duration_priority() {
+        let json = r#"{
+            "format": { "duration": "3.021000" },
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "h264",
+                    "pix_fmt": "yuv420p",
+                    "width": 1920,
+                    "height": 1080,
+                    "avg_frame_rate": "30/1",
+                    "tags": { "DURATION": "00:00:01.000000000" }
+                },
+                {
+                    "codec_type": "audio",
+                    "codec_name": "aac",
+                    "tags": { "DURATION": "00:00:03.000000000" }
+                }
+            ]
+        }"#;
+        let probe = parse_media_probe_json(json).unwrap();
+        assert!((probe.duration - 1.0).abs() < 1e-6);
+        // Video (1.0s) vs audio (3.0s) duration skew must disable stream copy
+        assert!(probe.stream_copy_signature.is_none());
+
+        // Localized DURATION-eng tag is parsed before format.duration fallback
+        let localized = r#"{
+            "format": { "duration": "120.0" },
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "vp9",
+                    "width": 1280,
+                    "height": 720,
+                    "avg_frame_rate": "30/1",
+                    "tags": { "DURATION-eng": "00:01:02.500000000" }
+                }
+            ]
+        }"#;
+        let probe_loc = parse_media_probe_json(localized).unwrap();
+        assert!((probe_loc.duration - 62.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_parse_media_probe_json_rejects_display_matrix_edit_list_and_av_skew() {
+        let base_stream = |extra_v: &str, audio_dur: &str, packets: &str| {
+            format!(
+                r#"{{
+                "format": {{ "duration": "3.000000" }},
+                "streams": [
+                    {{
+                        "codec_type": "video",
+                        "codec_name": "h264",
+                        "pix_fmt": "yuv420p",
+                        "width": 1920,
+                        "height": 1080,
+                        "avg_frame_rate": "30/1",
+                        "time_base": "1/15360",
+                        "duration": "3.000000",
+                        "start_time": "0.000000",
+                        "nb_frames": "90",
+                        "has_b_frames": 2,
+                        "extradata": "00000000: 01 64 00 28",
+                        {extra_v}
+                        "sample_aspect_ratio": "1:1"
+                    }},
+                    {{
+                        "codec_type": "audio",
+                        "codec_name": "aac",
+                        "time_base": "1/44100",
+                        "duration": "{audio_dur}",
+                        "start_time": "0.000000",
+                        "sample_rate": "44100",
+                        "channels": 2,
+                        "channel_layout": "stereo"
+                    }}
+                ],
+                "packets": [{packets}]
+            }}"#
+            )
+        };
+
+        // Clean B-frame H.264 + single AAC Skip Samples priming packet -> eligible
+        let clean_packets = r#"
+            { "codec_type": "video", "pts_time": "0.000000", "dts_time": "-0.066667", "flags": "K__" },
+            { "codec_type": "audio", "pts_time": "-0.023220", "dts_time": "-0.023220", "flags": "KD_", "side_data_list": [{ "side_data_type": "Skip Samples" }] },
+            { "codec_type": "audio", "pts_time": "0.000000", "dts_time": "0.000000", "flags": "K__" }
+        "#;
+        let clean = parse_media_probe_json(&base_stream("", "3.000000", clean_packets)).unwrap();
+        assert!(clean.stream_copy_signature.is_some());
+
+        // Display Matrix with rotation: 0 (e.g. -display_vflip) -> rejected
+        let vflip_extra =
+            r#""side_data_list": [{ "side_data_type": "Display Matrix", "rotation": 0 }],"#;
+        let vflip =
+            parse_media_probe_json(&base_stream(vflip_extra, "3.000000", clean_packets)).unwrap();
+        assert!(vflip.stream_copy_signature.is_none());
+
+        // Edit-list discarded video pre-roll packet -> rejected
+        let elst_packets = r#"
+            { "codec_type": "video", "pts_time": "-2.000000", "dts_time": "-2.066667", "flags": "KD_" }
+        "#;
+        let elst = parse_media_probe_json(&base_stream("", "3.000000", elst_packets)).unwrap();
+        assert!(elst.stream_copy_signature.is_none());
+
+        // Video/audio duration skew > 0.1s -> rejected
+        let skewed = parse_media_probe_json(&base_stream("", "1.000000", clean_packets)).unwrap();
+        assert!(skewed.stream_copy_signature.is_none());
+    }
+
+    #[test]
+    fn test_anamorphic_sar_desktop_original_dimensions() {
+        // 720x480 with SAR 32:27 (16:9 NTSC widescreen) -> 854x480 square pixels
+        let json_wide = r#"{
+            "format": { "duration": "2.0" },
+            "streams": [{
+                "codec_type": "video",
+                "codec_name": "h264",
+                "pix_fmt": "yuv420p",
+                "width": 720,
+                "height": 480,
+                "sample_aspect_ratio": "32:27",
+                "avg_frame_rate": "30/1"
+            }]
+        }"#;
+        let probe_wide = parse_media_probe_json(json_wide).unwrap();
+        assert_eq!(probe_wide.sample_aspect_ratio, Some((32, 27)));
+        let clip_wide = ResolvedTimelineClip {
+            source_path: PathBuf::from("/tmp/wide.mp4"),
+            trim_start: 0.0,
+            trim_end: 2.0,
+            probe: probe_wide,
+        };
+        let plan_wide = build_filter_complex(
+            &[clip_wide],
+            ExportPresetId::DesktopOriginal,
+            FramingMode::Letterbox,
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(
+            (plan_wide.target_width, plan_wide.target_height),
+            (854, 480)
+        );
+
+        // SAR < 1 (720x480 SAR 8:9 -> 4:3) scales height up to 720x540 (even, lossless horizontally)
+        assert_eq!(
+            resolve_target_dimensions_with_sar(
+                ExportPresetId::DesktopOriginal,
+                720,
+                480,
+                Some((8, 9))
+            )
+            .unwrap(),
+            (720, 540)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_drain_bounded_keeps_rolling_tail() {
+        let mut payload = vec![b'A'; 10_000];
+        payload.extend_from_slice(b"FATAL_FFMPEG_TAIL_ERROR");
+        let captured = Exporter::drain_bounded(&payload[..], 64).await;
+        assert_eq!(captured.len(), 64);
+        assert!(captured.ends_with(b"FATAL_FFMPEG_TAIL_ERROR"));
+    }
+
+    #[test]
+    fn test_escape_concat_path_absolutizes_relative_paths() {
+        let escaped = escape_concat_path(Path::new("clips/my'clip.mp4")).unwrap();
+        let expected_prefix = std::env::current_dir()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .replace('\'', "'\\''");
+        assert!(escaped.starts_with(&expected_prefix));
+        assert!(
+            escaped.ends_with("clips/my'\\''clip.mp4")
+                || escaped.ends_with("clips\\my'\\''clip.mp4")
+        );
+    }
+
+    #[test]
+    fn test_stream_copy_eligible_when_transitions_inactive() {
+        let c1 = sample_clip(5.0, 1920, 1080, 30.0, true);
+        let tiny = sample_clip(0.2, 1920, 1080, 30.0, true);
+
+        // Single clip with transition_secs > 0 has no active transitions -> eligible
+        assert!(can_use_stream_copy_fast_path(
+            ExportPresetId::DesktopOriginal,
+            0.5,
+            std::slice::from_ref(&c1)
+        ));
+
+        // Clamped hard cut (0.2s * 0.4 = 0.08 < 0.1) has no active transitions -> eligible
+        assert!(can_use_stream_copy_fast_path(
+            ExportPresetId::DesktopOriginal,
+            0.5,
+            &[c1, tiny]
+        ));
     }
 }
