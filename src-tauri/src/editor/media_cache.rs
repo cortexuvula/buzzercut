@@ -1,0 +1,547 @@
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+
+use crate::editor::exporter::{unique_sibling_temp_path, TempFileGuard};
+use crate::error::{ffmpeg_not_found_error, AppError, AppResult};
+
+/// Subdirectory inside `clips_dir` where editor thumbnails, waveform peaks, and
+/// transcoded audio previews are cached (`GE6`).
+pub const EDITOR_CACHE_SUBDIR: &str = "editor_cache";
+
+/// Default and maximum thumbnail frames per contact-sheet strip.
+pub const DEFAULT_THUMBNAIL_COUNT: u32 = 8;
+pub const MAX_THUMBNAIL_COUNT: u32 = 24;
+pub const THUMBNAIL_TILE_HEIGHT: u32 = 90;
+
+/// Default and bounded waveform peak bin counts.
+pub const DEFAULT_WAVEFORM_BINS: u32 = 120;
+pub const MIN_WAVEFORM_BINS: u32 = 16;
+pub const MAX_WAVEFORM_BINS: u32 = 512;
+
+/// Contact-sheet JPEG strip metadata returned by `get_clip_thumbnails`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClipThumbnailStrip {
+    pub asset_id: String,
+    pub stream_url: String,
+    pub count: u32,
+    pub tile_width: u32,
+    pub tile_height: u32,
+}
+
+/// Normalized audio waveform peak data returned by `get_audio_waveform`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioWaveformData {
+    pub asset_id: String,
+    pub peaks: Vec<f32>,
+    pub duration: f64,
+}
+
+/// Return `<clips_dir>/editor_cache`.
+pub fn editor_cache_dir(clips_dir: &Path) -> PathBuf {
+    clips_dir.join(EDITOR_CACHE_SUBDIR)
+}
+
+/// Stable 128-bit FNV-1a hash (deterministic across Rust versions and platforms).
+fn fnv1a_128(parts: &[&[u8]]) -> String {
+    const OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let mut hash = OFFSET_BASIS;
+    for part in parts {
+        for &byte in *part {
+            hash ^= u128::from(byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(PRIME);
+    }
+    format!("{:032x}", hash)
+}
+
+/// Compute a deterministic cache key from `(canonical_path, file_size, mtime, variant)` (`GE6`).
+pub fn cache_key_for_media(canonical_path: &Path, variant: &str) -> AppResult<String> {
+    let meta = std::fs::metadata(canonical_path).map_err(|e| {
+        AppError::Export(format!(
+            "Cannot read metadata for '{}': {}",
+            canonical_path.display(),
+            e
+        ))
+    })?;
+    let size_bytes = meta.len().to_le_bytes();
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+        .to_le_bytes();
+    let path_str = canonical_path.to_string_lossy();
+    Ok(fnv1a_128(&[
+        path_str.as_bytes(),
+        &size_bytes,
+        &mtime_nanos,
+        variant.as_bytes(),
+    ]))
+}
+
+/// Compute deterministic tile width/height for a contact-sheet thumbnail strip.
+pub fn thumbnail_tile_dimensions(width: u32, height: u32) -> (u32, u32) {
+    let tile_h = THUMBNAIL_TILE_HEIGHT;
+    let raw_w = if width > 0 && height > 0 {
+        ((f64::from(tile_h) * f64::from(width)) / f64::from(height)).round() as u32
+    } else {
+        160
+    };
+    let clamped = raw_w.clamp(40, 240);
+    let even_w = if clamped.is_multiple_of(2) {
+        clamped
+    } else {
+        clamped + 1
+    };
+    (even_w, tile_h)
+}
+
+/// Compute the deterministic thumbnail strip cache path for a media file.
+pub fn thumbnail_cache_path(
+    clips_dir: &Path,
+    canonical_path: &Path,
+    count: u32,
+) -> AppResult<PathBuf> {
+    let variant = format!("thumb_v1_n{count}");
+    let key = cache_key_for_media(canonical_path, &variant)?;
+    Ok(editor_cache_dir(clips_dir).join(format!("{key}.jpg")))
+}
+
+/// Compute the deterministic waveform peaks JSON cache path for a media file.
+pub fn waveform_cache_path(
+    clips_dir: &Path,
+    canonical_path: &Path,
+    bins: u32,
+) -> AppResult<PathBuf> {
+    let variant = format!("wave_v1_b{bins}");
+    let key = cache_key_for_media(canonical_path, &variant)?;
+    Ok(editor_cache_dir(clips_dir).join(format!("{key}.peaks.json")))
+}
+
+/// Compute the deterministic audio preview cache path for a non-web-playable audio file.
+pub fn audio_preview_cache_path(clips_dir: &Path, canonical_path: &Path) -> AppResult<PathBuf> {
+    let key = cache_key_for_media(canonical_path, "audio_preview_v1")?;
+    Ok(editor_cache_dir(clips_dir).join(format!("{key}.preview.m4a")))
+}
+
+/// Returns true if an audio file can be played directly in HTML5 `<audio>` across
+/// macOS WKWebView, Windows WebView2, and Linux WebKitGTK.
+pub fn can_play_audio_directly(path: &Path, audio_codec: Option<&str>) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    let codec = audio_codec.map(|c| c.to_ascii_lowercase());
+    match (ext.as_deref(), codec.as_deref()) {
+        (Some("mp3"), Some("mp3") | None) => true,
+        (Some("wav"), Some(c)) if c.starts_with("pcm_") => true,
+        (Some("wav"), None) => true,
+        (Some("m4a" | "aac"), Some("aac") | None) => true,
+        _ => false,
+    }
+}
+
+/// Refresh mtime on a cache hit so background cleanup keeps active cache files fresh.
+fn touch_mtime(path: &Path) {
+    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
+        let _ = file.set_modified(SystemTime::now());
+    }
+}
+
+/// Atomically publish a temp file to `target_path` (with Windows remove-then-rename fallback).
+fn publish_temp_file(guard: &mut TempFileGuard, target_path: &Path) -> AppResult<()> {
+    #[cfg(windows)]
+    if target_path.exists() {
+        let _ = std::fs::remove_file(target_path);
+    }
+    std::fs::rename(guard.path(), target_path).map_err(|e| {
+        AppError::Export(format!(
+            "Failed to publish cache file '{}': {}",
+            target_path.display(),
+            e
+        ))
+    })?;
+    guard.disarm();
+    Ok(())
+}
+
+/// Generate (or reuse cached) JPEG contact-sheet thumbnail strip for a video file (`GE6`).
+///
+/// Caller must hold `Controller::conversion_lock_for(cache_path)` so concurrent
+/// callers targeting the same deterministic path are serialized cleanly.
+pub async fn generate_thumbnail_strip(
+    source_path: &Path,
+    duration: f64,
+    width: u32,
+    height: u32,
+    count: u32,
+    cache_path: &Path,
+) -> AppResult<(u32, u32, u32)> {
+    let clamped_count = count.clamp(1, MAX_THUMBNAIL_COUNT);
+    let (tile_w, tile_h) = thumbnail_tile_dimensions(width, height);
+
+    if let Ok(meta) = tokio::fs::metadata(cache_path).await {
+        if meta.is_file() && meta.len() > 0 {
+            touch_mtime(cache_path);
+            return Ok((clamped_count, tile_w, tile_h));
+        }
+    }
+
+    if let Some(parent) = cache_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+
+    let source_str = source_path
+        .to_str()
+        .ok_or_else(|| AppError::Export("Source path contains non-UTF8 characters".to_string()))?;
+
+    let tmp_path = unique_sibling_temp_path(cache_path, "thumb.jpg")?;
+    let tmp_str = tmp_path
+        .to_str()
+        .ok_or_else(|| AppError::Export("Temp thumbnail path contains non-UTF8".to_string()))?
+        .to_string();
+    let mut guard = TempFileGuard::reserve(tmp_path)?;
+
+    let safe_dur = if duration.is_finite() && duration > 0.1 {
+        duration
+    } else {
+        0.1
+    };
+    let sample_fps = (f64::from(clamped_count) / safe_dur).clamp(0.01, 60.0);
+    let vf = format!(
+        "fps={sample_fps:.6},scale={tile_w}:{tile_h}:force_original_aspect_ratio=decrease,pad={tile_w}:{tile_h}:(ow-iw)/2:(oh-ih)/2:color=black,tile={clamped_count}x1"
+    );
+
+    let mut cmd = Command::new(crate::util::resolve_binary("ffmpeg"));
+    cmd.args([
+        "-hide_banner",
+        "-nostdin",
+        "-v",
+        "error",
+        "-i",
+        source_str,
+        "-vf",
+        &vf,
+        "-frames:v",
+        "1",
+        "-q:v",
+        "5",
+        "-f",
+        "image2",
+        "-vcodec",
+        "mjpeg",
+        "-y",
+        &tmp_str,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+
+    let output = cmd.output().await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ffmpeg_not_found_error("generating clip thumbnails")
+        } else {
+            AppError::Export(format!("Failed to spawn ffmpeg for thumbnails: {}", e))
+        }
+    })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(AppError::Export(format!(
+            "Thumbnail generation failed for '{}': {}",
+            source_path.display(),
+            stderr.trim()
+        )));
+    }
+
+    let meta = tokio::fs::metadata(guard.path()).await?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(AppError::Export(
+            "FFmpeg produced an empty thumbnail strip".to_string(),
+        ));
+    }
+
+    publish_temp_file(&mut guard, cache_path)?;
+    Ok((clamped_count, tile_w, tile_h))
+}
+
+/// Generate (or reuse cached) normalized audio waveform peaks for a video or audio file (`GE6`).
+///
+/// Caller must hold `Controller::conversion_lock_for(cache_path)` so concurrent
+/// callers targeting the same deterministic path are serialized cleanly.
+pub async fn generate_waveform_peaks(
+    source_path: &Path,
+    duration: f64,
+    has_audio: bool,
+    bins: u32,
+    cache_path: &Path,
+) -> AppResult<Vec<f32>> {
+    let bin_count = bins.clamp(MIN_WAVEFORM_BINS, MAX_WAVEFORM_BINS) as usize;
+
+    if let Ok(raw) = tokio::fs::read_to_string(cache_path).await {
+        if let Ok(parsed) = serde_json::from_str::<Vec<f32>>(&raw) {
+            if parsed.len() == bin_count {
+                touch_mtime(cache_path);
+                return Ok(parsed);
+            }
+        }
+    }
+
+    if let Some(parent) = cache_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+
+    let peaks = if !has_audio {
+        vec![0.0_f32; bin_count]
+    } else {
+        let source_str = source_path.to_str().ok_or_else(|| {
+            AppError::Export("Source path contains non-UTF8 characters".to_string())
+        })?;
+
+        let mut cmd = Command::new(crate::util::resolve_binary("ffmpeg"));
+        cmd.args([
+            "-hide_banner",
+            "-nostdin",
+            "-v",
+            "error",
+            "-i",
+            source_str,
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "8000",
+            "-f",
+            "f32le",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+        #[cfg(windows)]
+        cmd.creation_flags(0x08000000);
+
+        let mut child = cmd.spawn().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                ffmpeg_not_found_error("extracting audio waveform")
+            } else {
+                AppError::Export(format!("Failed to spawn ffmpeg for waveform: {}", e))
+            }
+        })?;
+
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| AppError::Export("Failed to capture waveform stdout".to_string()))?;
+        let mut stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| AppError::Export("Failed to capture waveform stderr".to_string()))?;
+
+        let expected_samples = (duration.max(0.05) * 8_000.0).max(bin_count as f64);
+        let mut bins_vec = vec![0.0_f32; bin_count];
+
+        let read_pcm = async {
+            let mut buf = [0u8; 8192];
+            let mut carry = [0u8; 4];
+            let mut carry_len = 0usize;
+            let mut sample_idx: u64 = 0;
+
+            loop {
+                let n = stdout.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                let mut slice = &buf[..n];
+                if carry_len > 0 {
+                    let needed = 4 - carry_len;
+                    if slice.len() < needed {
+                        carry[carry_len..carry_len + slice.len()].copy_from_slice(slice);
+                        carry_len += slice.len();
+                        continue;
+                    }
+                    carry[carry_len..4].copy_from_slice(&slice[..needed]);
+                    let sample = f32::from_le_bytes(carry).abs();
+                    if sample.is_finite() {
+                        let b = (((sample_idx as f64) / expected_samples) * (bin_count as f64))
+                            .floor() as usize;
+                        let idx = b.min(bin_count - 1);
+                        if sample > bins_vec[idx] {
+                            bins_vec[idx] = sample;
+                        }
+                    }
+                    sample_idx += 1;
+                    carry_len = 0;
+                    slice = &slice[needed..];
+                }
+
+                let (chunks, rem) = slice.as_chunks::<4>();
+                for &chunk in chunks {
+                    let sample = f32::from_le_bytes(chunk).abs();
+                    if sample.is_finite() {
+                        let b = (((sample_idx as f64) / expected_samples) * (bin_count as f64))
+                            .floor() as usize;
+                        let idx = b.min(bin_count - 1);
+                        if sample > bins_vec[idx] {
+                            bins_vec[idx] = sample;
+                        }
+                    }
+                    sample_idx += 1;
+                }
+                if !rem.is_empty() {
+                    carry[..rem.len()].copy_from_slice(rem);
+                    carry_len = rem.len();
+                }
+            }
+            Ok::<_, std::io::Error>(())
+        };
+
+        let read_err = async {
+            let mut err_buf = Vec::new();
+            let _ = stderr.read_to_end(&mut err_buf).await;
+            err_buf
+        };
+
+        let (pcm_res, err_bytes) = tokio::join!(read_pcm, read_err);
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| AppError::Export(format!("Failed to wait for waveform ffmpeg: {}", e)))?;
+        pcm_res?;
+
+        if !status.success() {
+            let stderr_text = String::from_utf8_lossy(&err_bytes);
+            return Err(AppError::Export(format!(
+                "Waveform extraction failed for '{}': {}",
+                source_path.display(),
+                stderr_text.trim()
+            )));
+        }
+
+        // Normalize peaks cleanly into [0.0, 1.0].
+        let max_peak = bins_vec.iter().copied().fold(0.0_f32, f32::max);
+        if max_peak > 1e-4 {
+            let inv = 1.0_f32 / max_peak.max(1.0);
+            for p in &mut bins_vec {
+                *p = (*p * inv).clamp(0.0, 1.0);
+            }
+        }
+        bins_vec
+    };
+
+    let json = serde_json::to_string(&peaks)
+        .map_err(|e| AppError::Export(format!("Failed to serialize waveform peaks: {}", e)))?;
+    let tmp_path = unique_sibling_temp_path(cache_path, "peaks.tmp")?;
+    let mut guard = TempFileGuard::write(tmp_path, &json)?;
+    publish_temp_file(&mut guard, cache_path)?;
+
+    Ok(peaks)
+}
+
+/// Transcode a non-web-playable audio file (e.g. FLAC/OGG/Opus) to `.preview.m4a`
+/// in `<clips_dir>/editor_cache/` for cross-platform HTML5 `<audio>` playback (`GE6`).
+pub async fn ensure_audio_preview(
+    source_path: &Path,
+    audio_codec: Option<&str>,
+    cache_path: &Path,
+) -> AppResult<PathBuf> {
+    if can_play_audio_directly(source_path, audio_codec) {
+        return Ok(source_path.to_path_buf());
+    }
+
+    if let Ok(meta) = tokio::fs::metadata(cache_path).await {
+        if meta.is_file() && meta.len() > 0 {
+            touch_mtime(cache_path);
+            return Ok(cache_path.to_path_buf());
+        }
+    }
+
+    if let Some(parent) = cache_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+
+    let source_str = source_path
+        .to_str()
+        .ok_or_else(|| AppError::Export("Audio path contains non-UTF8 characters".to_string()))?;
+
+    let tmp_path = unique_sibling_temp_path(cache_path, "audio.m4a.tmp")?;
+    let tmp_str = tmp_path
+        .to_str()
+        .ok_or_else(|| AppError::Export("Temp audio path contains non-UTF8".to_string()))?
+        .to_string();
+    let mut guard = TempFileGuard::reserve(tmp_path)?;
+
+    let mut cmd = Command::new(crate::util::resolve_binary("ffmpeg"));
+    cmd.args([
+        "-hide_banner",
+        "-nostdin",
+        "-v",
+        "error",
+        "-i",
+        source_str,
+        "-vn",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        "-movflags",
+        "+faststart",
+        "-f",
+        "mp4",
+        "-y",
+        &tmp_str,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+
+    let output = cmd.output().await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ffmpeg_not_found_error("converting audio preview")
+        } else {
+            AppError::Export(format!("Failed to spawn ffmpeg for audio preview: {}", e))
+        }
+    })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(AppError::Export(format!(
+            "Audio preview conversion failed for '{}': {}",
+            source_path.display(),
+            stderr.trim()
+        )));
+    }
+
+    let meta = tokio::fs::metadata(guard.path()).await?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(AppError::Export(
+            "FFmpeg produced an empty audio preview".to_string(),
+        ));
+    }
+
+    publish_temp_file(&mut guard, cache_path)?;
+    Ok(cache_path.to_path_buf())
+}

@@ -339,6 +339,16 @@ fn mime_type_for_path(video_path: &Path) -> &'static str {
         Some("avi") => "video/x-msvideo",
         Some("mov") => "video/quicktime",
         Some("ts") => "video/mp2t",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("m4a") | Some("aac") => "audio/mp4",
+        Some("flac") => "audio/flac",
+        Some("oga") => "audio/ogg",
+        Some("opus") => "audio/opus",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
         _ => "application/octet-stream",
     }
 }

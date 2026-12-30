@@ -30,6 +30,17 @@ pub struct Clip {
     pub created_at: DateTime<Utc>,
 }
 
+/// Persisted v2 editor project row stored in SQLite (`editor_projects`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredEditorProjectRow {
+    pub id: String,
+    pub name: String,
+    pub source_video_path: Option<String>,
+    pub project_json: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 pub struct ClipStore {
     conn: Mutex<Connection>,
 }
@@ -120,6 +131,28 @@ impl ClipStore {
                 [],
             )?;
             tx.pragma_update(None, "user_version", 3i64)?;
+            tx.commit()?;
+        }
+
+        if user_version < 4 {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "CREATE TABLE IF NOT EXISTS editor_projects (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    source_video_path TEXT,
+                    project_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )",
+                [],
+            )?;
+            tx.execute(
+                "CREATE INDEX IF NOT EXISTS idx_editor_projects_source_updated
+                 ON editor_projects(source_video_path, updated_at DESC)",
+                [],
+            )?;
+            tx.pragma_update(None, "user_version", 4i64)?;
             tx.commit()?;
         }
 
@@ -369,6 +402,172 @@ impl ClipStore {
         Ok(())
     }
 
+    /// List v2 editor projects, optionally filtered by `source_video_path`, newest first (`GE7`).
+    pub fn list_editor_projects(
+        &self,
+        source_video_path: Option<&str>,
+    ) -> AppResult<Vec<StoredEditorProjectRow>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<StoredEditorProjectRow> {
+            Ok(StoredEditorProjectRow {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                source_video_path: row.get(2)?,
+                project_json: row.get(3)?,
+                created_at: row.get(4)?,
+                updated_at: row.get(5)?,
+            })
+        };
+
+        let mut result = Vec::new();
+        if let Some(src) = source_video_path {
+            let mut stmt = conn.prepare(
+                "SELECT id, name, source_video_path, project_json, created_at, updated_at
+                 FROM editor_projects
+                 WHERE source_video_path = ?1
+                 ORDER BY updated_at DESC, id DESC",
+            )?;
+            let rows = stmt.query_map(params![src], map_row)?;
+            for row in rows {
+                result.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, name, source_video_path, project_json, created_at, updated_at
+                 FROM editor_projects
+                 ORDER BY updated_at DESC, id DESC",
+            )?;
+            let rows = stmt.query_map([], map_row)?;
+            for row in rows {
+                result.push(row?);
+            }
+        }
+        Ok(result)
+    }
+
+    /// Fetch a single v2 editor project row by its `id`.
+    pub fn get_editor_project(&self, id: &str) -> AppResult<Option<StoredEditorProjectRow>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, source_video_path, project_json, created_at, updated_at
+             FROM editor_projects
+             WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query(params![id])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(StoredEditorProjectRow {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                source_video_path: row.get(2)?,
+                project_json: row.get(3)?,
+                created_at: row.get(4)?,
+                updated_at: row.get(5)?,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Fetch the most recently updated v2 editor project for `source_video_path` (or global when `None`).
+    pub fn get_latest_editor_project_for_source(
+        &self,
+        source_video_path: Option<&str>,
+    ) -> AppResult<Option<StoredEditorProjectRow>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        if let Some(src) = source_video_path {
+            let mut stmt = conn.prepare(
+                "SELECT id, name, source_video_path, project_json, created_at, updated_at
+                 FROM editor_projects
+                 WHERE source_video_path = ?1
+                 ORDER BY updated_at DESC, id DESC
+                 LIMIT 1",
+            )?;
+            let mut rows = stmt.query(params![src])?;
+            if let Some(row) = rows.next()? {
+                return Ok(Some(StoredEditorProjectRow {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    source_video_path: row.get(2)?,
+                    project_json: row.get(3)?,
+                    created_at: row.get(4)?,
+                    updated_at: row.get(5)?,
+                }));
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, name, source_video_path, project_json, created_at, updated_at
+                 FROM editor_projects
+                 WHERE source_video_path IS NULL
+                 ORDER BY updated_at DESC, id DESC
+                 LIMIT 1",
+            )?;
+            let mut rows = stmt.query([])?;
+            if let Some(row) = rows.next()? {
+                return Ok(Some(StoredEditorProjectRow {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    source_video_path: row.get(2)?,
+                    project_json: row.get(3)?,
+                    created_at: row.get(4)?,
+                    updated_at: row.get(5)?,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Upsert a v2 editor project row, preserving `created_at` on updates, and return `(created_at, updated_at)`.
+    pub fn save_editor_project(
+        &self,
+        id: &str,
+        name: &str,
+        source_video_path: Option<&str>,
+        project_json: &str,
+    ) -> AppResult<(String, String)> {
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO editor_projects (id, name, source_video_path, project_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+             ON CONFLICT(id)
+             DO UPDATE SET
+                name = excluded.name,
+                source_video_path = excluded.source_video_path,
+                project_json = excluded.project_json,
+                updated_at = excluded.updated_at",
+            params![id, name, source_video_path, project_json, now],
+        )?;
+        let created_at: String = conn.query_row(
+            "SELECT created_at FROM editor_projects WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )?;
+        Ok((created_at, now))
+    }
+
+    /// Delete a v2 editor project row by `id`.
+    pub fn delete_editor_project(&self, id: &str) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        conn.execute("DELETE FROM editor_projects WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
     pub fn delete_clip(&self, id: i64) -> AppResult<()> {
         let conn = self
             .conn
@@ -501,7 +700,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
 
         let idx_count: i64 = conn
             .query_row(

@@ -1,0 +1,1003 @@
+import { api } from '$lib/api';
+import {
+  clipEffectiveDuration,
+  computeSplitPoint,
+  computeTimelineLayout,
+  type TimelineLayout,
+} from '$lib/editor/timelineMath';
+import {
+  DEFAULT_COLOR_ADJUSTMENTS,
+  type AudioTrackItem,
+  type AudioWaveformData,
+  type BoundaryTransition,
+  type Clip,
+  type ClipThumbnailStrip,
+  type CustomExportSettings,
+  type EditorOverlayItem,
+  type EditorProject,
+  type EditorProjectSummary,
+  type EditorSelection,
+  type ExportPresetId,
+  type ExportPresetInfo,
+  type FramingMode,
+  type LoadedEditorProject,
+  type NleTimelineItem,
+  type OverlayKind,
+  type PreparedAudioAsset,
+  type PreparedEditorClip,
+  type PreparedImageAsset,
+} from '$lib/types';
+
+const MAX_UNDO_HISTORY = 100;
+
+interface UndoSnapshot {
+  clips: NleTimelineItem[];
+  transitions: BoundaryTransition[];
+  audioClips: AudioTrackItem[];
+  overlays: EditorOverlayItem[];
+  presetId: ExportPresetId;
+  framingMode: FramingMode;
+  customExport: CustomExportSettings | null;
+  customExportEnabled: boolean;
+}
+
+let uidSeq = 0;
+function nextUid(prefix: string): string {
+  uidSeq += 1;
+  return `${prefix}_${uidSeq}_${Date.now()}`;
+}
+
+function cloneSnapshot(snap: UndoSnapshot): UndoSnapshot {
+  return structuredClone(snap);
+}
+
+export function createDefaultTimelineItem(clip: PreparedEditorClip): NleTimelineItem {
+  return {
+    uid: nextUid('clip'),
+    clip,
+    trim_start: 0,
+    trim_end: clip.duration,
+    speed: 1.0,
+    volume: 1.0,
+    muted: false,
+    audio_fade_in: 0,
+    audio_fade_out: 0,
+    rotation: 0,
+    flip_h: false,
+    flip_v: false,
+    crop: null,
+    color: { ...DEFAULT_COLOR_ADJUSTMENTS },
+  };
+}
+
+export function createDefaultOverlay(
+  kind: OverlayKind,
+  startTime: number,
+  maxDuration: number,
+  imageAsset?: PreparedImageAsset
+): EditorOverlayItem {
+  const safeStart = Math.max(0, startTime);
+  const safeEnd = Math.max(safeStart + 0.5, Math.min(Math.max(maxDuration, safeStart + 3), safeStart + 3));
+
+  if (kind === 'image' && imageAsset) {
+    const aspect = imageAsset.width > 0 && imageAsset.height > 0 ? imageAsset.width / imageAsset.height : 1;
+    const width = 0.16;
+    const height = Math.max(0.06, Math.min(0.35, width / aspect));
+    return {
+      id: nextUid('ov'),
+      kind: 'image',
+      start_time: safeStart,
+      end_time: safeEnd,
+      x: 0.8,
+      y: 0.05,
+      width,
+      height,
+      opacity: 0.9,
+      text: '',
+      subtitle: '',
+      font_family: '',
+      font_size: 24,
+      color: '#ffffff',
+      background_color: 'transparent',
+      accent_color: '#ff6b1a',
+      text_align: 'center',
+      home_team: '',
+      away_team: '',
+      home_score: '',
+      away_score: '',
+      period_label: '',
+      image_path: imageAsset.source_path,
+      image_asset: imageAsset,
+    };
+  }
+
+  if (kind === 'lower_third') {
+    return {
+      id: nextUid('ov'),
+      kind: 'lower_third',
+      start_time: safeStart,
+      end_time: safeEnd,
+      x: 0.05,
+      y: 0.78,
+      width: 0.44,
+      height: 0.14,
+      opacity: 1,
+      text: 'BUZZER BEATER',
+      subtitle: '4th Quarter · Game Winner',
+      font_family: '',
+      font_size: 28,
+      color: '#f5efe6',
+      background_color: 'rgba(14, 12, 10, 0.86)',
+      accent_color: '#ff6b1a',
+      text_align: 'left',
+      home_team: '',
+      away_team: '',
+      home_score: '',
+      away_score: '',
+      period_label: '',
+      image_path: null,
+      image_asset: null,
+    };
+  }
+
+  if (kind === 'scoreboard') {
+    return {
+      id: nextUid('ov'),
+      kind: 'scoreboard',
+      start_time: safeStart,
+      end_time: safeEnd,
+      x: 0.04,
+      y: 0.04,
+      width: 0.42,
+      height: 0.09,
+      opacity: 1,
+      text: '',
+      subtitle: '',
+      font_family: '',
+      font_size: 22,
+      color: '#f5efe6',
+      background_color: 'rgba(14, 12, 10, 0.9)',
+      accent_color: '#ff6b1a',
+      text_align: 'center',
+      home_team: 'HOME',
+      away_team: 'AWAY',
+      home_score: '98',
+      away_score: '96',
+      period_label: 'Q4 0:04',
+      image_path: null,
+      image_asset: null,
+    };
+  }
+
+  return {
+    id: nextUid('ov'),
+    kind: 'text',
+    start_time: safeStart,
+    end_time: safeEnd,
+    x: 0.2,
+    y: 0.1,
+    width: 0.6,
+    height: 0.14,
+    opacity: 1,
+    text: 'HIGHLIGHT REEL',
+    subtitle: '',
+    font_family: '',
+    font_size: 44,
+    color: '#ffffff',
+    background_color: 'rgba(0, 0, 0, 0.45)',
+    accent_color: '#ff6b1a',
+    text_align: 'center',
+    home_team: '',
+    away_team: '',
+    home_score: '',
+    away_score: '',
+    period_label: '',
+    image_path: null,
+    image_asset: null,
+  };
+}
+
+/**
+ * Reactive Svelte 5 runes store managing all Pro NLE Core state, Undo/Redo,
+ * media analysis caches, and debounced SQLite v2 project auto-persistence.
+ */
+export class EditorStore {
+  projectId = $state<string>(nextUid('proj'));
+  projectName = $state<string>('Highlight Project');
+  sourceVideoPath = $state<string | null>(null);
+  projects = $state<EditorProjectSummary[]>([]);
+
+  presets = $state<ExportPresetInfo[]>([]);
+  presetId = $state<ExportPresetId>('youtube_1080p');
+  framingMode = $state<FramingMode>('letterbox');
+  customExportEnabled = $state<boolean>(false);
+  customExport = $state<CustomExportSettings>({
+    container: 'mp4',
+    video_codec: 'h264',
+    width: null,
+    height: null,
+    fps: null,
+    crf: null,
+    video_bitrate_kbps: null,
+    loudnorm: false,
+  });
+
+  clips = $state<NleTimelineItem[]>([]);
+  transitions = $state<BoundaryTransition[]>([]);
+  audioClips = $state<AudioTrackItem[]>([]);
+  overlays = $state<EditorOverlayItem[]>([]);
+
+  reelTime = $state<number>(0);
+  isPlaying = $state<boolean>(false);
+  shuttleRate = $state<number>(1);
+  zoom = $state<number>(1);
+  snapEnabled = $state<boolean>(true);
+  selection = $state<EditorSelection>(null);
+
+  thumbnails = $state<Record<string, ClipThumbnailStrip>>({});
+  waveforms = $state<Record<string, AudioWaveformData>>({});
+
+  undoStack = $state<UndoSnapshot[]>([]);
+  redoStack = $state<UndoSnapshot[]>([]);
+
+  private transactionBase: UndoSnapshot | null = null;
+  private saveReady = false;
+  private saveTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingProject: EditorProject | null = null;
+  private latestProject: EditorProject | null = null;
+  private saveChain: Promise<void> = Promise.resolve();
+  private inFlightThumbs = new Set<string>();
+  private inFlightWaves = new Set<string>();
+
+  readonly layout: TimelineLayout = $derived(
+    computeTimelineLayout(this.clips, this.transitions)
+  );
+
+  readonly totalDuration = $derived(this.layout.totalDuration);
+
+  readonly activePreset = $derived(
+    this.presets.find((p) => p.id === this.presetId) ?? null
+  );
+
+  readonly hasMissingAssets = $derived(
+    this.clips.some((c) => c.clip.missing) ||
+      this.audioClips.some((a) => a.audio.missing) ||
+      this.overlays.some((o) => o.kind === 'image' && Boolean(o.image_asset?.missing))
+  );
+
+  readonly canUndo = $derived(this.undoStack.length > 0);
+  readonly canRedo = $derived(this.redoStack.length > 0);
+
+  readonly selectedClip = $derived.by(() => {
+    const sel = this.selection;
+    return sel?.kind === 'clip' ? this.clips.find((c) => c.uid === sel.uid) ?? null : null;
+  });
+
+  readonly selectedAudio = $derived.by(() => {
+    const sel = this.selection;
+    return sel?.kind === 'audio' ? this.audioClips.find((a) => a.uid === sel.uid) ?? null : null;
+  });
+
+  readonly selectedOverlay = $derived.by(() => {
+    const sel = this.selection;
+    return sel?.kind === 'overlay' ? this.overlays.find((o) => o.id === sel.id) ?? null : null;
+  });
+
+  readonly selectedTransitionIndex = $derived(
+    this.selection?.kind === 'transition' &&
+      this.selection.index >= 0 &&
+      this.selection.index < Math.max(0, this.clips.length - 1)
+      ? this.selection.index
+      : -1
+  );
+
+  readonly canSplitAtPlayhead = $derived.by(() => {
+    const target =
+      this.selectedClip ??
+      (() => {
+        const seg = this.layout.segments.find(
+          (s) => !s.missing && this.reelTime > s.startTime && this.reelTime < s.endTime
+        );
+        return seg ? this.clips[seg.index] ?? null : null;
+      })();
+    if (!target) return false;
+    return computeSplitPoint(this.layout, target, this.reelTime) !== null;
+  });
+
+  private captureSnapshot(): UndoSnapshot {
+    return cloneSnapshot({
+      clips: $state.snapshot(this.clips),
+      transitions: $state.snapshot(this.transitions),
+      audioClips: $state.snapshot(this.audioClips),
+      overlays: $state.snapshot(this.overlays),
+      presetId: this.presetId,
+      framingMode: this.framingMode,
+      customExport: this.customExportEnabled ? $state.snapshot(this.customExport) : null,
+      customExportEnabled: this.customExportEnabled,
+    });
+  }
+
+  private restoreSnapshot(snap: UndoSnapshot) {
+    const copy = cloneSnapshot(snap);
+    this.clips = copy.clips;
+    this.transitions = copy.transitions;
+    this.audioClips = copy.audioClips;
+    this.overlays = copy.overlays;
+    this.presetId = copy.presetId;
+    this.framingMode = copy.framingMode;
+    this.customExportEnabled = copy.customExportEnabled;
+    if (copy.customExport) {
+      this.customExport = copy.customExport;
+    }
+    this.syncTransitionLength();
+    this.clampPlayhead();
+    this.scheduleSave();
+  }
+
+  private pushUndo(base?: UndoSnapshot) {
+    const snapshot = base ?? this.captureSnapshot();
+    const next = [...this.undoStack, snapshot];
+    this.undoStack = next.length > MAX_UNDO_HISTORY ? next.slice(next.length - MAX_UNDO_HISTORY) : next;
+    this.redoStack = [];
+  }
+
+  /** Begin a coalesced continuous-edit transaction (drag or slider) (`GE8`). */
+  beginTransaction() {
+    if (!this.transactionBase) {
+      this.transactionBase = this.captureSnapshot();
+    }
+  }
+
+  /** Commit a coalesced continuous-edit transaction as a single undo step (`GE8`). */
+  commitTransaction() {
+    if (this.transactionBase) {
+      this.pushUndo(this.transactionBase);
+      this.transactionBase = null;
+      this.scheduleSave();
+    }
+  }
+
+  undo() {
+    if (this.undoStack.length === 0) return;
+    this.transactionBase = null;
+    const current = this.captureSnapshot();
+    const prev = this.undoStack[this.undoStack.length - 1];
+    this.undoStack = this.undoStack.slice(0, -1);
+    this.redoStack = [...this.redoStack, current];
+    this.restoreSnapshot(prev);
+  }
+
+  redo() {
+    if (this.redoStack.length === 0) return;
+    this.transactionBase = null;
+    const current = this.captureSnapshot();
+    const next = this.redoStack[this.redoStack.length - 1];
+    this.redoStack = this.redoStack.slice(0, -1);
+    this.undoStack = [...this.undoStack, current];
+    this.restoreSnapshot(next);
+  }
+
+  private syncTransitionLength() {
+    const needed = Math.max(0, this.clips.length - 1);
+    if (this.transitions.length === needed) return;
+    if (this.transitions.length > needed) {
+      this.transitions = this.transitions.slice(0, needed);
+    } else {
+      const next = [...this.transitions];
+      while (next.length < needed) {
+        next.push({ kind: 'cut', duration: 0 });
+      }
+      this.transitions = next;
+    }
+  }
+
+  private clampPlayhead() {
+    const maxDur = this.layout.totalDuration;
+    if (this.reelTime > maxDur) {
+      this.reelTime = maxDur;
+    } else if (this.reelTime < 0) {
+      this.reelTime = 0;
+    }
+  }
+
+  private buildProjectPayload(): EditorProject {
+    return {
+      id: this.projectId,
+      name: this.projectName.trim() || 'Highlight Project',
+      source_video_path: this.sourceVideoPath,
+      schema_version: 2,
+      clips: this.clips.map((item) => ({
+        id: item.uid,
+        clip_id: item.clip.clip_id,
+        source_path: item.clip.source_path,
+        trim_start: item.trim_start,
+        trim_end: item.trim_end,
+        speed: item.speed,
+        volume: item.volume,
+        muted: item.muted,
+        audio_fade_in: item.audio_fade_in,
+        audio_fade_out: item.audio_fade_out,
+        rotation: item.rotation,
+        flip_h: item.flip_h,
+        flip_v: item.flip_v,
+        crop: item.crop ? { ...item.crop } : null,
+        color: { ...item.color },
+      })),
+      transitions: this.transitions.map((t) => ({ ...t })),
+      audio_clips: this.audioClips.map((a) => ({
+        id: a.uid,
+        source_path: a.audio.source_path,
+        track_index: a.track_index,
+        timeline_offset: a.timeline_offset,
+        trim_start: a.trim_start,
+        trim_end: a.trim_end,
+        volume: a.volume,
+        muted: a.muted,
+        fade_in: a.fade_in,
+        fade_out: a.fade_out,
+        duck_under_video: a.duck_under_video,
+      })),
+      overlays: this.overlays.map(({ image_asset: _asset, ...rest }) => ({ ...rest })),
+      preset_id: this.presetId,
+      framing_mode: this.framingMode,
+      custom_export: this.customExportEnabled ? { ...this.customExport } : null,
+    };
+  }
+
+  scheduleSave() {
+    if (!this.saveReady) return;
+    this.pendingProject = this.buildProjectPayload();
+    this.latestProject = this.pendingProject;
+    if (this.saveTimer) clearTimeout(this.saveTimer);
+    this.saveTimer = setTimeout(() => {
+      this.flushSave().catch((err) => {
+        console.error('Failed to auto-save editor project:', err);
+      });
+    }, 350);
+  }
+
+  flushSave(): Promise<void> {
+    if (this.saveTimer) clearTimeout(this.saveTimer);
+    this.saveTimer = null;
+    const payload = this.pendingProject;
+    if (payload) {
+      this.pendingProject = null;
+      this.saveChain = this.saveChain
+        .catch(() => {})
+        .then(async () => {
+          try {
+            const summary = await api.saveEditorProject(payload);
+            this.upsertSummary(summary);
+          } catch (err) {
+            if (this.latestProject === payload) this.pendingProject = payload;
+            throw err;
+          }
+        });
+    }
+    return this.saveChain;
+  }
+
+  private upsertSummary(summary: EditorProjectSummary) {
+    const others = this.projects.filter((p) => p.id !== summary.id);
+    this.projects = [summary, ...others];
+  }
+
+  async initialize(
+    sourceVideoPath: string,
+    currentVideoClips: Clip[],
+    isCancelled: () => boolean
+  ) {
+    this.saveReady = false;
+    this.sourceVideoPath = sourceVideoPath?.trim() ? sourceVideoPath : null;
+
+    const loadedPresets = await api.getExportPresets();
+    if (isCancelled()) return;
+    this.presets = loadedPresets;
+
+    const loadedProject = await api.loadEditorProject(null, this.sourceVideoPath);
+    if (isCancelled()) return;
+
+    if (loadedProject) {
+      this.applyLoadedProject(loadedProject);
+    } else {
+      const stem =
+        this.sourceVideoPath?.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, '') || 'Highlight';
+      this.projectId = nextUid('proj');
+      this.projectName = `${stem} Reel`;
+      this.presetId = 'youtube_1080p';
+      this.framingMode = 'letterbox';
+      this.customExportEnabled = false;
+      this.audioClips = [];
+      this.overlays = [];
+
+      const chronological = [...currentVideoClips].reverse();
+      const preparedItems: NleTimelineItem[] = [];
+      for (const clip of chronological) {
+        try {
+          const prepared = await api.prepareEditorClip(clip.id, null);
+          if (isCancelled()) return;
+          preparedItems.push(createDefaultTimelineItem(prepared));
+        } catch (err) {
+          if (isCancelled()) return;
+          console.warn('Skipping unavailable clip during editor init:', clip.clip_path, err);
+        }
+      }
+      this.clips = preparedItems;
+      this.transitions = Array.from({ length: Math.max(0, preparedItems.length - 1) }, () => ({
+        kind: 'cut',
+        duration: 0,
+      }));
+      this.selection = preparedItems.length > 0 ? { kind: 'clip', uid: preparedItems[0].uid } : null;
+    }
+
+    this.projects = await api.listEditorProjects(null);
+    if (isCancelled()) return;
+
+    this.undoStack = [];
+    this.redoStack = [];
+    this.reelTime = 0;
+    this.saveReady = true;
+    this.scheduleSave();
+    this.fetchMissingMediaAnalysis();
+  }
+
+  private applyLoadedProject(loaded: LoadedEditorProject) {
+    this.projectId = loaded.id;
+    this.projectName = loaded.name;
+    this.sourceVideoPath = loaded.source_video_path;
+    this.presetId = loaded.preset_id;
+    this.framingMode = loaded.framing_mode;
+    if (loaded.custom_export) {
+      this.customExportEnabled = true;
+      this.customExport = { ...loaded.custom_export };
+    } else {
+      this.customExportEnabled = false;
+      this.customExport = {
+        container: 'mp4',
+        video_codec: 'h264',
+        width: null,
+        height: null,
+        fps: null,
+        crf: null,
+        video_bitrate_kbps: null,
+        loudnorm: false,
+      };
+    }
+
+    this.clips = loaded.clips.map((c) => ({
+      uid: c.id || nextUid('clip'),
+      clip: c.clip,
+      trim_start: c.trim_start,
+      trim_end: c.trim_end,
+      speed: c.speed,
+      volume: c.volume,
+      muted: c.muted,
+      audio_fade_in: c.audio_fade_in,
+      audio_fade_out: c.audio_fade_out,
+      rotation: c.rotation,
+      flip_h: c.flip_h,
+      flip_v: c.flip_v,
+      crop: c.crop ? { ...c.crop } : null,
+      color: { ...DEFAULT_COLOR_ADJUSTMENTS, ...c.color },
+    }));
+
+    this.transitions = loaded.transitions.map((t) => ({ ...t }));
+    this.syncTransitionLength();
+
+    this.audioClips = loaded.audio_clips.map((a) => ({
+      uid: a.id || nextUid('aud'),
+      audio: a.audio,
+      track_index: a.track_index === 1 ? 1 : 0,
+      timeline_offset: a.timeline_offset,
+      trim_start: a.trim_start,
+      trim_end: a.trim_end,
+      volume: a.volume,
+      muted: a.muted,
+      fade_in: a.fade_in,
+      fade_out: a.fade_out,
+      duck_under_video: a.duck_under_video,
+    }));
+
+    this.overlays = loaded.overlays.map((entry) => ({
+      ...entry.item,
+      image_asset: entry.image_asset ?? null,
+    }));
+
+    this.selection = this.clips.length > 0 ? { kind: 'clip', uid: this.clips[0].uid } : null;
+    this.reelTime = 0;
+    this.undoStack = [];
+    this.redoStack = [];
+    this.fetchMissingMediaAnalysis();
+  }
+
+  fetchMissingMediaAnalysis() {
+    for (const item of this.clips) {
+      if (item.clip.missing) continue;
+      const id = item.clip.asset_id;
+      if (!this.thumbnails[id] && !this.inFlightThumbs.has(id)) {
+        this.inFlightThumbs.add(id);
+        api
+          .getClipThumbnails(id, 8)
+          .then((strip) => {
+            this.thumbnails = { ...this.thumbnails, [id]: strip };
+          })
+          .catch((err) => {
+            console.warn('Thumbnail strip failed for', id, err);
+          })
+          .finally(() => {
+            this.inFlightThumbs.delete(id);
+          });
+      }
+      if (!this.waveforms[id] && !this.inFlightWaves.has(id)) {
+        this.inFlightWaves.add(id);
+        api
+          .getAudioWaveform(id, 120)
+          .then((wave) => {
+            this.waveforms = { ...this.waveforms, [id]: wave };
+          })
+          .catch((err) => {
+            console.warn('Waveform failed for', id, err);
+          })
+          .finally(() => {
+            this.inFlightWaves.delete(id);
+          });
+      }
+    }
+
+    for (const a of this.audioClips) {
+      if (a.audio.missing) continue;
+      const id = a.audio.asset_id;
+      if (!this.waveforms[id] && !this.inFlightWaves.has(id)) {
+        this.inFlightWaves.add(id);
+        api
+          .getAudioWaveform(id, 160)
+          .then((wave) => {
+            this.waveforms = { ...this.waveforms, [id]: wave };
+          })
+          .catch((err) => {
+            console.warn('Audio waveform failed for', id, err);
+          })
+          .finally(() => {
+            this.inFlightWaves.delete(id);
+          });
+      }
+    }
+  }
+
+  // --- Video Clip Mutations ---
+
+  addClip(clip: PreparedEditorClip) {
+    this.pushUndo();
+    const item = createDefaultTimelineItem(clip);
+    this.clips = [...this.clips, item];
+    this.syncTransitionLength();
+    this.selection = { kind: 'clip', uid: item.uid };
+    this.scheduleSave();
+    this.fetchMissingMediaAnalysis();
+  }
+
+  moveClip(fromIndex: number, toIndex: number) {
+    if (toIndex < 0 || toIndex >= this.clips.length || fromIndex === toIndex) return;
+    this.pushUndo();
+    const next = [...this.clips];
+    const [moved] = next.splice(fromIndex, 1);
+    next.splice(toIndex, 0, moved);
+    this.clips = next;
+    this.syncTransitionLength();
+    this.scheduleSave();
+  }
+
+  removeClip(uid: string) {
+    const idx = this.clips.findIndex((c) => c.uid === uid);
+    if (idx === -1) return;
+    this.pushUndo();
+    this.clips = this.clips.filter((c) => c.uid !== uid);
+    const nextTrans = [...this.transitions];
+    if (nextTrans.length > 0) {
+      nextTrans.splice(Math.min(idx, nextTrans.length - 1), 1);
+    }
+    this.transitions = nextTrans;
+    this.syncTransitionLength();
+    if (this.selection?.kind === 'clip' && this.selection.uid === uid) {
+      const fallback = this.clips[Math.min(idx, this.clips.length - 1)];
+      this.selection = fallback ? { kind: 'clip', uid: fallback.uid } : null;
+    }
+    this.clampPlayhead();
+    this.scheduleSave();
+  }
+
+  duplicateClip(uid: string) {
+    const idx = this.clips.findIndex((c) => c.uid === uid);
+    if (idx === -1) return;
+    this.pushUndo();
+    const copy: NleTimelineItem = {
+      ...structuredClone($state.snapshot(this.clips[idx])),
+      uid: nextUid('clip'),
+    };
+    const next = [...this.clips];
+    next.splice(idx + 1, 0, copy);
+    this.clips = next;
+    const nextTrans = [...this.transitions];
+    nextTrans.splice(idx, 0, { kind: 'cut', duration: 0 });
+    this.transitions = nextTrans;
+    this.syncTransitionLength();
+    this.selection = { kind: 'clip', uid: copy.uid };
+    this.scheduleSave();
+  }
+
+  splitAtPlayhead(): boolean {
+    const target =
+      this.selectedClip ??
+      (() => {
+        const seg = this.layout.segments.find(
+          (s) => !s.missing && this.reelTime > s.startTime && this.reelTime < s.endTime
+        );
+        return seg ? this.clips[seg.index] ?? null : null;
+      })();
+    if (!target) return false;
+
+    const splitSourceTime = computeSplitPoint(this.layout, target, this.reelTime);
+    if (splitSourceTime === null) return false;
+
+    const idx = this.clips.findIndex((c) => c.uid === target.uid);
+    if (idx === -1) return false;
+
+    this.pushUndo();
+    const left: NleTimelineItem = {
+      ...structuredClone($state.snapshot(target)),
+      trim_end: splitSourceTime,
+      audio_fade_out: 0,
+    };
+    const right: NleTimelineItem = {
+      ...structuredClone($state.snapshot(target)),
+      uid: nextUid('clip'),
+      trim_start: splitSourceTime,
+      audio_fade_in: 0,
+    };
+
+    const next = [...this.clips];
+    next.splice(idx, 1, left, right);
+    this.clips = next;
+
+    const nextTrans = [...this.transitions];
+    nextTrans.splice(idx, 0, { kind: 'cut', duration: 0 });
+    this.transitions = nextTrans;
+    this.syncTransitionLength();
+
+    this.selection = { kind: 'clip', uid: right.uid };
+    this.scheduleSave();
+    return true;
+  }
+
+  updateClip(
+    uid: string,
+    patch: Partial<Omit<NleTimelineItem, 'uid' | 'clip'>>,
+    coalesce = false
+  ) {
+    if (!coalesce) this.pushUndo();
+    this.clips = this.clips.map((c) => (c.uid === uid ? { ...c, ...patch } : c));
+    this.clampPlayhead();
+    if (!coalesce) this.scheduleSave();
+  }
+
+  setTransition(boundaryIndex: number, transition: BoundaryTransition, coalesce = false) {
+    if (boundaryIndex < 0 || boundaryIndex >= this.transitions.length) return;
+    if (!coalesce) this.pushUndo();
+    this.transitions = this.transitions.map((t, i) =>
+      i === boundaryIndex ? { ...transition } : t
+    );
+    this.clampPlayhead();
+    if (!coalesce) this.scheduleSave();
+  }
+
+  // --- Audio Track Mutations (A1/A2) ---
+
+  addAudioClip(audio: PreparedAudioAsset, trackIndex: 0 | 1 = 0) {
+    this.pushUndo();
+    const item: AudioTrackItem = {
+      uid: nextUid('aud'),
+      audio,
+      track_index: trackIndex,
+      timeline_offset: Math.max(0, Math.min(this.reelTime, this.totalDuration)),
+      trim_start: 0,
+      trim_end: audio.duration,
+      volume: 0.75,
+      muted: false,
+      fade_in: 0,
+      fade_out: 0,
+      duck_under_video: trackIndex === 0,
+    };
+    this.audioClips = [...this.audioClips, item];
+    this.selection = { kind: 'audio', uid: item.uid };
+    this.scheduleSave();
+    this.fetchMissingMediaAnalysis();
+  }
+
+  updateAudioClip(
+    uid: string,
+    patch: Partial<Omit<AudioTrackItem, 'uid' | 'audio'>>,
+    coalesce = false
+  ) {
+    if (!coalesce) this.pushUndo();
+    this.audioClips = this.audioClips.map((a) => (a.uid === uid ? { ...a, ...patch } : a));
+    if (!coalesce) this.scheduleSave();
+  }
+
+  removeAudioClip(uid: string) {
+    this.pushUndo();
+    this.audioClips = this.audioClips.filter((a) => a.uid !== uid);
+    if (this.selection?.kind === 'audio' && this.selection.uid === uid) {
+      this.selection = null;
+    }
+    this.scheduleSave();
+  }
+
+  // --- Overlay Mutations (O1) ---
+
+  addOverlay(kind: OverlayKind, imageAsset?: PreparedImageAsset) {
+    this.pushUndo();
+    const ov = createDefaultOverlay(kind, this.reelTime, Math.max(this.totalDuration, 5), imageAsset);
+    this.overlays = [...this.overlays, ov];
+    this.selection = { kind: 'overlay', id: ov.id };
+    this.scheduleSave();
+  }
+
+  updateOverlay(
+    id: string,
+    patch: Partial<Omit<EditorOverlayItem, 'id'>>,
+    coalesce = false
+  ) {
+    if (!coalesce) this.pushUndo();
+    this.overlays = this.overlays.map((o) => (o.id === id ? { ...o, ...patch } : o));
+    if (!coalesce) this.scheduleSave();
+  }
+
+  removeOverlay(id: string) {
+    this.pushUndo();
+    this.overlays = this.overlays.filter((o) => o.id !== id);
+    if (this.selection?.kind === 'overlay' && this.selection.id === id) {
+      this.selection = null;
+    }
+    this.scheduleSave();
+  }
+
+  deleteSelection() {
+    if (!this.selection) return;
+    switch (this.selection.kind) {
+      case 'clip':
+        this.removeClip(this.selection.uid);
+        break;
+      case 'audio':
+        this.removeAudioClip(this.selection.uid);
+        break;
+      case 'overlay':
+        this.removeOverlay(this.selection.id);
+        break;
+      case 'transition':
+        this.setTransition(this.selection.index, { kind: 'cut', duration: 0 });
+        break;
+    }
+  }
+
+  // --- Export Settings Mutations ---
+
+  selectPreset(preset: ExportPresetInfo) {
+    this.pushUndo();
+    this.presetId = preset.id;
+    this.framingMode = preset.default_framing;
+    this.scheduleSave();
+  }
+
+  selectFraming(mode: FramingMode) {
+    this.pushUndo();
+    this.framingMode = mode;
+    this.scheduleSave();
+  }
+
+  setCustomExportEnabled(enabled: boolean) {
+    this.pushUndo();
+    this.customExportEnabled = enabled;
+    this.scheduleSave();
+  }
+
+  updateCustomExport(patch: Partial<CustomExportSettings>) {
+    this.pushUndo();
+    this.customExport = { ...this.customExport, ...patch };
+    this.scheduleSave();
+  }
+
+  // --- Project Management ---
+
+  async refreshProjects() {
+    this.projects = await api.listEditorProjects(null);
+  }
+
+  async switchProject(projectId: string) {
+    await this.flushSave();
+    const loaded = await api.loadEditorProject(projectId, null);
+    if (!loaded) throw new Error('Project not found');
+    this.saveReady = false;
+    this.applyLoadedProject(loaded);
+    this.saveReady = true;
+    await this.refreshProjects();
+  }
+
+  async createNewProject(name: string) {
+    await this.flushSave();
+    this.saveReady = false;
+    this.projectId = nextUid('proj');
+    this.projectName = name.trim() || 'Untitled Project';
+    this.clips = [];
+    this.transitions = [];
+    this.audioClips = [];
+    this.overlays = [];
+    this.presetId = 'youtube_1080p';
+    this.framingMode = 'letterbox';
+    this.customExportEnabled = false;
+    this.selection = null;
+    this.reelTime = 0;
+    this.undoStack = [];
+    this.redoStack = [];
+    this.saveReady = true;
+    this.pendingProject = this.buildProjectPayload();
+    await this.flushSave();
+    await this.refreshProjects();
+  }
+
+  async duplicateCurrentProject(newName: string) {
+    await this.flushSave();
+    const payload = this.buildProjectPayload();
+    payload.id = nextUid('proj');
+    payload.name = newName.trim() || `${this.projectName} Copy`;
+    const summary = await api.saveEditorProject(payload);
+    this.projectId = summary.id;
+    this.projectName = summary.name;
+    await this.refreshProjects();
+  }
+
+  async renameCurrentProject(newName: string) {
+    const trimmed = newName.trim();
+    if (!trimmed) return;
+    this.projectName = trimmed;
+    this.pendingProject = this.buildProjectPayload();
+    await this.flushSave();
+    await this.refreshProjects();
+  }
+
+  async deleteProject(projectId: string) {
+    await api.deleteEditorProject(projectId);
+    await this.refreshProjects();
+    if (projectId === this.projectId) {
+      if (this.projects.length > 0) {
+        await this.switchProject(this.projects[0].id);
+      } else {
+        await this.createNewProject('Highlight Project');
+      }
+    }
+  }
+
+  getEstimatedExportDimensions(): { width: number; height: number } {
+    if (this.customExportEnabled && this.customExport.width && this.customExport.height) {
+      return { width: this.customExport.width, height: this.customExport.height };
+    }
+    const preset = this.activePreset;
+    if (preset?.width && preset?.height) {
+      return { width: preset.width, height: preset.height };
+    }
+    const first = this.clips.find((c) => !c.clip.missing);
+    if (first && first.clip.width > 0 && first.clip.height > 0) {
+      const rot = ((first.rotation % 360) + 360) % 360;
+      const w = rot === 90 || rot === 270 ? first.clip.height : first.clip.width;
+      const h = rot === 90 || rot === 270 ? first.clip.width : first.clip.height;
+      return {
+        width: w % 2 === 0 ? w : w + 1,
+        height: h % 2 === 0 ? h : h + 1,
+      };
+    }
+    return { width: 1920, height: 1080 };
+  }
+
+  getClipDuration(item: NleTimelineItem): number {
+    return clipEffectiveDuration(item);
+  }
+}

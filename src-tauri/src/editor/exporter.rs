@@ -1,0 +1,1995 @@
+use std::collections::VecDeque;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+
+use crate::editor::filter_graph::{
+    build_filter_complex, build_nle_filter_complex, NleFilterGraphPlan, StagedOverlayInput,
+};
+use crate::editor::model::{
+    can_use_nle_stream_copy_fast_path, can_use_stream_copy_fast_path, preset_info, AudioProbeInfo,
+    BoundaryTransition, CustomExportSettings, ExportContainer, ExportControl, ExportPresetId,
+    ExportResult, ExportStatus, ExportVideoCodec, FilterGraphPlan, FramingMode, ImageProbeInfo,
+    MediaProbeInfo, ResolvedAudioClip, ResolvedExportOverlay, ResolvedNleClip,
+    ResolvedTimelineClip, MAX_OVERLAYS, MAX_OVERLAY_PNG_BYTES,
+};
+use crate::error::{ffmpeg_not_found_error, AppError, AppResult};
+
+/// Maximum number of stderr bytes retained from FFmpeg for error reporting.
+const MAX_STDERR_CAPTURE_BYTES: usize = 64 * 1024;
+
+/// Standard 8-byte PNG magic header (`GE5`).
+const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+/// Pure-Rust standard base64 decoder with strict PNG magic + size-cap enforcement (`GE5`).
+pub fn decode_overlay_png_base64(raw: &str) -> AppResult<Vec<u8>> {
+    let trimmed = raw.trim();
+    let payload = trimmed
+        .strip_prefix("data:image/png;base64,")
+        .or_else(|| trimmed.strip_prefix("data:image/png;BASE64,"))
+        .unwrap_or(trimmed);
+
+    // Strip ASCII whitespace while checking encoded length upper bound first.
+    let mut clean = Vec::with_capacity(payload.len().min((MAX_OVERLAY_PNG_BYTES / 3) * 4 + 8));
+    for &b in payload.as_bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        clean.push(b);
+        if (clean.len() / 4) * 3 > MAX_OVERLAY_PNG_BYTES + 3 {
+            return Err(AppError::Validation(format!(
+                "Overlay PNG exceeds maximum allowed size ({} bytes)",
+                MAX_OVERLAY_PNG_BYTES
+            )));
+        }
+    }
+
+    if clean.is_empty() || !clean.len().is_multiple_of(4) {
+        return Err(AppError::Validation(
+            "Invalid base64 encoding for overlay PNG".to_string(),
+        ));
+    }
+
+    let decode_char = |c: u8| -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for (chunk_idx, chunk) in clean.as_chunks::<4>().0.iter().enumerate() {
+        let is_last = (chunk_idx + 1) * 4 == clean.len();
+        let a = decode_char(chunk[0]).ok_or_else(|| {
+            AppError::Validation("Invalid base64 character in overlay PNG".to_string())
+        })?;
+        let b = decode_char(chunk[1]).ok_or_else(|| {
+            AppError::Validation("Invalid base64 character in overlay PNG".to_string())
+        })?;
+
+        let c_pad = chunk[2] == b'=';
+        let d_pad = chunk[3] == b'=';
+        if (c_pad || d_pad) && !is_last {
+            return Err(AppError::Validation(
+                "Unexpected base64 padding in overlay PNG".to_string(),
+            ));
+        }
+        if c_pad && !d_pad {
+            return Err(AppError::Validation(
+                "Malformed base64 padding in overlay PNG".to_string(),
+            ));
+        }
+
+        out.push((a << 2) | (b >> 4));
+        if !c_pad {
+            let c = decode_char(chunk[2]).ok_or_else(|| {
+                AppError::Validation("Invalid base64 character in overlay PNG".to_string())
+            })?;
+            out.push((b << 4) | (c >> 2));
+            if !d_pad {
+                let d = decode_char(chunk[3]).ok_or_else(|| {
+                    AppError::Validation("Invalid base64 character in overlay PNG".to_string())
+                })?;
+                out.push((c << 6) | d);
+            }
+        }
+
+        if out.len() > MAX_OVERLAY_PNG_BYTES {
+            return Err(AppError::Validation(format!(
+                "Overlay PNG exceeds maximum allowed size ({} bytes)",
+                MAX_OVERLAY_PNG_BYTES
+            )));
+        }
+    }
+
+    if out.len() < PNG_MAGIC.len() || &out[..PNG_MAGIC.len()] != PNG_MAGIC {
+        return Err(AppError::Validation(
+            "Overlay payload is not a valid PNG image".to_string(),
+        ));
+    }
+
+    Ok(out)
+}
+
+/// RAII guard that removes a temporary export/script/concat/overlay file unless disarmed.
+pub(crate) struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    #[cfg(test)]
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    pub(crate) fn write(path: PathBuf, contents: &str) -> AppResult<Self> {
+        Self::write_bytes(path, contents.as_bytes())
+    }
+
+    pub(crate) fn write_bytes(path: PathBuf, bytes: &[u8]) -> AppResult<Self> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        let guard = Self { path: Some(path) };
+        let result = file.write_all(bytes);
+        drop(file);
+        result?;
+        Ok(guard)
+    }
+
+    pub(crate) fn reserve(path: PathBuf) -> AppResult<Self> {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        Ok(Self { path: Some(path) })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        self.path.as_deref().expect("TempFileGuard still armed")
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(ref path) = self.path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Generate a unique sibling temp file path in the parent directory of `base_path`.
+pub(crate) fn unique_sibling_temp_path(base_path: &Path, suffix: &str) -> AppResult<PathBuf> {
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let parent = base_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| AppError::Export("Output path has no parent directory".to_string()))?;
+    Ok(parent.join(format!(".buzzercut.{pid}.{seq}.{suffix}")))
+}
+
+/// Escape a path for FFmpeg's concat demuxer `file '...'` syntax.
+pub(crate) fn escape_concat_path(path: &Path) -> AppResult<String> {
+    let abs_path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| AppError::Export(format!("Failed to resolve working directory: {}", e)))?
+            .join(path)
+    };
+    let s = abs_path
+        .to_str()
+        .ok_or_else(|| AppError::Export("Input path contains non-UTF8 characters".to_string()))?;
+    if s.contains(['\r', '\n']) {
+        return Err(AppError::Export(
+            "Input path cannot be represented in a concat list".to_string(),
+        ));
+    }
+    Ok(s.replace('\'', "'\\''"))
+}
+
+/// Parse an ffprobe sample aspect ratio string (e.g. `"32:27"`, `"4:3"`).
+fn parse_ffprobe_sar(sar: &str) -> Option<(u32, u32)> {
+    let trimmed = sar.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("N/A") {
+        return None;
+    }
+    let (num_s, den_s) = trimmed
+        .split_once(':')
+        .or_else(|| trimmed.split_once('/'))?;
+    let num: u32 = num_s.trim().parse().ok()?;
+    let den: u32 = den_s.trim().parse().ok()?;
+    if num == 0 || den == 0 {
+        return None;
+    }
+    Some((num, den))
+}
+
+/// Parse an FFmpeg/Matroska `DURATION` tag (`HH:MM:SS[.fff]` or decimal seconds).
+pub(crate) fn parse_ffmpeg_duration_tag(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains(':') {
+        let mut parts = trimmed.split(':');
+        let h_s = parts.next()?.trim();
+        let m_s = parts.next()?.trim();
+        let s_s = parts.next()?.trim();
+        if parts.next().is_some()
+            || h_s.starts_with('-')
+            || m_s.starts_with('-')
+            || s_s.starts_with('-')
+        {
+            return None;
+        }
+        let h: f64 = h_s.parse().ok()?;
+        let m: f64 = m_s.parse().ok()?;
+        let s: f64 = s_s.parse().ok()?;
+        if !h.is_finite() || !m.is_finite() || !s.is_finite() || h < 0.0 || m < 0.0 || s < 0.0 {
+            return None;
+        }
+        let total = h * 3600.0 + m * 60.0 + s;
+        if total.is_finite() && total > 0.0 {
+            Some(total)
+        } else {
+            None
+        }
+    } else {
+        let val: f64 = trimmed.parse().ok()?;
+        if val.is_finite() && val > 0.0 {
+            Some(val)
+        } else {
+            None
+        }
+    }
+}
+
+/// Extract per-stream duration from `stream.duration` or MKV/WebM `stream.tags.DURATION*`.
+pub(crate) fn parse_stream_duration(stream: &serde_json::Value) -> Option<f64> {
+    if let Some(d) = stream
+        .get("duration")
+        .and_then(|x| x.as_str())
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|d| d.is_finite() && *d > 0.0)
+    {
+        return Some(d);
+    }
+
+    let tags = stream.get("tags")?.as_object()?;
+    if let Some(d) = tags
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("DURATION"))
+        .find_map(|(_, v)| v.as_str().and_then(parse_ffmpeg_duration_tag))
+    {
+        return Some(d);
+    }
+
+    let mut prefixed: Vec<(&str, &str)> = tags
+        .iter()
+        .filter_map(|(k, v)| {
+            if k.get(..9)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("duration-"))
+            {
+                v.as_str().map(|val| (k.as_str(), val))
+            } else {
+                None
+            }
+        })
+        .collect();
+    prefixed.sort_by_key(|(k, _)| *k);
+    prefixed
+        .into_iter()
+        .find_map(|(_, val)| parse_ffmpeg_duration_tag(val))
+}
+
+fn has_edit_list_preroll_packets(root: &serde_json::Value, has_b_frames: i64, fps: f64) -> bool {
+    let Some(packets) = root.get("packets").and_then(|p| p.as_array()) else {
+        return false;
+    };
+
+    let max_video_bframe_reorder = if has_b_frames > 0 {
+        (has_b_frames as f64) / fps.max(1.0) + 0.01
+    } else {
+        0.001
+    };
+
+    let mut audio_packets_seen = 0usize;
+
+    for packet in packets {
+        let codec_type = packet
+            .get("codec_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let flags = packet
+            .get("flags")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let is_discard = flags.contains('D');
+        let pts_time = packet
+            .get("pts_time")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|t| t.is_finite());
+        let dts_time = packet
+            .get("dts_time")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|t| t.is_finite());
+
+        if codec_type == "video" {
+            if is_discard
+                || pts_time.is_some_and(|pts| pts < -0.001)
+                || dts_time.is_some_and(|dts| dts < -max_video_bframe_reorder)
+            {
+                return true;
+            }
+        } else if codec_type == "audio" {
+            let idx = audio_packets_seen;
+            audio_packets_seen += 1;
+
+            let is_negative = pts_time.is_some_and(|pts| pts < -0.001)
+                || dts_time.is_some_and(|dts| dts < -0.001);
+            if is_discard || is_negative {
+                let has_skip_samples = packet
+                    .get("side_data_list")
+                    .and_then(|list| list.as_array())
+                    .is_some_and(|arr| {
+                        arr.iter().any(|entry| {
+                            entry
+                                .get("side_data_type")
+                                .and_then(|t| t.as_str())
+                                .is_some_and(|t| t.eq_ignore_ascii_case("Skip Samples"))
+                        })
+                    });
+                let within_priming_window = pts_time.is_none_or(|pts| pts >= -0.05)
+                    && dts_time.is_none_or(|dts| dts >= -0.05);
+
+                if !(idx == 0 && has_skip_samples && within_priming_window) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+/// Parse an ffprobe rational or decimal frame-rate string (e.g. `"30000/1001"`, `"60/1"`).
+pub(crate) fn parse_ffprobe_rate(rate: &str) -> Option<f64> {
+    let trimmed = rate.trim();
+    if trimmed.is_empty() || trimmed == "0/0" {
+        return None;
+    }
+    if let Some((num_s, den_s)) = trimmed.split_once('/') {
+        let num: f64 = num_s.trim().parse().ok()?;
+        let den: f64 = den_s.trim().parse().ok()?;
+        if !num.is_finite() || !den.is_finite() || den <= 0.0 || num <= 0.0 {
+            return None;
+        }
+        let val = num / den;
+        if val.is_finite() && val > 0.0 {
+            Some(val)
+        } else {
+            None
+        }
+    } else {
+        let val: f64 = trimmed.parse().ok()?;
+        if val.is_finite() && val > 0.0 {
+            Some(val)
+        } else {
+            None
+        }
+    }
+}
+
+/// Parse `ffprobe -print_format json -show_format -show_streams` output into `MediaProbeInfo`.
+pub(crate) fn parse_media_probe_json(json_str: &str) -> AppResult<MediaProbeInfo> {
+    let root: serde_json::Value = serde_json::from_str(json_str)
+        .map_err(|e| AppError::Export(format!("Failed to parse ffprobe JSON: {}", e)))?;
+
+    let format_duration = root
+        .get("format")
+        .and_then(|f| f.get("duration"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|d| d.is_finite() && *d > 0.0);
+
+    let streams = root
+        .get("streams")
+        .and_then(|s| s.as_array())
+        .ok_or_else(|| AppError::Export("ffprobe output missing streams array".to_string()))?;
+
+    let mut video_stream: Option<&serde_json::Value> = None;
+    let mut audio_stream: Option<&serde_json::Value> = None;
+    let mut audio_codec: Option<String> = None;
+
+    for stream in streams {
+        let codec_type = stream
+            .get("codec_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+
+        if codec_type == "video" && video_stream.is_none() {
+            let is_attached_pic = stream
+                .get("disposition")
+                .and_then(|d| d.get("attached_pic"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+                == 1;
+            if !is_attached_pic {
+                video_stream = Some(stream);
+            }
+        } else if codec_type == "audio" && audio_stream.is_none() {
+            audio_stream = Some(stream);
+            audio_codec = stream
+                .get("codec_name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_ascii_lowercase());
+        }
+    }
+
+    let v = video_stream
+        .ok_or_else(|| AppError::Export("Media file contains no video stream".to_string()))?;
+
+    let mut width = v
+        .get("width")
+        .and_then(|x| x.as_u64())
+        .and_then(|x| u32::try_from(x).ok())
+        .unwrap_or(0);
+    let mut height = v
+        .get("height")
+        .and_then(|x| x.as_u64())
+        .and_then(|x| u32::try_from(x).ok())
+        .unwrap_or(0);
+
+    let tag_rotation = v
+        .get("tags")
+        .and_then(|t| t.get("rotate"))
+        .and_then(|r| r.as_str())
+        .and_then(|s| s.parse::<i32>().ok());
+    let side_data_rotation = v
+        .get("side_data_list")
+        .and_then(|list| list.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .find_map(|entry| entry.get("rotation").and_then(|r| r.as_i64()))
+        })
+        .map(|r| r as i32);
+    let has_display_matrix = v
+        .get("side_data_list")
+        .and_then(|list| list.as_array())
+        .is_some_and(|arr| {
+            arr.iter().any(|entry| {
+                entry
+                    .get("side_data_type")
+                    .and_then(|t| t.as_str())
+                    .is_some_and(|t| t.eq_ignore_ascii_case("Display Matrix"))
+                    || entry.get("displaymatrix").is_some()
+            })
+        });
+
+    let mut sample_aspect_ratio = v
+        .get("sample_aspect_ratio")
+        .and_then(|x| x.as_str())
+        .and_then(parse_ffprobe_sar);
+
+    let rotation = side_data_rotation
+        .or(tag_rotation)
+        .unwrap_or(0)
+        .rem_euclid(360);
+    if rotation == 90 || rotation == 270 {
+        std::mem::swap(&mut width, &mut height);
+        if let Some((num, den)) = sample_aspect_ratio {
+            sample_aspect_ratio = Some((den, num));
+        }
+    }
+
+    if width == 0 || height == 0 {
+        return Err(AppError::Export(
+            "Video stream has invalid dimensions (0x0)".to_string(),
+        ));
+    }
+
+    let video_codec = v
+        .get("codec_name")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_ascii_lowercase());
+    let pix_fmt = v
+        .get("pix_fmt")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_ascii_lowercase());
+
+    let fps = v
+        .get("avg_frame_rate")
+        .and_then(|x| x.as_str())
+        .and_then(parse_ffprobe_rate)
+        .or_else(|| {
+            v.get("r_frame_rate")
+                .and_then(|x| x.as_str())
+                .and_then(parse_ffprobe_rate)
+        })
+        .unwrap_or(30.0);
+
+    let video_stream_duration = parse_stream_duration(v);
+    let duration = video_stream_duration
+        .or(format_duration)
+        .ok_or_else(|| AppError::Export("Could not determine video duration".to_string()))?;
+
+    let has_audio = audio_codec.is_some();
+    let audio_stream_duration = audio_stream.and_then(parse_stream_duration);
+
+    let has_duration_skew = (has_audio
+        && audio_stream_duration.is_some_and(|ad| (duration - ad).abs() > 0.1))
+        || format_duration.is_some_and(|fd| (duration - fd).abs() > 0.1);
+
+    let parse_start_time = |stream: &serde_json::Value| -> Option<f64> {
+        stream
+            .get("start_time")
+            .and_then(|x| x.as_str())
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|t| t.is_finite())
+    };
+    let video_start_time = parse_start_time(v);
+    let audio_start_time = audio_stream.and_then(parse_start_time);
+    let has_start_time_skew = video_start_time.is_some_and(|t| t < -0.001)
+        || audio_start_time.is_some_and(|t| t < -0.05)
+        || match (video_start_time, audio_start_time) {
+            (Some(vt), Some(at)) => (vt - at).abs() > 0.1,
+            _ => false,
+        };
+
+    let has_nb_frames_skew = v
+        .get("nb_frames")
+        .and_then(|x| x.as_str())
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .is_some_and(|nb_frames| {
+            let expected = duration * fps;
+            expected.is_finite()
+                && expected > 0.0
+                && (nb_frames as f64) > expected + (fps * 0.1).max(3.0)
+        });
+
+    let has_b_frames = v.get("has_b_frames").and_then(|x| x.as_i64()).unwrap_or(0);
+    let has_preroll_packets = has_edit_list_preroll_packets(&root, has_b_frames, fps);
+
+    let stream_copy_signature = (rotation == 0
+        && !has_display_matrix
+        && !has_duration_skew
+        && !has_start_time_skew
+        && !has_nb_frames_skew
+        && !has_preroll_packets
+        && sample_aspect_ratio.is_none_or(|(num, den)| num == den)
+        && streams.len() == 1 + usize::from(has_audio)
+        && v["extradata"].is_string()
+        && streams.iter().all(|stream| stream["time_base"].is_string()))
+    .then(|| {
+        streams
+            .iter()
+            .map(|stream| {
+                serde_json::json!([
+                    stream["codec_type"],
+                    stream["time_base"],
+                    stream["extradata"],
+                    stream["sample_rate"],
+                    stream["channels"],
+                    stream["channel_layout"],
+                    stream["field_order"],
+                    stream["color_range"],
+                    stream["color_space"],
+                    stream["color_transfer"],
+                    stream["color_primaries"],
+                ])
+            })
+            .collect()
+    });
+
+    Ok(MediaProbeInfo {
+        duration,
+        width,
+        height,
+        fps,
+        has_audio,
+        video_codec,
+        audio_codec,
+        pix_fmt,
+        sample_aspect_ratio,
+        stream_copy_signature,
+    })
+}
+
+fn parse_audio_probe_json(json_str: &str) -> AppResult<AudioProbeInfo> {
+    let root: serde_json::Value = serde_json::from_str(json_str)
+        .map_err(|e| AppError::Export(format!("Failed to parse ffprobe JSON: {}", e)))?;
+
+    let format_duration = root
+        .get("format")
+        .and_then(|f| f.get("duration"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|d| d.is_finite() && *d > 0.0);
+
+    let streams = root
+        .get("streams")
+        .and_then(|s| s.as_array())
+        .ok_or_else(|| AppError::Export("ffprobe output missing streams array".to_string()))?;
+
+    let audio_stream = streams
+        .iter()
+        .find(|s| {
+            s.get("codec_type")
+                .and_then(|v| v.as_str())
+                .is_some_and(|t| t == "audio")
+        })
+        .ok_or_else(|| AppError::Export("Audio file contains no audio stream".to_string()))?;
+
+    let duration = parse_stream_duration(audio_stream)
+        .or(format_duration)
+        .ok_or_else(|| AppError::Export("Could not determine audio duration".to_string()))?;
+
+    let sample_rate = audio_stream
+        .get("sample_rate")
+        .and_then(|x| x.as_str())
+        .and_then(|s| s.parse::<u32>().ok());
+    let channels = audio_stream
+        .get("channels")
+        .and_then(|x| x.as_u64())
+        .and_then(|c| u32::try_from(c).ok());
+    let audio_codec = audio_stream
+        .get("codec_name")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_ascii_lowercase());
+
+    Ok(AudioProbeInfo {
+        duration,
+        sample_rate,
+        channels,
+        audio_codec,
+    })
+}
+
+fn parse_image_probe_json(json_str: &str) -> AppResult<ImageProbeInfo> {
+    let root: serde_json::Value = serde_json::from_str(json_str)
+        .map_err(|e| AppError::Export(format!("Failed to parse ffprobe JSON: {}", e)))?;
+
+    let streams = root
+        .get("streams")
+        .and_then(|s| s.as_array())
+        .ok_or_else(|| AppError::Export("ffprobe output missing streams array".to_string()))?;
+
+    let stream = streams
+        .iter()
+        .find(|s| {
+            s.get("codec_type")
+                .and_then(|v| v.as_str())
+                .is_some_and(|t| t == "video")
+        })
+        .ok_or_else(|| AppError::Export("File does not contain a readable image".to_string()))?;
+
+    let width = stream
+        .get("width")
+        .and_then(|x| x.as_u64())
+        .and_then(|x| u32::try_from(x).ok())
+        .unwrap_or(0);
+    let height = stream
+        .get("height")
+        .and_then(|x| x.as_u64())
+        .and_then(|x| u32::try_from(x).ok())
+        .unwrap_or(0);
+
+    if width == 0 || height == 0 {
+        return Err(AppError::Export(
+            "Image has invalid dimensions (0x0)".to_string(),
+        ));
+    }
+
+    Ok(ImageProbeInfo { width, height })
+}
+
+/// Canonicalize a destination path even when the target file does not yet exist
+/// by canonicalizing its existing parent directory and appending the filename.
+pub(crate) fn canonicalize_destination(output_path: &Path) -> AppResult<PathBuf> {
+    let parent = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| AppError::Validation("Export path has no parent directory".to_string()))?;
+    let file_name = output_path
+        .file_name()
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| AppError::Validation("Export path has no filename".to_string()))?;
+
+    if !parent.exists() {
+        return Err(AppError::Validation(format!(
+            "Export directory does not exist: {}",
+            parent.display()
+        )));
+    }
+    if !parent.is_dir() {
+        return Err(AppError::Validation(format!(
+            "Export parent path is not a directory: {}",
+            parent.display()
+        )));
+    }
+
+    if let Ok(existing) = std::fs::canonicalize(output_path) {
+        return Ok(existing);
+    }
+    let canonical_parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    Ok(canonical_parent.join(file_name))
+}
+
+/// Distinguishes permanent spawn/IO/finalization/cancellation errors (abort
+/// immediately without re-encoding) from retryable stream-copy muxing failures.
+pub(crate) enum StreamCopyError {
+    Permanent(AppError),
+    Retryable(AppError),
+}
+
+/// FFmpeg highlight reel exporter.
+pub struct Exporter;
+
+impl Exporter {
+    /// Probe duration, dimensions, FPS, codecs, and audio presence via `ffprobe`.
+    pub async fn probe_media(path: &Path) -> AppResult<MediaProbeInfo> {
+        let meta = tokio::fs::metadata(path).await.map_err(|e| {
+            AppError::Export(format!("Cannot access media '{}': {}", path.display(), e))
+        })?;
+        if !meta.is_file() {
+            return Err(AppError::Export(format!(
+                "Media path is not a regular file: {}",
+                path.display()
+            )));
+        }
+
+        let path_str = path.to_str().ok_or_else(|| {
+            AppError::Export("Media path contains non-UTF8 characters".to_string())
+        })?;
+
+        let mut cmd = Command::new(crate::util::resolve_binary("ffprobe"));
+        cmd.args([
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+            "-show_data",
+            "-show_packets",
+            "-show_entries",
+            "format:stream:packet=codec_type,stream_index,pts_time,dts_time,flags",
+            "-read_intervals",
+            "%+#8",
+            "-i",
+            path_str,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+        #[cfg(windows)]
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+
+        let output = cmd.output().await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                ffmpeg_not_found_error("probing clip metadata")
+            } else {
+                AppError::Export(format!("Failed to run ffprobe: {}", e))
+            }
+        })?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(AppError::Export(format!(
+                "ffprobe failed for '{}': {}",
+                path.display(),
+                stderr.trim()
+            )));
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        parse_media_probe_json(&stdout)
+    }
+
+    /// Probe duration, sample rate, channel count, and codec of an audio file via `ffprobe`.
+    pub async fn probe_audio(path: &Path) -> AppResult<AudioProbeInfo> {
+        let meta = tokio::fs::metadata(path).await.map_err(|e| {
+            AppError::Export(format!("Cannot access audio '{}': {}", path.display(), e))
+        })?;
+        if !meta.is_file() {
+            return Err(AppError::Export(format!(
+                "Audio path is not a regular file: {}",
+                path.display()
+            )));
+        }
+
+        let path_str = path.to_str().ok_or_else(|| {
+            AppError::Export("Audio path contains non-UTF8 characters".to_string())
+        })?;
+
+        let mut cmd = Command::new(crate::util::resolve_binary("ffprobe"));
+        cmd.args([
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+            "-i",
+            path_str,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+        #[cfg(windows)]
+        cmd.creation_flags(0x08000000);
+
+        let output = cmd.output().await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                ffmpeg_not_found_error("probing audio metadata")
+            } else {
+                AppError::Export(format!("Failed to run ffprobe: {}", e))
+            }
+        })?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(AppError::Export(format!(
+                "ffprobe failed for '{}': {}",
+                path.display(),
+                stderr.trim()
+            )));
+        }
+
+        parse_audio_probe_json(&String::from_utf8_lossy(&output.stdout))
+    }
+
+    /// Probe pixel dimensions of a still image file via `ffprobe`.
+    pub async fn probe_image(path: &Path) -> AppResult<ImageProbeInfo> {
+        let meta = tokio::fs::metadata(path).await.map_err(|e| {
+            AppError::Export(format!("Cannot access image '{}': {}", path.display(), e))
+        })?;
+        if !meta.is_file() {
+            return Err(AppError::Export(format!(
+                "Image path is not a regular file: {}",
+                path.display()
+            )));
+        }
+
+        let path_str = path.to_str().ok_or_else(|| {
+            AppError::Export("Image path contains non-UTF8 characters".to_string())
+        })?;
+
+        let mut cmd = Command::new(crate::util::resolve_binary("ffprobe"));
+        cmd.args([
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_streams",
+            "-i",
+            path_str,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+        #[cfg(windows)]
+        cmd.creation_flags(0x08000000);
+
+        let output = cmd.output().await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                ffmpeg_not_found_error("probing image metadata")
+            } else {
+                AppError::Export(format!("Failed to run ffprobe: {}", e))
+            }
+        })?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(AppError::Export(format!(
+                "ffprobe failed for '{}': {}",
+                path.display(),
+                stderr.trim()
+            )));
+        }
+
+        parse_image_probe_json(&String::from_utf8_lossy(&output.stdout))
+    }
+
+    /// Reject export paths that collide with any v1 input clip or active source video.
+    pub fn validate_output_path(
+        output_path: &Path,
+        clips: &[ResolvedTimelineClip],
+        active_source_video: Option<&Path>,
+    ) -> AppResult<PathBuf> {
+        let canonical_dest = canonicalize_destination(output_path)?;
+
+        for clip in clips {
+            let canonical_in = std::fs::canonicalize(&clip.source_path)
+                .unwrap_or_else(|_| clip.source_path.clone());
+            if canonical_in == canonical_dest {
+                return Err(AppError::Validation(
+                    "Export destination cannot overwrite an input clip".to_string(),
+                ));
+            }
+        }
+
+        if let Some(src) = active_source_video {
+            let canonical_src = std::fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+            if canonical_src == canonical_dest {
+                return Err(AppError::Validation(
+                    "Export destination cannot overwrite the active source video".to_string(),
+                ));
+            }
+        }
+
+        Ok(canonical_dest)
+    }
+
+    /// Reject export paths that collide with ANY resolved input path (video clips,
+    /// external audio clips, image overlays, or active source video) (`GE5`).
+    pub fn validate_nle_output_path(
+        output_path: &Path,
+        clips: &[ResolvedNleClip],
+        audio_clips: &[ResolvedAudioClip],
+        overlays: &[ResolvedExportOverlay],
+        active_source_video: Option<&Path>,
+    ) -> AppResult<PathBuf> {
+        let canonical_dest = canonicalize_destination(output_path)?;
+
+        for clip in clips {
+            let canonical_in = std::fs::canonicalize(&clip.source_path)
+                .unwrap_or_else(|_| clip.source_path.clone());
+            if canonical_in == canonical_dest {
+                return Err(AppError::Validation(
+                    "Export destination cannot overwrite an input video clip".to_string(),
+                ));
+            }
+        }
+
+        for audio in audio_clips {
+            let canonical_in = std::fs::canonicalize(&audio.source_path)
+                .unwrap_or_else(|_| audio.source_path.clone());
+            if canonical_in == canonical_dest {
+                return Err(AppError::Validation(
+                    "Export destination cannot overwrite an input audio file".to_string(),
+                ));
+            }
+        }
+
+        for overlay in overlays {
+            if let ResolvedExportOverlay::ImageAsset { source_path, .. } = overlay {
+                let canonical_in =
+                    std::fs::canonicalize(source_path).unwrap_or_else(|_| source_path.clone());
+                if canonical_in == canonical_dest {
+                    return Err(AppError::Validation(
+                        "Export destination cannot overwrite an input overlay image".to_string(),
+                    ));
+                }
+            }
+        }
+
+        if let Some(src) = active_source_video {
+            let canonical_src = std::fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+            if canonical_src == canonical_dest {
+                return Err(AppError::Validation(
+                    "Export destination cannot overwrite the active source video".to_string(),
+                ));
+            }
+        }
+
+        Ok(canonical_dest)
+    }
+
+    /// Export a legacy v1 highlight reel to `output_path`, emitting real-time `ExportStatus` events.
+    pub(crate) async fn export(
+        clips: &[ResolvedTimelineClip],
+        preset_id: ExportPresetId,
+        framing_mode: FramingMode,
+        transition_secs: f64,
+        output_path: &Path,
+        active_source_video: Option<&Path>,
+        control: &mut ExportControl,
+    ) -> AppResult<ExportResult> {
+        control.check_cancelled()?;
+        Self::validate_output_path(output_path, clips, active_source_video)?;
+
+        for clip in clips {
+            let meta = tokio::fs::metadata(&clip.source_path).await.map_err(|e| {
+                AppError::Export(format!(
+                    "Missing or unreadable clip '{}': {}",
+                    clip.source_path.display(),
+                    e
+                ))
+            })?;
+            if !meta.is_file() {
+                return Err(AppError::Export(format!(
+                    "Clip path is not a regular file: {}",
+                    clip.source_path.display()
+                )));
+            }
+        }
+
+        let plan = build_filter_complex(clips, preset_id, framing_mode, transition_secs)?;
+
+        let _ = control
+            .progress
+            .send(ExportStatus::Started {
+                total_duration: plan.total_duration,
+            })
+            .await;
+
+        let has_active_transitions = plan.effective_transitions.iter().any(|&t| t > 0.0);
+        if !has_active_transitions && can_use_stream_copy_fast_path(preset_id, 0.0, clips) {
+            let source_paths: Vec<&Path> = clips.iter().map(|c| c.source_path.as_path()).collect();
+            match Self::run_stream_copy_concat_paths(
+                &source_paths,
+                output_path,
+                plan.total_duration,
+                control,
+            )
+            .await
+            {
+                Ok(file_size_bytes) => {
+                    let result = ExportResult {
+                        output_path: output_path.to_string_lossy().to_string(),
+                        duration: plan.total_duration,
+                        file_size_bytes,
+                        preset_id,
+                        used_stream_copy: true,
+                    };
+                    let _ = control.progress.send(ExportStatus::Progress(100.0)).await;
+                    let _ = control
+                        .progress
+                        .send(ExportStatus::Completed(result.clone()))
+                        .await;
+                    return Ok(result);
+                }
+                Err(StreamCopyError::Permanent(AppError::ExportCancelled)) => {
+                    return Err(AppError::ExportCancelled);
+                }
+                Err(StreamCopyError::Permanent(err)) => {
+                    let _ = control
+                        .progress
+                        .send(ExportStatus::Failed(err.to_string()))
+                        .await;
+                    return Err(err);
+                }
+                Err(StreamCopyError::Retryable(e)) => {
+                    control.check_cancelled()?;
+                    eprintln!(
+                        "[editor] Stream-copy concat failed ({}), falling back to normalized encode",
+                        e
+                    );
+                }
+            }
+        }
+
+        match Self::run_normalized_export(clips, preset_id, &plan, output_path, control).await {
+            Ok(file_size_bytes) => {
+                let result = ExportResult {
+                    output_path: output_path.to_string_lossy().to_string(),
+                    duration: plan.total_duration,
+                    file_size_bytes,
+                    preset_id,
+                    used_stream_copy: false,
+                };
+                let _ = control.progress.send(ExportStatus::Progress(100.0)).await;
+                let _ = control
+                    .progress
+                    .send(ExportStatus::Completed(result.clone()))
+                    .await;
+                Ok(result)
+            }
+            Err(e) => {
+                control.check_cancelled()?;
+                let _ = control
+                    .progress
+                    .send(ExportStatus::Failed(e.to_string()))
+                    .await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Export a Pro NLE Core timeline with per-clip effects, transitions, audio tracks,
+    /// overlays, and custom MP4/WebM settings (`GE1`–`GE5`, `GE9`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn export_nle(
+        clips: &[ResolvedNleClip],
+        transitions: &[BoundaryTransition],
+        audio_clips: &[ResolvedAudioClip],
+        overlays: &[ResolvedExportOverlay],
+        preset_id: ExportPresetId,
+        framing_mode: FramingMode,
+        custom_export: Option<&CustomExportSettings>,
+        output_path: &Path,
+        active_source_video: Option<&Path>,
+        control: &mut ExportControl,
+    ) -> AppResult<ExportResult> {
+        control.check_cancelled()?;
+        if overlays.len() > MAX_OVERLAYS {
+            return Err(AppError::Validation(format!(
+                "Too many overlays ({}); maximum supported is {}",
+                overlays.len(),
+                MAX_OVERLAYS
+            )));
+        }
+
+        Self::validate_nle_output_path(
+            output_path,
+            clips,
+            audio_clips,
+            overlays,
+            active_source_video,
+        )?;
+
+        // Verify all video, audio, and image files exist before staging or spawning FFmpeg.
+        for clip in clips {
+            let meta = tokio::fs::metadata(&clip.source_path).await.map_err(|e| {
+                AppError::Export(format!(
+                    "Missing or unreadable clip '{}': {}",
+                    clip.source_path.display(),
+                    e
+                ))
+            })?;
+            if !meta.is_file() {
+                return Err(AppError::Export(format!(
+                    "Clip path is not a regular file: {}",
+                    clip.source_path.display()
+                )));
+            }
+        }
+        for audio in audio_clips {
+            let meta = tokio::fs::metadata(&audio.source_path).await.map_err(|e| {
+                AppError::Export(format!(
+                    "Missing or unreadable audio file '{}': {}",
+                    audio.source_path.display(),
+                    e
+                ))
+            })?;
+            if !meta.is_file() {
+                return Err(AppError::Export(format!(
+                    "Audio path is not a regular file: {}",
+                    audio.source_path.display()
+                )));
+            }
+        }
+        for overlay in overlays {
+            if let ResolvedExportOverlay::ImageAsset { source_path, .. } = overlay {
+                let meta = tokio::fs::metadata(source_path).await.map_err(|e| {
+                    AppError::Export(format!(
+                        "Missing or unreadable overlay image '{}': {}",
+                        source_path.display(),
+                        e
+                    ))
+                })?;
+                if !meta.is_file() {
+                    return Err(AppError::Export(format!(
+                        "Overlay image path is not a regular file: {}",
+                        source_path.display()
+                    )));
+                }
+            }
+        }
+
+        let staged_meta: Vec<StagedOverlayInput> = overlays
+            .iter()
+            .map(|ov| match ov {
+                ResolvedExportOverlay::RasterizedPng {
+                    start_time,
+                    end_time,
+                    opacity,
+                    ..
+                } => StagedOverlayInput {
+                    start_time: *start_time,
+                    end_time: *end_time,
+                    opacity: *opacity,
+                    rect: None,
+                },
+                ResolvedExportOverlay::ImageAsset {
+                    start_time,
+                    end_time,
+                    x,
+                    y,
+                    width,
+                    height,
+                    opacity,
+                    ..
+                } => StagedOverlayInput {
+                    start_time: *start_time,
+                    end_time: *end_time,
+                    opacity: *opacity,
+                    rect: Some((*x, *y, *width, *height)),
+                },
+            })
+            .collect();
+
+        let nle_plan = build_nle_filter_complex(
+            clips,
+            transitions,
+            audio_clips,
+            &staged_meta,
+            preset_id,
+            framing_mode,
+            custom_export,
+        )?;
+
+        let _ = control
+            .progress
+            .send(ExportStatus::Started {
+                total_duration: nle_plan.plan.total_duration,
+            })
+            .await;
+
+        let has_active_transitions = nle_plan.plan.effective_transitions.iter().any(|&t| t > 0.0);
+        if !has_active_transitions
+            && can_use_nle_stream_copy_fast_path(
+                preset_id,
+                clips,
+                transitions,
+                audio_clips,
+                overlays,
+                custom_export,
+            )
+        {
+            let source_paths: Vec<&Path> = clips.iter().map(|c| c.source_path.as_path()).collect();
+            match Self::run_stream_copy_concat_paths(
+                &source_paths,
+                output_path,
+                nle_plan.plan.total_duration,
+                control,
+            )
+            .await
+            {
+                Ok(file_size_bytes) => {
+                    let result = ExportResult {
+                        output_path: output_path.to_string_lossy().to_string(),
+                        duration: nle_plan.plan.total_duration,
+                        file_size_bytes,
+                        preset_id,
+                        used_stream_copy: true,
+                    };
+                    let _ = control.progress.send(ExportStatus::Progress(100.0)).await;
+                    let _ = control
+                        .progress
+                        .send(ExportStatus::Completed(result.clone()))
+                        .await;
+                    return Ok(result);
+                }
+                Err(StreamCopyError::Permanent(AppError::ExportCancelled)) => {
+                    return Err(AppError::ExportCancelled);
+                }
+                Err(StreamCopyError::Permanent(err)) => {
+                    let _ = control
+                        .progress
+                        .send(ExportStatus::Failed(err.to_string()))
+                        .await;
+                    return Err(err);
+                }
+                Err(StreamCopyError::Retryable(e)) => {
+                    control.check_cancelled()?;
+                    eprintln!(
+                        "[editor] NLE stream-copy concat failed ({}), falling back to normalized encode",
+                        e
+                    );
+                }
+            }
+        }
+
+        // Stage active RasterizedPng overlays into RAII `TempFileGuard`-managed temp files (`GE5`).
+        let mut temp_overlay_guards: Vec<TempFileGuard> = Vec::new();
+        let mut active_overlay_paths: Vec<PathBuf> =
+            Vec::with_capacity(nle_plan.active_overlay_indices.len());
+        for &orig_idx in &nle_plan.active_overlay_indices {
+            match &overlays[orig_idx] {
+                ResolvedExportOverlay::RasterizedPng { png_bytes, .. } => {
+                    let tmp_path = unique_sibling_temp_path(output_path, "overlay.png")?;
+                    let guard = TempFileGuard::write_bytes(tmp_path.clone(), png_bytes)?;
+                    active_overlay_paths.push(tmp_path);
+                    temp_overlay_guards.push(guard);
+                }
+                ResolvedExportOverlay::ImageAsset { source_path, .. } => {
+                    active_overlay_paths.push(source_path.clone());
+                }
+            }
+        }
+
+        let export_res = Self::run_nle_normalized_export(
+            clips,
+            audio_clips,
+            &active_overlay_paths,
+            preset_id,
+            custom_export,
+            &nle_plan,
+            output_path,
+            control,
+        )
+        .await;
+
+        // Explicitly drop temp overlay PNGs immediately after FFmpeg completes/fails/cancels.
+        drop(temp_overlay_guards);
+
+        match export_res {
+            Ok(file_size_bytes) => {
+                let result = ExportResult {
+                    output_path: output_path.to_string_lossy().to_string(),
+                    duration: nle_plan.plan.total_duration,
+                    file_size_bytes,
+                    preset_id,
+                    used_stream_copy: false,
+                };
+                let _ = control.progress.send(ExportStatus::Progress(100.0)).await;
+                let _ = control
+                    .progress
+                    .send(ExportStatus::Completed(result.clone()))
+                    .await;
+                Ok(result)
+            }
+            Err(e) => {
+                control.check_cancelled()?;
+                let _ = control
+                    .progress
+                    .send(ExportStatus::Failed(e.to_string()))
+                    .await;
+                Err(e)
+            }
+        }
+    }
+
+    pub(crate) async fn run_stream_copy_concat_paths(
+        source_paths: &[&Path],
+        output_path: &Path,
+        total_duration: f64,
+        control: &mut ExportControl,
+    ) -> Result<u64, StreamCopyError> {
+        let list_path = unique_sibling_temp_path(output_path, "concat.txt")
+            .map_err(StreamCopyError::Permanent)?;
+        let mut list_content = String::new();
+        for path in source_paths {
+            let escaped = escape_concat_path(path).map_err(|e| match &e {
+                AppError::Export(msg) if msg.contains("concat list") => {
+                    StreamCopyError::Retryable(e)
+                }
+                _ => StreamCopyError::Permanent(e),
+            })?;
+            list_content.push_str(&format!("file '{}'\n", escaped));
+        }
+        let list_guard =
+            TempFileGuard::write(list_path, &list_content).map_err(StreamCopyError::Permanent)?;
+        let list_str = list_guard.path().to_str().ok_or_else(|| {
+            StreamCopyError::Permanent(AppError::Export("Invalid concat list path".to_string()))
+        })?;
+
+        let temp_out = unique_sibling_temp_path(output_path, "exporting.tmp")
+            .map_err(StreamCopyError::Permanent)?;
+        let temp_out_str = temp_out
+            .to_str()
+            .ok_or_else(|| {
+                StreamCopyError::Permanent(AppError::Export(
+                    "Invalid temporary export path".to_string(),
+                ))
+            })?
+            .to_string();
+        let mut out_guard = TempFileGuard::reserve(temp_out).map_err(StreamCopyError::Permanent)?;
+
+        let args = vec![
+            "-hide_banner".to_string(),
+            "-nostdin".to_string(),
+            "-f".to_string(),
+            "concat".to_string(),
+            "-safe".to_string(),
+            "0".to_string(),
+            "-i".to_string(),
+            list_str.to_string(),
+            "-map".to_string(),
+            "0:V:0".to_string(),
+            "-map".to_string(),
+            "0:a:0?".to_string(),
+            "-sn".to_string(),
+            "-dn".to_string(),
+            "-c".to_string(),
+            "copy".to_string(),
+            "-movflags".to_string(),
+            "+faststart".to_string(),
+            "-f".to_string(),
+            "mp4".to_string(),
+            "-progress".to_string(),
+            "pipe:1".to_string(),
+            "-nostats".to_string(),
+            "-y".to_string(),
+            temp_out_str,
+        ];
+
+        Self::run_ffmpeg_with_progress(&args, total_duration, control, "stream-copy export")
+            .await
+            .map_err(|e| match &e {
+                AppError::ExportCancelled | AppError::Ffmpeg(_) => StreamCopyError::Permanent(e),
+                AppError::Export(msg) if msg.starts_with("Failed to spawn ffmpeg:") => {
+                    StreamCopyError::Permanent(e)
+                }
+                _ => StreamCopyError::Retryable(e),
+            })?;
+
+        control
+            .check_cancelled()
+            .map_err(StreamCopyError::Permanent)?;
+        let size = Self::verify_non_empty_temp_output(out_guard.path())
+            .map_err(StreamCopyError::Retryable)?;
+        Self::commit_temp_output(&mut out_guard, output_path)
+            .map_err(StreamCopyError::Permanent)?;
+        Ok(size)
+    }
+
+    async fn run_normalized_export(
+        clips: &[ResolvedTimelineClip],
+        preset_id: ExportPresetId,
+        plan: &FilterGraphPlan,
+        output_path: &Path,
+        control: &mut ExportControl,
+    ) -> AppResult<u64> {
+        let preset = preset_info(preset_id);
+
+        let script_path = unique_sibling_temp_path(output_path, "filter.txt")?;
+        let script_guard = TempFileGuard::write(script_path, &plan.script)?;
+        let script_str = script_guard
+            .path()
+            .to_str()
+            .ok_or_else(|| AppError::Export("Invalid filter script path".to_string()))?;
+
+        let temp_out = unique_sibling_temp_path(output_path, "exporting.tmp")?;
+        let temp_out_str = temp_out
+            .to_str()
+            .ok_or_else(|| AppError::Export("Invalid temporary export path".to_string()))?
+            .to_string();
+        let mut out_guard = TempFileGuard::reserve(temp_out)?;
+
+        let build_args = |script_flag: &str| -> AppResult<Vec<String>> {
+            let mut args: Vec<String> = vec![
+                "-hide_banner".to_string(),
+                "-nostdin".to_string(),
+                "-abort_on".to_string(),
+                "empty_output_stream".to_string(),
+            ];
+            for clip in clips {
+                let input_str = clip.source_path.to_str().ok_or_else(|| {
+                    AppError::Export("Clip path contains non-UTF8 characters".to_string())
+                })?;
+                args.push("-i".to_string());
+                args.push(input_str.to_string());
+            }
+
+            args.push(script_flag.to_string());
+            args.push(script_str.to_string());
+            args.push("-map".to_string());
+            args.push(plan.video_out_label.clone());
+
+            if let Some(ref audio_label) = plan.audio_out_label {
+                args.push("-map".to_string());
+                args.push(audio_label.clone());
+            }
+
+            let macroblocks_per_frame = f64::from(plan.target_width.div_ceil(16))
+                * f64::from(plan.target_height.div_ceil(16));
+            args.extend([
+                "-c:v".to_string(),
+                "libx264".to_string(),
+                "-profile:v".to_string(),
+                "high".to_string(),
+                "-pix_fmt".to_string(),
+                "yuv420p".to_string(),
+                "-preset".to_string(),
+                "medium".to_string(),
+                "-crf".to_string(),
+                preset.crf.to_string(),
+            ]);
+            if macroblocks_per_frame <= 8_192.0
+                && macroblocks_per_frame * plan.target_fps <= 245_760.0
+            {
+                args.extend(["-level:v".to_string(), "4.1".to_string()]);
+            }
+
+            if let Some(maxrate) = preset.maxrate_kbps {
+                args.push("-maxrate".to_string());
+                args.push(format!("{}k", maxrate));
+                args.push("-bufsize".to_string());
+                args.push(format!("{}k", maxrate.saturating_mul(2)));
+            }
+
+            if plan.audio_out_label.is_some() {
+                args.extend([
+                    "-c:a".to_string(),
+                    "aac".to_string(),
+                    "-b:a".to_string(),
+                    "192k".to_string(),
+                    "-ar".to_string(),
+                    "48000".to_string(),
+                    "-ac".to_string(),
+                    "2".to_string(),
+                ]);
+            } else {
+                args.push("-an".to_string());
+            }
+
+            args.extend([
+                "-movflags".to_string(),
+                "+faststart".to_string(),
+                "-f".to_string(),
+                "mp4".to_string(),
+                "-progress".to_string(),
+                "pipe:1".to_string(),
+                "-nostats".to_string(),
+                "-y".to_string(),
+                temp_out_str.clone(),
+            ]);
+            Ok(args)
+        };
+
+        let primary_args = build_args("-/filter_complex")?;
+        match Self::run_ffmpeg_with_progress(
+            &primary_args,
+            plan.total_duration,
+            control,
+            "exporting video",
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(AppError::Export(msg))
+                if msg.contains("Unrecognized option '/filter_complex'")
+                    || msg.contains("Unrecognized option '-/filter_complex'") =>
+            {
+                let legacy_args = build_args("-filter_complex_script")?;
+                Self::run_ffmpeg_with_progress(
+                    &legacy_args,
+                    plan.total_duration,
+                    control,
+                    "exporting video",
+                )
+                .await?;
+            }
+            Err(e) => return Err(e),
+        }
+
+        control.check_cancelled()?;
+        let size = Self::finalize_temp_output(&mut out_guard, output_path)?;
+        Ok(size)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_nle_normalized_export(
+        clips: &[ResolvedNleClip],
+        audio_clips: &[ResolvedAudioClip],
+        active_overlay_paths: &[PathBuf],
+        preset_id: ExportPresetId,
+        custom_export: Option<&CustomExportSettings>,
+        nle_plan: &NleFilterGraphPlan,
+        output_path: &Path,
+        control: &mut ExportControl,
+    ) -> AppResult<u64> {
+        let preset = preset_info(preset_id);
+        let plan = &nle_plan.plan;
+
+        let container = custom_export
+            .map(|c| c.container)
+            .unwrap_or(ExportContainer::Mp4);
+        let video_codec = custom_export
+            .map(|c| c.video_codec)
+            .unwrap_or(ExportVideoCodec::H264);
+
+        let script_path = unique_sibling_temp_path(output_path, "filter.txt")?;
+        let script_guard = TempFileGuard::write(script_path, &plan.script)?;
+        let script_str = script_guard
+            .path()
+            .to_str()
+            .ok_or_else(|| AppError::Export("Invalid filter script path".to_string()))?;
+
+        let temp_out = unique_sibling_temp_path(output_path, "exporting.tmp")?;
+        let temp_out_str = temp_out
+            .to_str()
+            .ok_or_else(|| AppError::Export("Invalid temporary export path".to_string()))?
+            .to_string();
+        let mut out_guard = TempFileGuard::reserve(temp_out)?;
+
+        let build_args = |script_flag: &str| -> AppResult<Vec<String>> {
+            let mut args: Vec<String> = vec![
+                "-hide_banner".to_string(),
+                "-nostdin".to_string(),
+                "-abort_on".to_string(),
+                "empty_output_stream".to_string(),
+            ];
+
+            // 1. Video clip inputs: 0 .. clips.len()
+            for clip in clips {
+                let input_str = clip.source_path.to_str().ok_or_else(|| {
+                    AppError::Export("Clip path contains non-UTF8 characters".to_string())
+                })?;
+                args.push("-i".to_string());
+                args.push(input_str.to_string());
+            }
+
+            // 2. Active external audio inputs
+            for &idx in &nle_plan.active_audio_indices {
+                let input_str = audio_clips[idx].source_path.to_str().ok_or_else(|| {
+                    AppError::Export("Audio path contains non-UTF8 characters".to_string())
+                })?;
+                args.push("-i".to_string());
+                args.push(input_str.to_string());
+            }
+
+            // 3. Active still-image overlay inputs, looped and bounded to `total_duration` (`GE5`)
+            let loop_dur = format!("{:.6}", plan.total_duration.max(0.05));
+            let loop_fps = format!("{:.3}", plan.target_fps);
+            for ov_path in active_overlay_paths {
+                let input_str = ov_path.to_str().ok_or_else(|| {
+                    AppError::Export("Overlay path contains non-UTF8 characters".to_string())
+                })?;
+                args.extend([
+                    "-loop".to_string(),
+                    "1".to_string(),
+                    "-framerate".to_string(),
+                    loop_fps.clone(),
+                    "-t".to_string(),
+                    loop_dur.clone(),
+                    "-i".to_string(),
+                    input_str.to_string(),
+                ]);
+            }
+
+            args.push(script_flag.to_string());
+            args.push(script_str.to_string());
+            args.push("-map".to_string());
+            args.push(plan.video_out_label.clone());
+
+            if let Some(ref audio_label) = plan.audio_out_label {
+                args.push("-map".to_string());
+                args.push(audio_label.clone());
+            }
+
+            let effective_crf = custom_export.and_then(|c| c.crf).unwrap_or(preset.crf);
+            let custom_bitrate = custom_export.and_then(|c| c.video_bitrate_kbps);
+
+            match (container, video_codec) {
+                (ExportContainer::Mp4, ExportVideoCodec::H264) => {
+                    let macroblocks_per_frame = f64::from(plan.target_width.div_ceil(16))
+                        * f64::from(plan.target_height.div_ceil(16));
+                    args.extend([
+                        "-c:v".to_string(),
+                        "libx264".to_string(),
+                        "-profile:v".to_string(),
+                        "high".to_string(),
+                        "-pix_fmt".to_string(),
+                        "yuv420p".to_string(),
+                        "-preset".to_string(),
+                        "medium".to_string(),
+                    ]);
+                    if let Some(bitrate) = custom_bitrate {
+                        args.extend(["-b:v".to_string(), format!("{bitrate}k")]);
+                    } else {
+                        args.extend(["-crf".to_string(), effective_crf.to_string()]);
+                    }
+                    if macroblocks_per_frame <= 8_192.0
+                        && macroblocks_per_frame * plan.target_fps <= 245_760.0
+                    {
+                        args.extend(["-level:v".to_string(), "4.1".to_string()]);
+                    }
+                    if custom_bitrate.is_none() {
+                        if let Some(maxrate) = preset.maxrate_kbps {
+                            args.push("-maxrate".to_string());
+                            args.push(format!("{}k", maxrate));
+                            args.push("-bufsize".to_string());
+                            args.push(format!("{}k", maxrate.saturating_mul(2)));
+                        }
+                    }
+
+                    if plan.audio_out_label.is_some() {
+                        args.extend([
+                            "-c:a".to_string(),
+                            "aac".to_string(),
+                            "-b:a".to_string(),
+                            "192k".to_string(),
+                            "-ar".to_string(),
+                            "48000".to_string(),
+                            "-ac".to_string(),
+                            "2".to_string(),
+                        ]);
+                    } else {
+                        args.push("-an".to_string());
+                    }
+
+                    args.extend([
+                        "-movflags".to_string(),
+                        "+faststart".to_string(),
+                        "-f".to_string(),
+                        "mp4".to_string(),
+                    ]);
+                }
+                (ExportContainer::Webm, ExportVideoCodec::Vp9) => {
+                    let vp9_crf = custom_export.and_then(|c| c.crf).unwrap_or(30);
+                    args.extend([
+                        "-c:v".to_string(),
+                        "libvpx-vp9".to_string(),
+                        "-pix_fmt".to_string(),
+                        "yuv420p".to_string(),
+                        "-deadline".to_string(),
+                        "good".to_string(),
+                        "-cpu-used".to_string(),
+                        "4".to_string(),
+                        "-row-mt".to_string(),
+                        "1".to_string(),
+                    ]);
+                    if let Some(bitrate) = custom_bitrate {
+                        args.extend(["-b:v".to_string(), format!("{bitrate}k")]);
+                    } else {
+                        args.extend([
+                            "-crf".to_string(),
+                            vp9_crf.to_string(),
+                            "-b:v".to_string(),
+                            "0".to_string(),
+                        ]);
+                    }
+
+                    if plan.audio_out_label.is_some() {
+                        args.extend([
+                            "-c:a".to_string(),
+                            "libopus".to_string(),
+                            "-b:a".to_string(),
+                            "160k".to_string(),
+                            "-ar".to_string(),
+                            "48000".to_string(),
+                            "-ac".to_string(),
+                            "2".to_string(),
+                        ]);
+                    } else {
+                        args.push("-an".to_string());
+                    }
+
+                    args.extend(["-f".to_string(), "webm".to_string()]);
+                }
+                _ => {
+                    return Err(AppError::Validation(format!(
+                        "Unsupported container/codec pair: {:?}/{:?}",
+                        container, video_codec
+                    )));
+                }
+            }
+
+            args.extend([
+                "-progress".to_string(),
+                "pipe:1".to_string(),
+                "-nostats".to_string(),
+                "-y".to_string(),
+                temp_out_str.clone(),
+            ]);
+            Ok(args)
+        };
+
+        let primary_args = build_args("-/filter_complex")?;
+        match Self::run_ffmpeg_with_progress(
+            &primary_args,
+            plan.total_duration,
+            control,
+            "exporting NLE video",
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(AppError::Export(msg))
+                if msg.contains("Unrecognized option '/filter_complex'")
+                    || msg.contains("Unrecognized option '-/filter_complex'") =>
+            {
+                let legacy_args = build_args("-filter_complex_script")?;
+                Self::run_ffmpeg_with_progress(
+                    &legacy_args,
+                    plan.total_duration,
+                    control,
+                    "exporting NLE video",
+                )
+                .await?;
+            }
+            Err(e) => return Err(e),
+        }
+
+        control.check_cancelled()?;
+        let size = Self::finalize_temp_output(&mut out_guard, output_path)?;
+        Ok(size)
+    }
+
+    pub(crate) async fn run_ffmpeg_with_progress(
+        args: &[String],
+        total_duration: f64,
+        control: &mut ExportControl,
+        operation: &str,
+    ) -> AppResult<()> {
+        control.check_cancelled()?;
+        let mut cmd = Command::new(crate::util::resolve_binary("ffmpeg"));
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        #[cfg(windows)]
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+
+        let mut child = cmd.spawn().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                ffmpeg_not_found_error(operation)
+            } else {
+                AppError::Export(format!("Failed to spawn ffmpeg: {}", e))
+            }
+        })?;
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| AppError::Export("Failed to capture ffmpeg stdout".to_string()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| AppError::Export("Failed to capture ffmpeg stderr".to_string()))?;
+
+        let (progress_res, stderr_bytes, status) = tokio::select! {
+            result = async {
+                let (progress, stderr) = tokio::join!(
+                    Self::read_progress_stream(stdout, total_duration, &control.progress),
+                    Self::drain_bounded(stderr, MAX_STDERR_CAPTURE_BYTES),
+                );
+                (progress, stderr, child.wait().await)
+            } => result,
+            _ = async {
+                if control.cancel.wait_for(|cancel| *cancel).await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Err(AppError::ExportCancelled);
+            }
+        };
+        let status =
+            status.map_err(|e| AppError::Export(format!("Failed to wait for ffmpeg: {}", e)))?;
+
+        if !status.success() {
+            let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+            let detail = stderr_text.trim();
+            return Err(AppError::Export(if detail.is_empty() {
+                format!("ffmpeg {} failed", operation)
+            } else {
+                format!("ffmpeg {} failed: {}", operation, detail)
+            }));
+        }
+
+        progress_res?;
+        Ok(())
+    }
+
+    async fn read_progress_stream<R: tokio::io::AsyncRead + Unpin>(
+        reader: R,
+        total_duration: f64,
+        progress_tx: &mpsc::Sender<ExportStatus>,
+    ) -> AppResult<()> {
+        let mut lines = BufReader::new(reader).lines();
+        let mut last_percent: f64 = -1.0;
+
+        while let Some(line) = lines
+            .next_line()
+            .await
+            .map_err(|e| AppError::Export(format!("Failed to read ffmpeg progress: {}", e)))?
+        {
+            let trimmed = line.trim();
+            let current_secs = if let Some(val) = trimmed.strip_prefix("out_time_us=") {
+                val.parse::<f64>().ok().map(|us| us / 1_000_000.0)
+            } else if let Some(val) = trimmed.strip_prefix("out_time_ms=") {
+                val.parse::<f64>().ok().map(|us| us / 1_000_000.0)
+            } else {
+                None
+            };
+
+            if let Some(secs) = current_secs {
+                if total_duration > 0.0 && secs.is_finite() && secs >= 0.0 {
+                    let pct = ((secs / total_duration) * 100.0).clamp(0.0, 99.5);
+                    if (pct - last_percent).abs() >= 0.5 || last_percent < 0.0 {
+                        last_percent = pct;
+                        let _ = progress_tx.send(ExportStatus::Progress(pct)).await;
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    pub(crate) async fn drain_bounded<R: tokio::io::AsyncRead + Unpin>(
+        mut reader: R,
+        max_bytes: usize,
+    ) -> Vec<u8> {
+        let mut buf = VecDeque::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match reader.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if max_bytes == 0 {
+                        continue;
+                    }
+                    if n >= max_bytes {
+                        buf.clear();
+                        buf.extend(&chunk[n - max_bytes..n]);
+                    } else {
+                        let overflow = buf.len().saturating_add(n).saturating_sub(max_bytes);
+                        if overflow > 0 {
+                            buf.drain(..overflow);
+                        }
+                        buf.extend(&chunk[..n]);
+                    }
+                }
+            }
+        }
+        buf.into_iter().collect()
+    }
+
+    pub(crate) fn verify_non_empty_temp_output(temp_path: &Path) -> AppResult<u64> {
+        let meta = std::fs::metadata(temp_path).map_err(|e| {
+            AppError::Export(format!(
+                "Export finished without producing output file: {}",
+                e
+            ))
+        })?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err(AppError::Export(
+                "FFmpeg produced an empty output file".to_string(),
+            ));
+        }
+        Ok(meta.len())
+    }
+
+    pub(crate) fn commit_temp_output(
+        out_guard: &mut TempFileGuard,
+        output_path: &Path,
+    ) -> AppResult<()> {
+        #[cfg(windows)]
+        if output_path.exists() {
+            let _ = std::fs::remove_file(output_path);
+        }
+        std::fs::rename(out_guard.path(), output_path).map_err(|err| {
+            AppError::Export(format!(
+                "Failed to finalize export file {}: {}",
+                output_path.display(),
+                err
+            ))
+        })?;
+        out_guard.disarm();
+        Ok(())
+    }
+
+    pub(crate) fn finalize_temp_output(
+        out_guard: &mut TempFileGuard,
+        output_path: &Path,
+    ) -> AppResult<u64> {
+        let size = Self::verify_non_empty_temp_output(out_guard.path())?;
+        Self::commit_temp_output(out_guard, output_path)?;
+        Ok(size)
+    }
+}

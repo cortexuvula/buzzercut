@@ -1,0 +1,303 @@
+import type { EditorOverlayItem, ExportOverlaySpec } from '$lib/types';
+
+function wrapLines(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number
+): string[] {
+  const paragraphs = text.split('\n');
+  const lines: string[] = [];
+
+  for (const para of paragraphs) {
+    const words = para.split(/\s+/).filter(Boolean);
+    if (words.length === 0) {
+      lines.push('');
+      continue;
+    }
+    let current = words[0];
+    for (let i = 1; i < words.length; i++) {
+      const candidate = `${current} ${words[i]}`;
+      if (ctx.measureText(candidate).width <= maxWidth) {
+        current = candidate;
+      } else {
+        lines.push(current);
+        current = words[i];
+      }
+    }
+    lines.push(current);
+  }
+  return lines;
+}
+
+function drawRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number
+) {
+  const radius = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.lineTo(x + w - radius, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + radius);
+  ctx.lineTo(x + w, y + h - radius);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - radius, y + h);
+  ctx.lineTo(x + radius, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - radius);
+  ctx.lineTo(x, y + radius);
+  ctx.quadraticCurveTo(x, y, x + radius, y);
+  ctx.closePath();
+}
+
+/**
+ * Render a single overlay onto a 2D canvas context. Used identically for both
+ * live stage preview and export-resolution PNG rasterization (`3A`, `GE5`).
+ */
+export function renderOverlayToContext(
+  ctx: CanvasRenderingContext2D,
+  overlay: EditorOverlayItem,
+  canvasWidth: number,
+  canvasHeight: number,
+  options?: {
+    applyOpacity?: boolean;
+    loadedImage?: HTMLImageElement | null;
+  }
+) {
+  const applyOpacity = options?.applyOpacity ?? true;
+  const x = overlay.x * canvasWidth;
+  const y = overlay.y * canvasHeight;
+  const w = Math.max(8, overlay.width * canvasWidth);
+  const h = Math.max(8, overlay.height * canvasHeight);
+  const scaleFactor = canvasHeight / 720;
+  const fontFamily =
+    overlay.font_family?.trim() ||
+    'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+
+  ctx.save();
+  if (applyOpacity) {
+    ctx.globalAlpha = Math.max(0, Math.min(1, overlay.opacity));
+  }
+
+  if (overlay.kind === 'image') {
+    const img = options?.loadedImage;
+    if (img && img.complete && img.naturalWidth > 0) {
+      ctx.drawImage(img, x, y, w, h);
+    } else if (overlay.image_asset?.missing) {
+      ctx.fillStyle = 'rgba(185, 28, 28, 0.78)';
+      drawRoundedRect(ctx, x, y, w, h, 6 * scaleFactor);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.font = `700 ${Math.max(12, Math.round(16 * scaleFactor))}px ${fontFamily}`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('Missing Image', x + w / 2, y + h / 2);
+    }
+    ctx.restore();
+    return;
+  }
+
+  if (overlay.kind === 'text') {
+    const padX = Math.max(8, 16 * scaleFactor);
+    const padY = Math.max(6, 10 * scaleFactor);
+    if (overlay.background_color && overlay.background_color !== 'transparent') {
+      ctx.fillStyle = overlay.background_color;
+      drawRoundedRect(ctx, x, y, w, h, 8 * scaleFactor);
+      ctx.fill();
+    }
+
+    const fontSize = Math.max(12, Math.round((overlay.font_size || 42) * scaleFactor));
+    ctx.font = `800 ${fontSize}px ${fontFamily}`;
+    ctx.fillStyle = overlay.color || '#ffffff';
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.72)';
+    ctx.shadowBlur = 8 * scaleFactor;
+    ctx.shadowOffsetY = 2 * scaleFactor;
+
+    const align =
+      overlay.text_align === 'left' || overlay.text_align === 'right'
+        ? overlay.text_align
+        : 'center';
+    ctx.textAlign = align;
+    ctx.textBaseline = 'middle';
+
+    const lines = wrapLines(ctx, overlay.text || 'Highlight Title', Math.max(20, w - padX * 2));
+    const lineHeight = fontSize * 1.2;
+    const totalTextH = lines.length * lineHeight;
+    const startY = y + h / 2 - totalTextH / 2 + lineHeight / 2;
+    const anchorX =
+      align === 'left' ? x + padX : align === 'right' ? x + w - padX : x + w / 2;
+
+    for (let i = 0; i < lines.length; i++) {
+      ctx.fillText(lines[i], anchorX, startY + i * lineHeight, Math.max(20, w - padX * 2));
+    }
+    ctx.restore();
+    return;
+  }
+
+  if (overlay.kind === 'lower_third') {
+    const accentW = Math.max(5, 8 * scaleFactor);
+    const radius = 8 * scaleFactor;
+
+    ctx.fillStyle = overlay.background_color || 'rgba(14, 12, 10, 0.86)';
+    drawRoundedRect(ctx, x, y, w, h, radius);
+    ctx.fill();
+
+    ctx.fillStyle = overlay.accent_color || '#ff6b1a';
+    drawRoundedRect(ctx, x, y, accentW, h, radius / 2);
+    ctx.fill();
+
+    const titleSize = Math.max(12, Math.round((overlay.font_size || 30) * scaleFactor));
+    const subSize = Math.max(10, Math.round(titleSize * 0.62));
+    const textX = x + accentW + 14 * scaleFactor;
+    const maxW = Math.max(20, w - accentW - 26 * scaleFactor);
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = overlay.color || '#f5efe6';
+    ctx.font = `800 ${titleSize}px ${fontFamily}`;
+    const hasSub = Boolean(overlay.subtitle?.trim());
+    const titleY = hasSub ? y + h * 0.37 : y + h * 0.5;
+    ctx.fillText(overlay.text || 'PLAYER NAME', textX, titleY, maxW);
+
+    if (hasSub) {
+      ctx.fillStyle = '#d6ccc0';
+      ctx.font = `600 ${subSize}px ${fontFamily}`;
+      ctx.fillText(overlay.subtitle, textX, y + h * 0.72, maxW);
+    }
+    ctx.restore();
+    return;
+  }
+
+  if (overlay.kind === 'scoreboard') {
+    const radius = 8 * scaleFactor;
+    const bg = overlay.background_color || 'rgba(14, 12, 10, 0.9)';
+    const accent = overlay.accent_color || '#ff6b1a';
+    const fg = overlay.color || '#f5efe6';
+
+    ctx.fillStyle = bg;
+    drawRoundedRect(ctx, x, y, w, h, radius);
+    ctx.fill();
+
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = Math.max(1.5, 2 * scaleFactor);
+    drawRoundedRect(ctx, x, y, w, h, radius);
+    ctx.stroke();
+
+    const baseSize = Math.max(11, Math.round((overlay.font_size || 24) * scaleFactor));
+    const teamFont = `800 ${baseSize}px ${fontFamily}`;
+    const scoreFont = `900 ${Math.round(baseSize * 1.15)}px ${fontFamily}`;
+    const periodFont = `700 ${Math.max(10, Math.round(baseSize * 0.72))}px ${fontFamily}`;
+
+    const midY = y + h / 2;
+    const hasPeriod = Boolean(overlay.period_label?.trim());
+    const periodW = hasPeriod ? w * 0.22 : 0;
+    const matchW = w - periodW;
+    const halfMatch = matchW / 2;
+
+    ctx.textBaseline = 'middle';
+
+    // Home team & score
+    ctx.fillStyle = fg;
+    ctx.font = teamFont;
+    ctx.textAlign = 'left';
+    ctx.fillText(overlay.home_team || 'HOME', x + 12 * scaleFactor, midY, halfMatch * 0.62);
+
+    ctx.fillStyle = accent;
+    ctx.font = scoreFont;
+    ctx.textAlign = 'right';
+    ctx.fillText(overlay.home_score || '0', x + halfMatch - 10 * scaleFactor, midY);
+
+    // Divider
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.22)';
+    ctx.fillRect(x + halfMatch - 1, y + h * 0.2, 2, h * 0.6);
+
+    // Away team & score
+    ctx.fillStyle = fg;
+    ctx.font = teamFont;
+    ctx.textAlign = 'left';
+    ctx.fillText(
+      overlay.away_team || 'AWAY',
+      x + halfMatch + 10 * scaleFactor,
+      midY,
+      halfMatch * 0.62
+    );
+
+    ctx.fillStyle = accent;
+    ctx.font = scoreFont;
+    ctx.textAlign = 'right';
+    ctx.fillText(overlay.away_score || '0', x + matchW - 10 * scaleFactor, midY);
+
+    // Period / clock badge
+    if (hasPeriod) {
+      ctx.fillStyle = accent;
+      drawRoundedRect(ctx, x + matchW, y + 3 * scaleFactor, periodW - 3 * scaleFactor, h - 6 * scaleFactor, 5 * scaleFactor);
+      ctx.fill();
+      ctx.fillStyle = '#120b06';
+      ctx.font = periodFont;
+      ctx.textAlign = 'center';
+      ctx.fillText(overlay.period_label, x + matchW + (periodW - 3 * scaleFactor) / 2, midY, periodW - 8 * scaleFactor);
+    }
+
+    ctx.restore();
+  }
+}
+
+/**
+ * Convert editor overlays into backend `ExportOverlaySpec[]`.
+ * - Text / Lower-Third / Scoreboard overlays are rasterized on an offscreen HTML5 canvas
+ *   at exact `(targetWidth, targetHeight)` export resolution into PNG base64 (`3A`, `GE5`).
+ * - Image / Logo overlays reference their backend-authoritative `asset_id` directly.
+ */
+export async function buildExportOverlaySpecs(
+  overlays: EditorOverlayItem[],
+  targetWidth: number,
+  targetHeight: number
+): Promise<ExportOverlaySpec[]> {
+  const specs: ExportOverlaySpec[] = [];
+  const safeW = Math.max(16, Math.round(targetWidth));
+  const safeH = Math.max(16, Math.round(targetHeight));
+
+  for (const overlay of overlays) {
+    if (overlay.end_time <= overlay.start_time + 1e-4) continue;
+
+    if (overlay.kind === 'image') {
+      if (!overlay.image_asset || overlay.image_asset.missing) {
+        throw new Error(`Overlay image "${overlay.image_path ?? overlay.id}" is missing from disk.`);
+      }
+      specs.push({
+        kind: 'image_asset',
+        asset_id: overlay.image_asset.asset_id,
+        start_time: overlay.start_time,
+        end_time: overlay.end_time,
+        x: overlay.x,
+        y: overlay.y,
+        width: overlay.width,
+        height: overlay.height,
+        opacity: overlay.opacity,
+      });
+      continue;
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = safeW;
+    canvas.height = safeH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Could not acquire 2D canvas context for overlay rasterization.');
+    }
+
+    // Draw at full opacity into transparent PNG; FFmpeg applies `overlay.opacity` via `colorchannelmixer`.
+    renderOverlayToContext(ctx, overlay, safeW, safeH, { applyOpacity: false });
+    const dataUrl = canvas.toDataURL('image/png');
+    specs.push({
+      kind: 'rasterized_png',
+      start_time: overlay.start_time,
+      end_time: overlay.end_time,
+      opacity: overlay.opacity,
+      png_base64: dataUrl,
+    });
+  }
+
+  return specs;
+}
