@@ -11,6 +11,7 @@
     probedDuration?: number;
     onPositionChange?: (position: number, duration: number) => void;
     settingsOpen?: boolean;
+    shortcutsEnabled?: boolean;
   }
 
   let {
@@ -21,6 +22,7 @@
     probedDuration = 0,
     onPositionChange,
     settingsOpen = false,
+    shortcutsEnabled = true,
   }: Props = $props();
 
   let videoElement = $state<HTMLVideoElement | undefined>(undefined);
@@ -37,6 +39,7 @@
   let isConverting = $state(false);
   let conversionProgress = $state(0);
   let isTranscoding = $state(false);
+  let resumeOnReturn = false;
 
   function withCacheBuster(url: string, key: string): string {
     if (!url) return '';
@@ -81,6 +84,18 @@
       isConverting = false;
       conversionProgress = 0;
       isTranscoding = false;
+    }
+  });
+
+  // Pause playback when switching away to Editor mode so audio does not bleed.
+  $effect(() => {
+    const el = untrack(() => videoElement);
+    if (!shortcutsEnabled) {
+      resumeOnReturn = Boolean(el && !el.paused);
+      if (resumeOnReturn) el?.pause();
+    } else if (resumeOnReturn) {
+      resumeOnReturn = false;
+      el?.play().catch(() => {});
     }
   });
 
@@ -151,6 +166,7 @@
 
     const handleKeydown = (e: KeyboardEvent) => {
       if (
+        !shortcutsEnabled ||
         settingsOpen ||
         isConverting ||
         isOpening ||

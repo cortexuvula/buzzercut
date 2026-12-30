@@ -33,6 +33,15 @@ pub enum AppError {
 
     #[error("Clip already in progress")]
     ClipInProgress,
+
+    #[error("Export error: {0}")]
+    Export(String),
+
+    #[error("Export already in progress")]
+    ExportInProgress,
+
+    #[error("Export cancelled")]
+    ExportCancelled,
 }
 
 impl From<rusqlite::Error> for AppError {

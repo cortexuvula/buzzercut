@@ -19,8 +19,9 @@ fn compute_cutoff(now: SystemTime, max_age_days: u64) -> Option<SystemTime> {
 ///
 /// This runs as a background task to prevent accumulation of temporary
 /// converted files during long application sessions. Before removing any
-/// candidate file, it re-checks the controller's `last_play_path` so a file
-/// that was opened mid-sweep is never deleted out from under the player.
+/// candidate file, it re-checks the controller's protected cache paths
+/// (`last_play_path` and any active Video Editor preview files) so a file
+/// that is actively open is never deleted out from under the player or editor.
 pub async fn start_cleanup_task(
     clips_dir: PathBuf,
     max_age_days: u64,
@@ -30,20 +31,37 @@ pub async fn start_cleanup_task(
 
     loop {
         interval.tick().await;
-        cleanup_old_files_with_guard(&clips_dir, max_age_days, || {
-            let controller = Arc::clone(&controller);
-            async move {
-                let ctrl = controller.lock().await;
-                ctrl.last_play_path.clone()
-            }
-        })
-        .await;
+        cleanup_old_files_for_controller(&clips_dir, max_age_days, &controller).await;
     }
+}
+
+/// Run a single cache-cleanup sweep using `controller.protected_cache_paths()`
+/// to protect the active Clipping playback file, open Video Editor preview
+/// files, and in-flight Phase 2 conversions.
+///
+/// For already-expired candidates (`modified < cutoff`), acquires a brief
+/// `Controller` lock across the final protected-path check, mtime re-check, and
+/// `remove_file` so cleanup cannot unlink a file between Phase 2 completion and
+/// Phase 3 registration.
+pub async fn cleanup_old_files_for_controller(
+    clips_dir: &Path,
+    max_age_days: u64,
+    controller: &Arc<Mutex<Controller>>,
+) {
+    cleanup_old_files_with_remover(clips_dir, max_age_days, |path, cutoff| {
+        let controller = Arc::clone(controller);
+        async move {
+            let ctrl = controller.lock().await;
+            let protected = ctrl.protected_cache_paths();
+            remove_if_unprotected_and_expired(&path, cutoff, &protected).await;
+        }
+    })
+    .await;
 }
 
 #[cfg(test)]
 async fn cleanup_old_files(clips_dir: &Path, max_age_days: u64, protected: Option<&Path>) {
-    let protected_owned = protected.map(Path::to_path_buf);
+    let protected_owned: Vec<PathBuf> = protected.map(Path::to_path_buf).into_iter().collect();
     cleanup_old_files_with_guard(clips_dir, max_age_days, || {
         let p = protected_owned.clone();
         async move { p }
@@ -51,13 +69,63 @@ async fn cleanup_old_files(clips_dir: &Path, max_age_days: u64, protected: Optio
     .await;
 }
 
+#[cfg(test)]
 async fn cleanup_old_files_with_guard<F, Fut>(
     clips_dir: &Path,
     max_age_days: u64,
     mut get_protected: F,
 ) where
     F: FnMut() -> Fut,
-    Fut: Future<Output = Option<PathBuf>>,
+    Fut: Future<Output = Vec<PathBuf>>,
+{
+    cleanup_old_files_with_remover(clips_dir, max_age_days, move |path, cutoff| {
+        let fut = get_protected();
+        async move {
+            let protected = fut.await;
+            remove_if_unprotected_and_expired(&path, cutoff, &protected).await;
+        }
+    })
+    .await;
+}
+
+async fn remove_if_unprotected_and_expired(
+    path: &Path,
+    cutoff: SystemTime,
+    protected_paths: &[PathBuf],
+) {
+    for protected_path in protected_paths {
+        if files_equal(path, protected_path).await {
+            return;
+        }
+    }
+
+    // Re-check file type and mtime right before deletion in case a cache hit
+    // refreshed mtime or a re-conversion atomically replaced the file.
+    if let Ok(fresh_meta) = tokio::fs::symlink_metadata(path).await {
+        if !fresh_meta.file_type().is_file() {
+            return;
+        }
+        if let Ok(fresh_mtime) = fresh_meta.modified() {
+            if fresh_mtime >= cutoff {
+                return;
+            }
+        }
+    }
+
+    match tokio::fs::remove_file(path).await {
+        Ok(_) => println!("[cleanup] Removed old converted file: {}", path.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => eprintln!("[cleanup] Failed to remove {}: {}", path.display(), e),
+    }
+}
+
+async fn cleanup_old_files_with_remover<F, Fut>(
+    clips_dir: &Path,
+    max_age_days: u64,
+    mut try_remove_expired: F,
+) where
+    F: FnMut(PathBuf, SystemTime) -> Fut,
+    Fut: Future<Output = ()>,
 {
     let Some(cutoff) = compute_cutoff(SystemTime::now(), max_age_days) else {
         // Clock skew near UNIX_EPOCH or huge max_age_days: nothing can be older.
@@ -152,30 +220,7 @@ async fn cleanup_old_files_with_guard<F, Fut>(
             continue;
         }
 
-        // Re-check protected `last_play_path` immediately before deletion to
-        // close the TOCTOU window if the user just opened this cached file.
-        if let Some(protected_path) = get_protected().await {
-            if files_equal(&path, &protected_path).await {
-                continue;
-            }
-        }
-
-        // Re-check mtime once more right before deletion in case a cache hit
-        // refreshed mtime while the video was opening (before last_play_path
-        // was committed in Phase 3).
-        if let Ok(fresh_meta) = tokio::fs::symlink_metadata(&path).await {
-            if let Ok(fresh_mtime) = fresh_meta.modified() {
-                if fresh_mtime >= cutoff {
-                    continue;
-                }
-            }
-        }
-
-        match tokio::fs::remove_file(&path).await {
-            Ok(_) => println!("[cleanup] Removed old converted file: {}", path.display()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => eprintln!("[cleanup] Failed to remove {}: {}", path.display(), e),
-        }
+        try_remove_expired(path, cutoff).await;
     }
 }
 
@@ -516,7 +561,7 @@ mod tests {
             let file_clone = file_clone.clone();
             async move {
                 calls_ref.fetch_add(1, Ordering::SeqCst);
-                Some(file_clone)
+                vec![file_clone]
             }
         })
         .await;
@@ -525,6 +570,58 @@ mod tests {
         assert!(
             file.exists(),
             "file protected at pre-delete re-check must survive"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cleanup_for_controller_protects_in_flight_preview_path() {
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("config.json");
+        let db_path = temp_dir.path().join("clips.db");
+        let clips_dir = temp_dir.path().join("clips");
+        let controller = Arc::new(Mutex::new(
+            Controller::with_paths(config_path, db_path, clips_dir.clone()).unwrap(),
+        ));
+
+        let in_flight_file = clips_dir.join("in_flight.converted.mp4");
+        let stale_file = clips_dir.join("stale.converted.mp4");
+        fs::write(&in_flight_file, "in flight").unwrap();
+        fs::write(&stale_file, "stale").unwrap();
+
+        let old_time = SystemTime::now() - Duration::from_secs(10 * 24 * 60 * 60);
+        for f in [&in_flight_file, &stale_file] {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(f)
+                .unwrap()
+                .set_modified(old_time)
+                .unwrap();
+        }
+
+        {
+            let mut ctrl = controller.lock().await;
+            ctrl.track_in_flight_preview_path(&in_flight_file);
+        }
+
+        cleanup_old_files_for_controller(&clips_dir, 7, &controller).await;
+        assert!(
+            in_flight_file.exists(),
+            "in-flight preview cache file must not be deleted"
+        );
+        assert!(
+            !stale_file.exists(),
+            "unprotected stale converted file should be deleted"
+        );
+
+        // Once untracked, the expired file can be removed on the next sweep.
+        {
+            let mut ctrl = controller.lock().await;
+            ctrl.untrack_in_flight_preview_path(&in_flight_file);
+        }
+        cleanup_old_files_for_controller(&clips_dir, 7, &controller).await;
+        assert!(
+            !in_flight_file.exists(),
+            "expired file should be deleted after in-flight guard releases"
         );
     }
 }

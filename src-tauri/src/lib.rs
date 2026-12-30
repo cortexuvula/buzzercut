@@ -3,6 +3,7 @@ pub mod clipper;
 pub mod commands;
 pub mod controller;
 pub mod converter;
+pub mod editor;
 pub mod error;
 pub mod settings;
 pub mod storage;

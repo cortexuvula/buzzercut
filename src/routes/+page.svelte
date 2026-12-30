@@ -5,6 +5,7 @@
   import { stat } from '@tauri-apps/plugin-fs';
   import VideoPlayer from '$lib/components/VideoPlayer.svelte';
   import SettingsDialog from '$lib/components/SettingsDialog.svelte';
+  import VideoEditor from '$lib/components/VideoEditor.svelte';
   import type { Settings, Clip } from '$lib/types';
 
   const WEB_COMPATIBLE_EXTENSIONS = new Set(['mp4', 'webm', 'ogg', 'ogv', 'm4v']);
@@ -15,12 +16,17 @@
   }
 
   let videoPath = $state('');
+  let sourceVideoPath = $state('');
   let streamUrl = $state('');
   let loadId = $state(0);
   let probedDuration = $state(0);
   let duration = $state(0);
   let position = $state(0);
   let clips: Clip[] = $state([]);
+
+  // Mode toggle between Clipping workspace and Highlight Video Editor
+  let mode = $state<'clip' | 'editor'>('clip');
+  let isExporting = $state(false);
 
   // In-flight operation guards
   let isOpening = $state(false);
@@ -129,6 +135,7 @@
         probedDuration = response.duration;
         duration = response.duration;
         videoPath = response.play_path;
+        sourceVideoPath = response.source_path;
         streamUrl = response.stream_url;
         loadId += 1;
         clipsRequestId += 1;
@@ -202,9 +209,9 @@
         console.error('Failed to load settings:', e);
       });
 
-    // Register global shortcuts
+    // Register global shortcuts (disabled in Editor mode per GE9)
     const handleKeydown = async (e: KeyboardEvent) => {
-      if (settingsOpen || isOpening || isClipping) return;
+      if (mode !== 'clip' || settingsOpen || isOpening || isClipping) return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.repeat) return;
 
@@ -235,9 +242,9 @@
     window.addEventListener('keydown', handleKeydown);
 
     // Refresh clips list every 3 seconds to detect manual deletions
-    // Skip refresh when app is not visible or opening a video
+    // Skip refresh when app is not visible, opening a video, or in Editor mode
     clipsRefreshInterval = setInterval(async () => {
-      if (videoPath && !isOpening && !document.hidden) {
+      if (mode === 'clip' && videoPath && !isOpening && !document.hidden) {
         await refreshClips();
       }
     }, 3000);
@@ -250,8 +257,8 @@
   });
 </script>
 
-<div class="main-layout" data-theme={settings.theme}>
-  <div class="video-section" inert={settingsOpen}>
+<div class="main-layout" class:editor-mode={mode === 'editor'} data-theme={settings.theme}>
+  <div class="video-section" class:hidden-mode={mode === 'editor'} inert={settingsOpen || mode === 'editor'}>
     <div class="video-wrapper">
       <VideoPlayer
         {videoPath}
@@ -261,6 +268,7 @@
         {probedDuration}
         {onPositionChange}
         {settingsOpen}
+        shortcutsEnabled={mode === 'clip'}
       />
     </div>
 
@@ -283,8 +291,19 @@
     {/if}
   </div>
 
-  <div class="clips-section" inert={settingsOpen}>
-    <h2>Saved Clips ({clips.length})</h2>
+  <div class="clips-section" class:hidden-mode={mode === 'editor'} inert={settingsOpen || mode === 'editor'}>
+    <div class="clips-header">
+      <h2>Saved Clips ({clips.length})</h2>
+      <button
+        type="button"
+        class="editor-launch-btn"
+        class:primary={clips.length > 0}
+        onclick={() => { mode = 'editor'; }}
+        disabled={isOpening || isClipping}
+      >
+        {clips.length > 0 ? `Make Video (${clips.length})` : 'Open Editor'}
+      </button>
+    </div>
     {#if clips.length === 0}
       <p class="placeholder">
         {videoPath ? `No clips yet — press ${settings.clip_key.toUpperCase()} to save one` : 'Open a video to see clips'}
@@ -313,6 +332,22 @@
       </ul>
     {/if}
   </div>
+
+  {#if mode === 'editor'}
+    <VideoEditor
+      {sourceVideoPath}
+      currentVideoClips={clips}
+      outputDir={settings.output_dir}
+      bind:isExporting={isExporting}
+      onBack={() => {
+        mode = 'clip';
+        if (videoPath) {
+          refreshClips();
+        }
+      }}
+      onToast={showToast}
+    />
+  {/if}
 
   {#if toastMessage}
     <div
@@ -528,8 +563,33 @@
 
   .clips-section h2 {
     flex-shrink: 0;
-    margin: 0 0 1rem;
+    margin: 0;
     color: var(--accent-text);
+  }
+
+  .clips-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    margin-bottom: 1rem;
+    flex-shrink: 0;
+    flex-wrap: wrap;
+  }
+
+  .editor-launch-btn {
+    padding: 0.4rem 0.75rem;
+    min-height: 2.15rem;
+    font-size: 0.85rem;
+  }
+
+  .hidden-mode {
+    display: none !important;
+  }
+
+  .main-layout.editor-mode {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
   }
 
   .clips-section .placeholder {
