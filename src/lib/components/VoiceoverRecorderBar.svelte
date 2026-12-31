@@ -12,13 +12,15 @@
     onClose: () => void;
     onSaved: () => void;
     onToast: (message: string, type?: 'success' | 'error') => void;
+    onUnlockAudio?: () => void;
   }
 
-  let { store, open, disabled = false, onClose, onSaved, onToast }: Props = $props();
+  let { store, open, disabled = false, onClose, onSaved, onToast, onUnlockAudio }: Props = $props();
   let devices = $state<AudioInputDevice[]>([]);
   let deviceId = $state('');
   let refreshing = $state(false);
   let listenersReady = $state(false);
+  let listenerError = $state<string | null>(null);
   let countdownEnabled = $state(true);
   let countdown = $state(3);
   let error = $state<string | null>(null);
@@ -28,6 +30,7 @@
   let deviceName = $state('');
   let discarding = $state(false);
   let mounted = false;
+  let registeringListeners = false;
   let generation = 0;
   let activeRecordingId: string | null = null;
   let countdownTimer: ReturnType<typeof setInterval> | null = null;
@@ -35,6 +38,7 @@
   let saveTask: Promise<void> | null = null;
   let cancelTask: Promise<void> | null = null;
   let pendingLevel: { payload: VoiceoverLevelEvent; now: number } | null = null;
+  const unlisteners: UnlistenFn[] = [];
 
   const busy = $derived(store.voiceoverState !== 'idle');
   const recording = $derived(store.voiceoverState === 'recording');
@@ -72,7 +76,12 @@
   }
 
   $effect(() => {
-    if (open) untrack(() => { void refreshDevices(); });
+    if (open) {
+      untrack(() => {
+        void ensureListeners();
+        void refreshDevices();
+      });
+    }
   });
 
   function clearCountdown() {
@@ -143,20 +152,28 @@
 
   async function beginCapture(token: number) {
     const recordingId = activeRecordingId;
-    if (!mounted || token !== generation || !recordingId) return;
+    if (!mounted || disabled || token !== generation || !recordingId) return;
     store.voiceoverState = 'starting';
     try {
       startupTask = api.startVoiceoverRecording(deviceId || null, recordingId);
       const info = await startupTask;
       if (!mounted || token !== generation) return;
       deviceName = info.device_name;
-      store.voiceoverClockOriginMs = performance.now();
-      store.voiceoverState = 'recording';
-      // Early level events can arrive before the command reply.
+      const now = performance.now();
+      // Early level events can arrive before the command reply; anchor the clock
+      // directly from the first PCM timestamp so steady-state sync can slew smoothly.
       const earlyLevel = pendingLevel;
-      if (earlyLevel) {
-        store.syncVoiceoverElapsed(earlyLevel.payload.elapsed_secs, earlyLevel.now);
+      if (earlyLevel && Number.isFinite(earlyLevel.payload.elapsed_secs) && earlyLevel.payload.elapsed_secs >= 0) {
+        store.voiceoverClockOriginMs = earlyLevel.now - earlyLevel.payload.elapsed_secs * 1000;
+        store.voiceoverElapsed = Math.max(
+          0,
+          earlyLevel.payload.elapsed_secs,
+          (now - store.voiceoverClockOriginMs) / 1000
+        );
+      } else {
+        store.voiceoverClockOriginMs = now;
       }
+      store.voiceoverState = 'recording';
       store.shuttleRate = 1;
       store.isPlaying = store.clips.length > 0 && store.voiceoverStartTime < store.totalDuration;
     } catch (cause) {
@@ -173,6 +190,7 @@
 
   function record() {
     if (busy || disabled || refreshing || !listenersReady || devices.length === 0) return;
+    onUnlockAudio?.();
     const token = ++generation;
     activeRecordingId = crypto.getRandomValues(new Uint32Array(4)).join('-');
     error = null;
@@ -190,6 +208,7 @@
     countdown = 3;
     store.voiceoverState = 'countdown';
     countdownTimer = setInterval(() => {
+      if (disabled) return;
       countdown -= 1;
       if (countdown <= 0) {
         clearCountdown();
@@ -230,44 +249,63 @@
     return saveTask;
   }
 
-  onMount(() => {
-    mounted = true;
-    const unlisteners: UnlistenFn[] = [];
+  async function ensureListeners() {
+    if (!mounted || listenersReady || registeringListeners) return;
+    registeringListeners = true;
+    listenerError = null;
+    const registered: UnlistenFn[] = [];
     async function register<T>(name: string, handler: (payload: T) => void) {
       const unlisten = await listen<T>(name, (event) => { if (mounted) handler(event.payload); });
-      if (!mounted) unlisten();
-      else unlisteners.push(unlisten);
+      registered.push(unlisten);
     }
-    void Promise.all([
-      register<VoiceoverLevelEvent>('voiceover-level', (payload) => {
-        if (payload.recording_id !== activeRecordingId) return;
-        if (store.voiceoverState !== 'starting' && store.voiceoverState !== 'recording') return;
-        const now = performance.now();
-        pendingLevel = { payload, now };
-        level = Number.isFinite(payload.level) ? Math.max(0, Math.min(1, payload.level)) : 0;
-        peak = Number.isFinite(payload.peak) ? Math.max(0, Math.min(1, payload.peak)) : 0;
-        if (level > 0.003 || peak > 0.01) lastSignalElapsed = payload.elapsed_secs;
-        store.syncVoiceoverElapsed(payload.elapsed_secs, now);
-      }),
-      register<VoiceoverErrorEvent>('voiceover-error', (payload) => {
-        if (payload.recording_id !== activeRecordingId) return;
-        if (store.voiceoverState === 'idle' || discarding) return;
-        const message = payload.message;
-        void (async () => {
-          await cancelRecording().catch(() => {});
-          if (!mounted) return;
-          error = describeError(message);
-          onToast(`Voiceover stopped: ${message}`, 'error');
-        })();
-      }),
-    ]).then(() => { if (mounted) listenersReady = true; })
-      .catch((cause) => { if (mounted) error = describeError(cause); });
+    try {
+      await Promise.all([
+        register<VoiceoverLevelEvent>('voiceover-level', (payload) => {
+          if (payload.recording_id !== activeRecordingId) return;
+          if (store.voiceoverState !== 'starting' && store.voiceoverState !== 'recording') return;
+          const now = performance.now();
+          pendingLevel = { payload, now };
+          level = Number.isFinite(payload.level) ? Math.max(0, Math.min(1, payload.level)) : 0;
+          peak = Number.isFinite(payload.peak) ? Math.max(0, Math.min(1, payload.peak)) : 0;
+          if (level > 0.003 || peak > 0.01) lastSignalElapsed = payload.elapsed_secs;
+          store.syncVoiceoverElapsed(payload.elapsed_secs, now);
+        }),
+        register<VoiceoverErrorEvent>('voiceover-error', (payload) => {
+          if (payload.recording_id !== activeRecordingId) return;
+          if (store.voiceoverState === 'idle' || store.voiceoverState === 'saving' || discarding) return;
+          const message = payload.message;
+          void (async () => {
+            await cancelRecording().catch(() => {});
+            if (!mounted) return;
+            error = describeError(message);
+            onToast(`Voiceover stopped: ${message}`, 'error');
+          })();
+        }),
+      ]);
+      if (!mounted) {
+        for (const unlisten of registered) unlisten();
+        return;
+      }
+      unlisteners.push(...registered);
+      listenersReady = true;
+    } catch (cause) {
+      for (const unlisten of registered) unlisten();
+      if (mounted) listenerError = describeError(cause);
+    } finally {
+      registeringListeners = false;
+    }
+  }
+
+  onMount(() => {
+    mounted = true;
+    void ensureListeners();
 
     return () => {
       mounted = false;
       clearCountdown();
       void cancelRecording().catch((cause) => console.error('Failed to cancel voiceover on exit:', cause));
       for (const unlisten of unlisteners) unlisten();
+      unlisteners.length = 0;
     };
   });
 </script>
@@ -295,7 +333,7 @@
     </div>
     <div class="recorder-row options-row">
       <label><input type="checkbox" bind:checked={countdownEnabled} disabled={busy || disabled} /> 3s countdown</label>
-      <label><input type="checkbox" checked={!store.voiceoverMuteTimeline} onchange={(event) => { store.voiceoverMuteTimeline = !event.currentTarget.checked; }} disabled={disabled} /> Hear timeline audio</label>
+      <label><input type="checkbox" checked={!store.voiceoverMuteTimeline} onchange={(event) => { const hear = event.currentTarget.checked; if (hear) onUnlockAudio?.(); store.voiceoverMuteTimeline = !hear; }} disabled={disabled} /> Hear timeline audio</label>
       <span class="session-status" role="status" title={deviceName}>
         {#if recording}<span class="rec-label">REC</span> Recording to A2
         {:else if store.voiceoverState === 'countdown'}Starting in {countdown}…
@@ -314,7 +352,7 @@
         {/if}
       </div>
     </div>
-    {#if error}<p class="error-banner" role="alert">{error}</p>
+    {#if listenerError || error}<p class="error-banner" role="alert">{listenerError ?? error}</p>
     {:else if silent}<p class="signal-hint" role="status">No signal detected — check microphone</p>{/if}
   </section>
 {/if}

@@ -4939,7 +4939,13 @@ async fn test_voiceover_cancel_and_release_lifecycle_across_all_phases() {
     let ctrl_cancel = ctrl.clone();
     let cancel_task =
         tokio::spawn(async move { commands::cancel_voiceover_recording_logic(ctrl_cancel).await });
-    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !ctrl.lock().await.is_voiceover_cancelling() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("cancel should signal active voiceover before releasing barrier");
     tokio::task::spawn_blocking(move || release_b1.wait())
         .await
         .unwrap();
@@ -4980,11 +4986,18 @@ async fn test_voiceover_cancel_and_release_lifecycle_across_all_phases() {
         .await
         .unwrap();
 
+    let gen_before_b2 = ctrl.lock().await.editor_generation();
     let ctrl_rel = ctrl.clone();
     let srv_rel = server.clone();
     let rel_task =
         tokio::spawn(async move { commands::release_editor_assets_logic(ctrl_rel, srv_rel).await });
-    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while ctrl.lock().await.editor_generation() == gen_before_b2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("release_editor_assets should bump generation before releasing barrier");
     tokio::task::spawn_blocking(move || release_b2.wait())
         .await
         .unwrap();
@@ -5035,13 +5048,20 @@ async fn test_voiceover_cancel_and_release_lifecycle_across_all_phases() {
     });
 
     stop_entered_c.wait().await;
+    let gen_before_c = ctrl.lock().await.editor_generation();
     let ctrl_rel_c = ctrl.clone();
     let srv_rel_c = server.clone();
     let rel_task_c =
         tokio::spawn(
             async move { commands::release_editor_assets_logic(ctrl_rel_c, srv_rel_c).await },
         );
-    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while ctrl.lock().await.editor_generation() == gen_before_c {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("release_editor_assets should bump generation before releasing barrier");
     stop_release_c.wait().await;
 
     let stop_err_c = stop_task_c.await.unwrap().unwrap_err();
@@ -5091,7 +5111,13 @@ async fn test_voiceover_cancel_and_release_lifecycle_across_all_phases() {
         tokio::spawn(
             async move { commands::cancel_voiceover_recording_logic(ctrl_cancel_d).await },
         );
-    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !ctrl.lock().await.is_voiceover_cancelling() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("cancel should signal stopping voiceover before releasing barrier");
     stop_release_d.wait().await;
 
     let stop_err_d = stop_task_d.await.unwrap().unwrap_err();

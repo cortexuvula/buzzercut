@@ -84,8 +84,10 @@ fn encode_wav_header(sample_rate: u32, channels: u16, data_bytes: u32) -> [u8; 4
 
 /// Streaming 16-bit PCM mono WAV writer backed by an RAII sibling temp file.
 struct WavPcmMonoWriter {
-    guard: TempFileGuard,
+    /// Declared before `guard` so Rust closes the file handle before `TempFileGuard`
+    /// removes the sibling temp file on cancel/error/short-take drop (critical on Windows).
     writer: BufWriter<File>,
+    guard: TempFileGuard,
     sample_rate: u32,
     written_frames: u64,
 }
@@ -107,8 +109,8 @@ impl WavPcmMonoWriter {
         let placeholder = encode_wav_header(sample_rate, 1, 0);
         writer.write_all(&placeholder)?;
         Ok(Self {
-            guard,
             writer,
+            guard,
             sample_rate,
             written_frames: 0,
         })
@@ -195,6 +197,7 @@ pub struct VoiceoverPcmSink {
     tx: SyncSender<Vec<i16>>,
     channels: usize,
     aborted: Arc<AtomicBool>,
+    cancel_writer: Arc<AtomicBool>,
     fatal_error: Arc<Mutex<Option<String>>>,
     event_tx: tokio::sync::mpsc::Sender<VoiceoverEvent>,
 }
@@ -204,6 +207,7 @@ impl VoiceoverPcmSink {
         tx: SyncSender<Vec<i16>>,
         channels: usize,
         aborted: Arc<AtomicBool>,
+        cancel_writer: Arc<AtomicBool>,
         fatal_error: Arc<Mutex<Option<String>>>,
         event_tx: tokio::sync::mpsc::Sender<VoiceoverEvent>,
     ) -> Self {
@@ -211,14 +215,23 @@ impl VoiceoverPcmSink {
             tx,
             channels: channels.max(1),
             aborted,
+            cancel_writer,
             fatal_error,
             event_tx,
         }
     }
 
-    /// Downmix interleaved `f32` samples (`[-1.0, 1.0]`) to mono `i16` and enqueue non-blockingly.
-    pub fn push_interleaved_f32(&self, interleaved: &[f32]) {
-        if interleaved.is_empty() || self.aborted.load(Ordering::Acquire) {
+    /// Downmix interleaved samples of any CPAL PCM sample type directly to mono `i16`
+    /// without an intermediate `Vec<f32>` allocation on the audio callback thread.
+    fn push_interleaved_samples<T>(&self, interleaved: &[T])
+    where
+        T: Sample,
+        f32: FromSample<T>,
+    {
+        if interleaved.is_empty()
+            || self.aborted.load(Ordering::Acquire)
+            || self.cancel_writer.load(Ordering::Acquire)
+        {
             return;
         }
         let ch = self.channels;
@@ -230,7 +243,8 @@ impl VoiceoverPcmSink {
         let inv_ch = 1.0_f32 / (ch as f32);
         for frame in interleaved.chunks_exact(ch) {
             let mut sum = 0.0_f32;
-            for &s in frame {
+            for &raw in frame {
+                let s = f32::from_sample(raw);
                 sum += if s.is_finite() { s } else { 0.0 };
             }
             let avg = (sum * inv_ch).clamp(-1.0, 1.0);
@@ -246,9 +260,17 @@ impl VoiceoverPcmSink {
         self.push_mono_i16(mono);
     }
 
+    /// Downmix interleaved `f32` samples (`[-1.0, 1.0]`) to mono `i16` and enqueue non-blockingly.
+    pub fn push_interleaved_f32(&self, interleaved: &[f32]) {
+        self.push_interleaved_samples(interleaved);
+    }
+
     /// Submit pre-mixed mono `i16` samples non-blockingly.
     pub fn push_mono_i16(&self, mono: Vec<i16>) {
-        if mono.is_empty() || self.aborted.load(Ordering::Acquire) {
+        if mono.is_empty()
+            || self.aborted.load(Ordering::Acquire)
+            || self.cancel_writer.load(Ordering::Acquire)
+        {
             return;
         }
         match self.tx.try_send(mono) {
@@ -260,13 +282,17 @@ impl VoiceoverPcmSink {
                 );
             }
             Err(TrySendError::Disconnected(_)) => {
-                // If the writer already recorded a disk I/O error, preserve it.
-                let already_recorded = self
-                    .fatal_error
-                    .lock()
-                    .ok()
-                    .is_some_and(|guard| guard.is_some());
-                if !already_recorded && !self.aborted.load(Ordering::Acquire) {
+                if self.cancel_writer.load(Ordering::Acquire)
+                    || self.aborted.load(Ordering::Acquire)
+                {
+                    return;
+                }
+                // Non-blocking check so the real-time audio callback never blocks on the mutex.
+                let already_recorded = match self.fatal_error.try_lock() {
+                    Ok(guard) => guard.is_some(),
+                    Err(_) => true,
+                };
+                if !already_recorded {
                     self.report_error(
                         "Audio writer stopped unexpectedly while recording voiceover".to_string(),
                     );
@@ -275,21 +301,72 @@ impl VoiceoverPcmSink {
         }
     }
 
-    /// Record a fatal capture error and notify the frontend once.
+    /// Record a fatal capture error and notify the frontend once without blocking
+    /// the real-time audio callback thread.
+    ///
+    /// Publishes `fatal_error` before setting `aborted = true` so the writer thread
+    /// never observes `aborted == true` while `fatal_error` is still `None`.
     pub fn report_error(&self, message: String) {
-        if self.aborted.swap(true, Ordering::AcqRel) {
+        if self.cancel_writer.load(Ordering::Acquire) || self.aborted.load(Ordering::Acquire) {
             return;
         }
-        if let Ok(mut guard) = self.fatal_error.lock() {
-            if guard.is_none() {
-                *guard = Some(message.clone());
+        let recorded = match self.fatal_error.try_lock() {
+            Ok(mut guard) => {
+                if guard.is_none() {
+                    *guard = Some(message.clone());
+                    true
+                } else {
+                    false
+                }
             }
+            Err(_) => false,
+        };
+        self.aborted.store(true, Ordering::Release);
+        if recorded {
+            let _ = self.event_tx.try_send(VoiceoverEvent::Error(message));
         }
-        let _ = self.event_tx.try_send(VoiceoverEvent::Error(message));
     }
 
     pub fn is_aborted(&self) -> bool {
         self.aborted.load(Ordering::Acquire)
+    }
+}
+
+/// Running RMS/peak accumulator shared by chunk arrival and timeout meter flushes.
+#[derive(Default)]
+struct MeterAccumulator {
+    acc_sq: f64,
+    acc_count: u64,
+    acc_peak: f32,
+}
+
+impl MeterAccumulator {
+    fn push_samples(&mut self, samples: &[i16]) {
+        for &s in samples {
+            let norm = (f32::from(s) / f32::from(i16::MAX)).abs().min(1.0);
+            self.acc_sq += f64::from(norm) * f64::from(norm);
+            self.acc_count += 1;
+            if norm > self.acc_peak {
+                self.acc_peak = norm;
+            }
+        }
+    }
+
+    fn take_level(&mut self, elapsed_secs: f64) -> VoiceoverLevelEvent {
+        let level = if self.acc_count > 0 {
+            (self.acc_sq / self.acc_count as f64).sqrt().min(1.0) as f32
+        } else {
+            0.0
+        };
+        let peak = self.acc_peak;
+        self.acc_sq = 0.0;
+        self.acc_count = 0;
+        self.acc_peak = 0.0;
+        VoiceoverLevelEvent {
+            elapsed_secs,
+            level,
+            peak,
+        }
     }
 }
 
@@ -424,6 +501,7 @@ pub fn start_recording_with_backend(
             pcm_tx,
             channels,
             Arc::clone(&aborted_for_factory),
+            Arc::clone(&cancel_for_factory),
             Arc::clone(&fatal_for_factory),
             event_for_factory.clone(),
         );
@@ -438,9 +516,7 @@ pub fn start_recording_with_backend(
             .name("buzzercut-vo-writer".to_string())
             .spawn(move || -> AppResult<Option<VoiceoverRecordingResult>> {
                 let mut last_meter = Instant::now();
-                let mut acc_sq = 0.0_f64;
-                let mut acc_count = 0u64;
-                let mut acc_peak = 0.0_f32;
+                let mut meter = MeterAccumulator::default();
 
                 loop {
                     if cancel_flag.load(Ordering::Acquire) {
@@ -454,40 +530,29 @@ pub fn start_recording_with_backend(
                             }
                             if let Err(err) = wav_writer.write_mono_i16(&chunk) {
                                 let msg = err.to_string();
-                                aborted_flag.store(true, Ordering::Release);
-                                if let Ok(mut g) = fatal_err.lock() {
+                                let recorded = if let Ok(mut g) = fatal_err.lock() {
                                     if g.is_none() {
                                         *g = Some(msg.clone());
+                                        true
+                                    } else {
+                                        false
                                     }
+                                } else {
+                                    false
+                                };
+                                aborted_flag.store(true, Ordering::Release);
+                                if recorded {
+                                    let _ = meter_tx.try_send(VoiceoverEvent::Error(msg));
                                 }
-                                let _ = meter_tx.try_send(VoiceoverEvent::Error(msg));
                                 return Err(err);
                             }
 
-                            for &s in &chunk {
-                                let norm = (f32::from(s) / f32::from(i16::MAX)).abs().min(1.0);
-                                acc_sq += f64::from(norm) * f64::from(norm);
-                                acc_count += 1;
-                                if norm > acc_peak {
-                                    acc_peak = norm;
-                                }
-                            }
+                            meter.push_samples(&chunk);
 
                             if last_meter.elapsed() >= METER_INTERVAL {
-                                let rms = if acc_count > 0 {
-                                    (acc_sq / acc_count as f64).sqrt().min(1.0) as f32
-                                } else {
-                                    0.0
-                                };
-                                let _ =
-                                    meter_tx.try_send(VoiceoverEvent::Level(VoiceoverLevelEvent {
-                                        elapsed_secs: wav_writer.duration_secs(),
-                                        level: rms,
-                                        peak: acc_peak,
-                                    }));
-                                acc_sq = 0.0;
-                                acc_count = 0;
-                                acc_peak = 0.0;
+                                let _ = meter_tx.try_send(VoiceoverEvent::Level(
+                                    meter.take_level(wav_writer.duration_secs()),
+                                ));
                                 last_meter = Instant::now();
                             }
                         }
@@ -496,12 +561,9 @@ pub fn start_recording_with_backend(
                                 break;
                             }
                             if last_meter.elapsed() >= METER_INTERVAL {
-                                let _ =
-                                    meter_tx.try_send(VoiceoverEvent::Level(VoiceoverLevelEvent {
-                                        elapsed_secs: wav_writer.duration_secs(),
-                                        level: 0.0,
-                                        peak: 0.0,
-                                    }));
+                                let _ = meter_tx.try_send(VoiceoverEvent::Level(
+                                    meter.take_level(wav_writer.duration_secs()),
+                                ));
                                 last_meter = Instant::now();
                             }
                         }
@@ -517,6 +579,12 @@ pub fn start_recording_with_backend(
                     if let Some(ref msg) = *guard {
                         return Err(AppError::Voiceover(msg.clone()));
                     }
+                }
+
+                if aborted_flag.load(Ordering::Acquire) {
+                    return Err(AppError::Voiceover(
+                        "Voiceover recording aborted due to an audio capture error".to_string(),
+                    ));
                 }
 
                 let res = wav_writer.finalize(&final_target)?;
@@ -604,6 +672,13 @@ fn device_display_name(device: &cpal::Device, fallback_idx: usize) -> String {
 
 fn enumerate_cpal_devices(host: &cpal::Host) -> AppResult<Vec<(AudioInputDevice, cpal::Device)>> {
     let default_device = host.default_input_device();
+    // Resolve the default device's concrete `DeviceId` so matching works on Windows WASAPI,
+    // where `default_input_device()` returns `DeviceHandle::DefaultInput` and `PartialEq`
+    // against enumerated `DeviceHandle::Specific` endpoints always returns `false`.
+    let default_device_id = default_device
+        .as_ref()
+        .and_then(|d| d.id().ok())
+        .map(|id| id.to_string());
 
     let devices_iter = host.input_devices().map_err(|e| {
         AppError::Voiceover(format!("Failed to enumerate audio input devices: {}", e))
@@ -616,16 +691,19 @@ fn enumerate_cpal_devices(host: &cpal::Host) -> AppResult<Vec<(AudioInputDevice,
     for (idx, device) in devices_iter.enumerate() {
         let name = device_display_name(&device, idx);
         let occurrence = name_counts.entry(name.clone()).or_insert(0);
-        let id = device
-            .id()
-            .map(|id| id.to_string())
-            .unwrap_or_else(|_| format!("mic:{}:{}", *occurrence, name));
+        let device_id = device.id().ok().map(|id| id.to_string());
+        let id = device_id
+            .clone()
+            .unwrap_or_else(|| format!("mic:{}:{}", *occurrence, name));
         *occurrence += 1;
 
         let is_default = if !default_marked {
-            default_device
-                .as_ref()
-                .is_some_and(|default| default == &device)
+            match (&default_device_id, &device_id) {
+                (Some(def_id), Some(dev_id)) => def_id == dev_id,
+                _ => default_device
+                    .as_ref()
+                    .is_some_and(|default| default == &device),
+            }
         } else {
             false
         };
@@ -641,6 +719,27 @@ fn enumerate_cpal_devices(host: &cpal::Host) -> AppResult<Vec<(AudioInputDevice,
             },
             device,
         ));
+    }
+
+    // If the OS reports a valid default input device that was omitted from `input_devices()`
+    // (e.g., Linux ALSA virtual `"default"` missing from `snd_device_name_hint`), prepend it
+    // so both device listing and default capture use the real system default instead of `out[0]`.
+    if !default_marked && !out.is_empty() {
+        if let (Some(default_dev), Some(id)) = (default_device, default_device_id) {
+            let name = device_display_name(&default_dev, 0);
+            out.insert(
+                0,
+                (
+                    AudioInputDevice {
+                        id,
+                        name,
+                        is_default: true,
+                    },
+                    default_dev,
+                ),
+            );
+            default_marked = true;
+        }
     }
 
     if !default_marked {
@@ -670,6 +769,78 @@ fn is_supported_pcm_format(fmt: SampleFormat) -> bool {
     )
 }
 
+/// Ordering key for selecting the best supported PCM input configuration (lower wins).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct InputConfigRank {
+    low_bit_depth: u8,
+    low_sample_rate: u8,
+    format_rank: u8,
+    rate_tier: u8,
+    rate_tiebreak: u32,
+    channel_tier: u8,
+    channels: u16,
+}
+
+/// Select the best supported PCM input config across both continuous and discrete
+/// `SupportedStreamConfigRange` entries, preferring F32/I16, 48 kHz / 44.1 kHz, and mono/stereo.
+fn select_best_pcm_input_config<I>(ranges: I) -> Option<SupportedStreamConfig>
+where
+    I: IntoIterator<Item = cpal::SupportedStreamConfigRange>,
+{
+    let mut best: Option<(InputConfigRank, SupportedStreamConfig)> = None;
+
+    for range in ranges {
+        let fmt = range.sample_format();
+        if !is_supported_pcm_format(fmt) || range.channels() == 0 {
+            continue;
+        }
+        let format_rank: u8 = match fmt {
+            SampleFormat::F32 => 0,
+            SampleFormat::I16 => 1,
+            SampleFormat::I24 | SampleFormat::I32 => 2,
+            SampleFormat::F64 => 3,
+            _ => 4,
+        };
+        let target_rate = if range.min_sample_rate() <= 48_000 && range.max_sample_rate() >= 48_000
+        {
+            48_000
+        } else if range.min_sample_rate() <= 44_100 && range.max_sample_rate() >= 44_100 {
+            44_100
+        } else {
+            range.max_sample_rate()
+        };
+        if target_rate == 0 {
+            continue;
+        }
+        let (rate_tier, rate_tiebreak): (u8, u32) = match target_rate {
+            48_000 => (0, 0),
+            44_100 => (1, 0),
+            r if r > 44_100 => (2, r.abs_diff(48_000)),
+            r => (3, u32::MAX - r),
+        };
+        let channel_tier: u8 = match range.channels() {
+            1 => 0,
+            2 => 1,
+            _ => 2,
+        };
+        let rank = InputConfigRank {
+            low_bit_depth: u8::from(format_rank > 3),
+            low_sample_rate: u8::from(rate_tier == 3),
+            format_rank,
+            rate_tier,
+            rate_tiebreak,
+            channel_tier,
+            channels: range.channels(),
+        };
+        let candidate = range.with_sample_rate(target_rate);
+        if best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank) {
+            best = Some((rank, candidate));
+        }
+    }
+
+    best.map(|(_, cfg)| cfg)
+}
+
 /// Negotiate a supported PCM input stream config: try `default_input_config()` first,
 /// then fall back to `supported_input_configs()` preferring F32/I16 at 48 kHz / 44.1 kHz.
 fn negotiate_pcm_input_config(device: &cpal::Device) -> AppResult<SupportedStreamConfig> {
@@ -686,40 +857,22 @@ fn negotiate_pcm_input_config(device: &cpal::Device) -> AppResult<SupportedStrea
         ))
     })?;
 
-    let mut best: Option<(u8, SupportedStreamConfig)> = None;
-    for range in ranges {
-        let fmt = range.sample_format();
-        if !is_supported_pcm_format(fmt) {
-            continue;
-        }
-        let rank = match fmt {
-            SampleFormat::F32 => 0,
-            SampleFormat::I16 => 1,
-            SampleFormat::I24 | SampleFormat::I32 => 2,
-            SampleFormat::F64 => 3,
-            _ => 4,
-        };
-        let target_rate = if range.min_sample_rate() <= 48_000 && range.max_sample_rate() >= 48_000
-        {
-            48_000
-        } else if range.min_sample_rate() <= 44_100 && range.max_sample_rate() >= 44_100 {
-            44_100
-        } else {
-            range.max_sample_rate()
-        };
-        let candidate = range.with_sample_rate(target_rate);
-        if best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank) {
-            best = Some((rank, candidate));
-        }
-    }
-
-    best.map(|(_, cfg)| cfg).ok_or_else(|| {
+    select_best_pcm_input_config(ranges).ok_or_else(|| {
         let fmt_desc = device
             .default_input_config()
             .map(|c| format!("{:?}", c.sample_format()))
             .unwrap_or_else(|_| "unknown".to_string());
         AppError::Voiceover(format!("Unsupported audio sample format: {}", fmt_desc))
     })
+}
+
+/// Transient xruns, automatic route changes, and realtime-scheduling denials are non-fatal
+/// in CPAL 0.18 and must not abort and discard an active voiceover recording.
+fn is_fatal_stream_error(err: &cpal::Error) -> bool {
+    !matches!(
+        err.kind(),
+        cpal::ErrorKind::Xrun | cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied
+    )
 }
 
 fn build_pcm_stream<T>(
@@ -739,10 +892,12 @@ where
                 if sink.is_aborted() {
                     return;
                 }
-                let f32_samples: Vec<f32> = data.iter().map(|&s| f32::from_sample(s)).collect();
-                sink.push_interleaved_f32(&f32_samples);
+                sink.push_interleaved_samples(data);
             },
             move |err| {
+                if !is_fatal_stream_error(&err) {
+                    return;
+                }
                 err_sink.report_error(format!("Microphone stream error: {}", err));
             },
             None,
@@ -804,25 +959,40 @@ impl AudioCaptureBackend for CpalCaptureBackend {
                 let init_result = (|| -> AppResult<(String, u32, cpal::Stream)> {
                     let host = cpal::default_host();
                     let pairs = enumerate_cpal_devices(&host)?;
-                    let (info, device) = match requested_id.as_deref() {
-                        Some(id) => pairs
-                            .into_iter()
-                            .find(|(info, _)| info.id == id)
-                            .ok_or_else(|| {
-                                AppError::Voiceover(format!(
-                                    "Selected microphone '{}' is no longer available",
-                                    id
-                                ))
-                            })?,
-                        None => pairs
-                            .into_iter()
-                            .find(|(info, _)| info.is_default)
-                            .ok_or_else(|| {
-                                AppError::Voiceover(
+                    let (device_name, device) = match requested_id.as_deref() {
+                        Some(id) => {
+                            let (info, dev) = pairs
+                                .into_iter()
+                                .find(|(info, _)| info.id == id)
+                                .ok_or_else(|| {
+                                    AppError::Voiceover(format!(
+                                        "Selected microphone '{}' is no longer available",
+                                        id
+                                    ))
+                                })?;
+                            (info.name, dev)
+                        }
+                        None => {
+                            if let Some((info, dev)) =
+                                pairs.into_iter().find(|(info, _)| info.is_default)
+                            {
+                                (info.name, dev)
+                            } else if let Some(default_dev) = host.default_input_device() {
+                                if default_dev.id().is_ok() {
+                                    (device_display_name(&default_dev, 0), default_dev)
+                                } else {
+                                    return Err(AppError::Voiceover(
+                                        "No microphone input device found. Connect a microphone and check OS audio permissions."
+                                            .to_string(),
+                                    ));
+                                }
+                            } else {
+                                return Err(AppError::Voiceover(
                                     "No microphone input device found. Connect a microphone and check OS audio permissions."
                                         .to_string(),
-                                )
-                            })?,
+                                ));
+                            }
+                        }
                     };
 
                     let supported = negotiate_pcm_input_config(&device)?;
@@ -841,7 +1011,7 @@ impl AudioCaptureBackend for CpalCaptureBackend {
                         ))
                     })?;
 
-                    Ok((info.name, sample_rate, stream))
+                    Ok((device_name, sample_rate, stream))
                 })();
 
                 match init_result {
@@ -1071,12 +1241,14 @@ mod tests {
     fn test_sink_overflow_records_fatal_error_and_aborts_without_blocking() {
         let (pcm_tx, _pcm_rx) = mpsc::sync_channel::<Vec<i16>>(1);
         let aborted = Arc::new(AtomicBool::new(false));
+        let cancel_writer = Arc::new(AtomicBool::new(false));
         let fatal_error = Arc::new(Mutex::new(None));
         let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(4);
         let sink = VoiceoverPcmSink::new(
             pcm_tx,
             1,
             Arc::clone(&aborted),
+            cancel_writer,
             Arc::clone(&fatal_error),
             event_tx,
         );
@@ -1097,5 +1269,266 @@ mod tests {
             event_rx.try_recv(),
             Ok(VoiceoverEvent::Error(msg)) if msg.contains("overflowed")
         ));
+    }
+
+    #[test]
+    fn test_report_error_does_not_block_when_fatal_error_mutex_is_held() {
+        let (pcm_tx, _pcm_rx) = mpsc::sync_channel::<Vec<i16>>(1);
+        let aborted = Arc::new(AtomicBool::new(false));
+        let cancel_writer = Arc::new(AtomicBool::new(false));
+        let fatal_error = Arc::new(Mutex::new(None));
+        let (event_tx, _event_rx) = tokio::sync::mpsc::channel(4);
+        let sink = VoiceoverPcmSink::new(
+            pcm_tx,
+            1,
+            Arc::clone(&aborted),
+            cancel_writer,
+            Arc::clone(&fatal_error),
+            event_tx,
+        );
+
+        let _held_guard = fatal_error.lock().unwrap();
+        sink.report_error("contended callback error".to_string());
+        assert!(sink.is_aborted());
+    }
+
+    #[test]
+    fn test_select_best_pcm_input_config_prefers_48k_and_44k_over_8k() {
+        use cpal::{SupportedBufferSize, SupportedStreamConfigRange};
+
+        let make_discrete = |channels: u16, rate: u32, fmt: SampleFormat| {
+            SupportedStreamConfigRange::new(channels, rate, rate, SupportedBufferSize::Unknown, fmt)
+        };
+
+        // Discrete ascending ranges (CoreAudio / WASAPI / discrete ALSA): must pick 48 kHz, not 8 kHz.
+        let picked = select_best_pcm_input_config([
+            make_discrete(2, 8_000, SampleFormat::F32),
+            make_discrete(2, 16_000, SampleFormat::F32),
+            make_discrete(2, 44_100, SampleFormat::F32),
+            make_discrete(2, 48_000, SampleFormat::F32),
+            make_discrete(2, 96_000, SampleFormat::F32),
+        ])
+        .unwrap();
+        assert_eq!(picked.sample_rate(), 48_000);
+        assert_eq!(picked.sample_format(), SampleFormat::F32);
+
+        // When 48 kHz is absent, must prefer 44.1 kHz over 8 kHz.
+        let picked_44k = select_best_pcm_input_config([
+            make_discrete(2, 8_000, SampleFormat::F32),
+            make_discrete(2, 16_000, SampleFormat::F32),
+            make_discrete(2, 44_100, SampleFormat::F32),
+        ])
+        .unwrap();
+        assert_eq!(picked_44k.sample_rate(), 44_100);
+
+        // Must prefer 48 kHz I16 over 8 kHz F32.
+        let picked_good_rate = select_best_pcm_input_config([
+            make_discrete(2, 8_000, SampleFormat::F32),
+            make_discrete(2, 48_000, SampleFormat::I16),
+        ])
+        .unwrap();
+        assert_eq!(picked_good_rate.sample_rate(), 48_000);
+        assert_eq!(picked_good_rate.sample_format(), SampleFormat::I16);
+
+        // Must prefer mono/stereo over high-channel-count modes at equal format and rate.
+        let picked_ch = select_best_pcm_input_config([
+            make_discrete(16, 48_000, SampleFormat::F32),
+            make_discrete(2, 48_000, SampleFormat::F32),
+            make_discrete(1, 48_000, SampleFormat::F32),
+        ])
+        .unwrap();
+        assert_eq!(picked_ch.channels(), 1);
+
+        // DSD-only configs must be rejected.
+        assert!(
+            select_best_pcm_input_config([make_discrete(2, 48_000, SampleFormat::DsdU8)]).is_none()
+        );
+    }
+
+    #[test]
+    fn test_is_fatal_stream_error_ignores_non_fatal_cpal_kinds() {
+        assert!(!is_fatal_stream_error(&cpal::Error::new(
+            cpal::ErrorKind::Xrun
+        )));
+        assert!(!is_fatal_stream_error(&cpal::Error::new(
+            cpal::ErrorKind::DeviceChanged
+        )));
+        assert!(!is_fatal_stream_error(&cpal::Error::new(
+            cpal::ErrorKind::RealtimeDenied
+        )));
+        assert!(is_fatal_stream_error(&cpal::Error::new(
+            cpal::ErrorKind::DeviceNotAvailable
+        )));
+        assert!(is_fatal_stream_error(&cpal::Error::new(
+            cpal::ErrorKind::StreamInvalidated
+        )));
+        assert!(is_fatal_stream_error(&cpal::Error::new(
+            cpal::ErrorKind::PermissionDenied
+        )));
+    }
+
+    #[test]
+    fn test_aborted_without_fatal_error_rejects_finalize_and_cleans_up() {
+        struct AbortWithoutMessageBackend;
+
+        impl AudioCaptureBackend for AbortWithoutMessageBackend {
+            fn list_devices(&self) -> AppResult<Vec<AudioInputDevice>> {
+                Ok(vec![])
+            }
+
+            fn start_capture(
+                &self,
+                _device_id: Option<&str>,
+                sink_factory: SinkFactory,
+            ) -> AppResult<ActiveCaptureStream> {
+                let sink = sink_factory(48_000, 1)?;
+                // Push 0.25s of valid audio so duration exceeds MIN_VOICEOVER_DURATION_SECS,
+                // then mark `aborted` without populating `fatal_error`.
+                sink.push_mono_i16(vec![10_000; 12_000]);
+                sink.aborted.store(true, Ordering::Release);
+                Ok(ActiveCaptureStream::new(
+                    "Test Mic".to_string(),
+                    48_000,
+                    move || {
+                        drop(sink);
+                    },
+                ))
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("aborted_no_msg.wav");
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let handle =
+            start_recording_with_backend(&AbortWithoutMessageBackend, None, target.clone(), tx)
+                .unwrap();
+        thread::sleep(Duration::from_millis(60));
+        let err = handle.stop_and_finalize().unwrap_err();
+        assert!(err.to_string().contains("aborted"));
+        assert!(!target.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn test_cancel_suppresses_spurious_writer_stopped_error() {
+        struct SlowStopStreamingBackend;
+
+        impl AudioCaptureBackend for SlowStopStreamingBackend {
+            fn list_devices(&self) -> AppResult<Vec<AudioInputDevice>> {
+                Ok(vec![])
+            }
+
+            fn start_capture(
+                &self,
+                _device_id: Option<&str>,
+                sink_factory: SinkFactory,
+            ) -> AppResult<ActiveCaptureStream> {
+                let sink = sink_factory(48_000, 1)?;
+                let stop = Arc::new(AtomicBool::new(false));
+                let stop_for_thread = Arc::clone(&stop);
+                let handle = thread::spawn(move || {
+                    while !stop_for_thread.load(Ordering::Acquire) {
+                        sink.push_interleaved_f32(&[0.25_f32; 256]);
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                });
+                Ok(ActiveCaptureStream::new(
+                    "Test Mic".to_string(),
+                    48_000,
+                    move || {
+                        // Delay capture stop so the writer thread exits on `cancel_writer`
+                        // and drops `pcm_rx` while capture callbacks are still firing.
+                        thread::sleep(Duration::from_millis(45));
+                        stop.store(true, Ordering::Release);
+                        let _ = handle.join();
+                    },
+                ))
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("cancel_no_spurious_err.wav");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let handle =
+            start_recording_with_backend(&SlowStopStreamingBackend, None, target.clone(), tx)
+                .unwrap();
+        thread::sleep(Duration::from_millis(15));
+        handle.cancel();
+
+        while let Ok(evt) = rx.try_recv() {
+            assert!(
+                !matches!(evt, VoiceoverEvent::Error(_)),
+                "Unexpected error event emitted during normal cancel: {:?}",
+                evt
+            );
+        }
+        assert!(!target.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn test_meter_flushes_accumulated_samples_on_timeout_without_stale_leak() {
+        struct SingleBurstThenIdleBackend;
+
+        impl AudioCaptureBackend for SingleBurstThenIdleBackend {
+            fn list_devices(&self) -> AppResult<Vec<AudioInputDevice>> {
+                Ok(vec![])
+            }
+
+            fn start_capture(
+                &self,
+                _device_id: Option<&str>,
+                sink_factory: SinkFactory,
+            ) -> AppResult<ActiveCaptureStream> {
+                let sink = sink_factory(48_000, 1)?;
+                // Send one burst immediately (< METER_INTERVAL), then stay idle while holding
+                // the sink open so the writer emits levels via `RecvTimeoutError::Timeout`.
+                sink.push_interleaved_f32(&[0.5_f32; 512]);
+                Ok(ActiveCaptureStream::new(
+                    "Test Mic".to_string(),
+                    48_000,
+                    move || {
+                        drop(sink);
+                    },
+                ))
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("meter_timeout_flush.wav");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let handle =
+            start_recording_with_backend(&SingleBurstThenIdleBackend, None, target.clone(), tx)
+                .unwrap();
+
+        let mut levels = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while levels.len() < 2 && Instant::now() < deadline {
+            while let Ok(evt) = rx.try_recv() {
+                if let VoiceoverEvent::Level(level) = evt {
+                    levels.push(level);
+                }
+            }
+            if levels.len() < 2 {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        handle.cancel();
+        assert!(
+            levels.len() >= 2,
+            "Expected at least 2 meter events on timeout, got {:?}",
+            levels
+        );
+        assert!(
+            levels[0].level > 0.4 && levels[0].peak > 0.45,
+            "First timeout meter event should flush accumulated burst, got {:?}",
+            levels[0]
+        );
+        assert_eq!(
+            levels[1].level, 0.0,
+            "Subsequent idle timeout meter event should be zeroed with no stale leak, got {:?}",
+            levels[1]
+        );
+        assert_eq!(levels[1].peak, 0.0);
     }
 }

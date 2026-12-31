@@ -56,6 +56,7 @@
   let assetsReleased = false;
   let lastProjectId: string | null = null;
   let voiceoverOpen = $state(false);
+  let editorPreview = $state<{ unlockAudio: () => void } | undefined>(undefined);
   let voiceoverRecorder = $state<{
     cancelRecording: () => Promise<void>;
     stopAndSave: () => Promise<void>;
@@ -168,8 +169,11 @@
     listen<void>('app-closing', () => {
       if (!mounted) return;
       isLeaving = true;
-      cancelActiveVoiceover().then(() => store.flushSave()).catch((err) => {
+      store.flushSave().catch((err) => {
         console.error('Failed to flush project save on close:', err);
+      });
+      cancelActiveVoiceover().catch((err) => {
+        console.error('Failed to cancel voiceover on close:', err);
       });
     })
       .then((unlisten) => {
@@ -184,7 +188,8 @@
       });
 
     const handlePageHide = () => {
-      cancelActiveVoiceover().then(() => store.flushSave()).catch(() => {});
+      store.flushSave().catch(() => {});
+      cancelActiveVoiceover().catch(() => {});
     };
     window.addEventListener('pagehide', handlePageHide);
 
@@ -215,19 +220,46 @@
         target.isContentEditable || target.closest('[contenteditable="true"], [contenteditable=""]')
       );
       if (isVoiceoverBusy) {
-        // Preserve native keyboard interaction with the recorder's monitor checkbox.
-        if (typingText || target instanceof HTMLInputElement || target instanceof HTMLSelectElement) return;
-        // Capture recorder shortcuts before button defaults, even with focus on
-        // Stop/Discard. All other NLE shortcuts remain locked for this take.
-        if (((e.key === ' ' || e.key === 'Enter') && store.voiceoverState === 'recording') || e.key === 'Escape' ||
-            e.metaKey || e.ctrlKey || ['j', 'k', 'l', 's', 'i', 'o', 'delete', 'backspace', '+', '=', '-'].includes(e.key.toLowerCase())) {
+        if (typingText || target instanceof HTMLSelectElement) return;
+        const isCheckbox = target instanceof HTMLInputElement && target.type === 'checkbox';
+        // Preserve Space toggling on the monitor checkbox while still allowing Enter/Escape.
+        if (isCheckbox && e.key === ' ') return;
+        if (target instanceof HTMLInputElement && !isCheckbox) return;
+
+        const mod = e.metaKey || e.ctrlKey;
+        const keyLower = e.key.toLowerCase();
+        const focusedButton = target instanceof HTMLElement ? target.closest('button') : null;
+        // Preserve native Enter/Space activation on enabled buttons other than Stop & Save
+        // (e.g. Discard, ← Clipping, Inspector/Export tabs).
+        const isOtherEnabledButton = Boolean(
+          focusedButton &&
+          !focusedButton.disabled &&
+          !focusedButton.classList.contains('save-btn')
+        );
+        const isSaveKey =
+          !mod &&
+          !e.altKey &&
+          (e.key === ' ' || e.key === 'Enter') &&
+          store.voiceoverState === 'recording' &&
+          !isOtherEnabledButton;
+        const isCancelKey =
+          e.key === 'Escape' &&
+          ['countdown', 'starting', 'recording'].includes(store.voiceoverState);
+        const isBlockedNleKey =
+          (mod && keyLower === 'z') ||
+          (!mod && !e.altKey && (
+            (e.key === ' ' && !isOtherEnabledButton) ||
+            ['j', 'k', 'l', 's', 'i', 'o', 'delete', 'backspace', '+', '=', '-'].includes(keyLower)
+          ));
+
+        if (isSaveKey || e.key === 'Escape' || isBlockedNleKey) {
           e.preventDefault();
           e.stopPropagation();
         }
         if (e.repeat || isLeaving) return;
-        if ((e.key === ' ' || e.key === 'Enter') && store.voiceoverState === 'recording') {
+        if (isSaveKey) {
           void voiceoverRecorder?.stopAndSave();
-        } else if (e.key === 'Escape' && ['countdown', 'starting', 'recording'].includes(store.voiceoverState)) {
+        } else if (isCancelKey) {
           void cancelActiveVoiceover().catch((cause) => onToast(`Could not discard voiceover: ${String(cause)}`, 'error'));
         }
         return;
@@ -598,10 +630,12 @@
   }
 
   async function handleBackClick() {
-    if (isLeaving || isChoosingOutput) return;
+    if (isLeaving || isChoosingOutput || store.voiceoverState === 'saving') return;
     isLeaving = true;
     try {
-      store.isPlaying = false;
+      if (!isVoiceoverBusy) {
+        store.isPlaying = false;
+      }
       if (isVoiceoverBusy) {
         const proceed = await confirm(
           'A voiceover take is in progress. Discard the take and return to Clipping?',
@@ -637,7 +671,7 @@
       type="button"
       class="back-btn"
       onclick={handleBackClick}
-      disabled={isLeaving || isChoosingOutput}
+      disabled={isLeaving || isChoosingOutput || store.voiceoverState === 'saving'}
     >
       ← Clipping
     </button>
@@ -696,7 +730,11 @@
     <div class="editor-body" inert={addClipsOpen || projectsOpen || isLeaving || isChoosingOutput}>
       <div class="workspace-col">
         <div class="preview-slot">
-          <EditorPreview {store} disabled={isExporting || isChoosingOutput || isLeaving || isVoiceoverBusy} />
+          <EditorPreview
+            bind:this={editorPreview}
+            {store}
+            disabled={isExporting || isChoosingOutput || isLeaving || isVoiceoverBusy}
+          />
         </div>
         <VoiceoverRecorderBar
           bind:this={voiceoverRecorder}
@@ -705,6 +743,7 @@
           disabled={isExporting || isChoosingOutput || isLeaving}
           onClose={() => { voiceoverOpen = false; }}
           onSaved={() => { rightTab = 'inspector'; }}
+          onUnlockAudio={() => editorPreview?.unlockAudio()}
           {onToast}
         />
         <TimelineWorkspace

@@ -373,10 +373,10 @@ export class EditorStore {
   syncVoiceoverElapsed(elapsedSecs: number, nowMs: number) {
     if (this.voiceoverState !== 'recording' || !Number.isFinite(elapsedSecs) || elapsedSecs < 0) return;
     const projected = this.getVoiceoverCaptureElapsed(nowMs);
-    // Slew the local clock toward PCM sample time without jittering the playhead
-    // on each IPC event. Capture time must never move backwards.
+    // Slew the local clock smoothly toward PCM sample time in both directions
+    // without jittering the playhead on bursty IPC events. Capture time must never move backwards.
     const correction = Math.max(-0.01, Math.min(0.01, (elapsedSecs - projected) * 0.2));
-    const corrected = Math.max(elapsedSecs, projected + correction);
+    const corrected = Math.max(0, projected + correction);
     this.voiceoverClockOriginMs = nowMs - corrected * 1000;
     this.voiceoverElapsed = Math.max(this.voiceoverElapsed, corrected);
   }

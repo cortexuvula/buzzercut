@@ -1365,6 +1365,9 @@ async fn export_video_logic_with_timeouts(
     // Phase 1: Acquire export semaphore and resolve authoritative clip paths
     let (_permit, resolved_clips, active_source_video) = {
         let mut ctrl = controller.lock().await;
+        if ctrl.is_shutting_down {
+            return Err("Cannot export while the application is closing".to_string());
+        }
         if ctrl.is_recording_voiceover() {
             return Err("Cannot export while recording a voiceover".to_string());
         }
@@ -1543,7 +1546,7 @@ pub async fn release_editor_assets_logic(
         AwaitPermit(Arc<tokio::sync::Semaphore>),
     }
 
-    let drain = {
+    let (drain, clear_res) = {
         let mut ctrl = controller.lock().await;
         if ctrl.is_exporting() {
             return Err("Cannot release editor assets while export is in progress".to_string());
@@ -1568,30 +1571,24 @@ pub async fn release_editor_assets_logic(
                 }
             }
         };
-        let mut server = video_server.lock().await;
-        server.clear_assets()?;
-        drain
+        let clear_res = {
+            let mut server = video_server.lock().await;
+            server.clear_assets()
+        };
+        (drain, clear_res)
     };
 
     match drain {
         VoiceoverDrain::None => {}
         VoiceoverDrain::CancelHandle { session_id, handle } => {
-            let _ = tokio::task::spawn_blocking(move || handle.cancel()).await;
-            let mut ctrl = controller.lock().await;
-            if ctrl
-                .active_voiceover
-                .as_ref()
-                .is_some_and(|s| s.session_id == session_id)
-            {
-                ctrl.active_voiceover = None;
-            }
+            let _ = spawn_cancel_voiceover_handle(controller, session_id, handle).await;
         }
         VoiceoverDrain::AwaitPermit(semaphore) => {
             let _ = semaphore.acquire_owned().await;
         }
     }
 
-    Ok(())
+    clear_res
 }
 
 #[tauri::command]
@@ -2759,6 +2756,9 @@ async fn export_nle_video_logic_with_timeouts(
     // Keep the lock brief: base64 PNG decoding runs off-lock in Phase 2 (`3-phase lock discipline`).
     let (_permit, resolved_clips, resolved_audio, phase1_overlays, active_source_video) = {
         let mut ctrl = controller.lock().await;
+        if ctrl.is_shutting_down {
+            return Err("Cannot export while the application is closing".to_string());
+        }
         if ctrl.is_recording_voiceover() {
             return Err("Cannot export while recording a voiceover".to_string());
         }
@@ -3095,6 +3095,34 @@ async fn clear_voiceover_session_if_matching(controller: &Arc<Mutex<Controller>>
     }
 }
 
+async fn clear_voiceover_session_and_check_closed(
+    controller: &Arc<Mutex<Controller>>,
+    session_id: u64,
+    editor_generation: u64,
+) -> bool {
+    let mut ctrl = controller.lock().await;
+    let editor_closed = ctrl.editor_generation != editor_generation;
+    if ctrl
+        .active_voiceover
+        .as_ref()
+        .is_some_and(|s| s.session_id == session_id)
+    {
+        ctrl.active_voiceover = None;
+    }
+    editor_closed
+}
+
+fn spawn_cancel_voiceover_handle(
+    controller: Arc<Mutex<Controller>>,
+    session_id: u64,
+    handle: VoiceoverRecorderHandle,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let _ = tokio::task::spawn_blocking(move || handle.cancel()).await;
+        clear_voiceover_session_if_matching(&controller, session_id).await;
+    })
+}
+
 /// Enumerate OS audio input devices off the async runtime via `spawn_blocking`.
 pub async fn list_audio_input_devices_logic() -> Result<Vec<AudioInputDevice>, String> {
     tokio::task::spawn_blocking(voiceover::list_audio_input_devices)
@@ -3123,6 +3151,9 @@ pub async fn start_voiceover_recording_with_backend_logic(
     // Phase 1: Reserve session + semaphore permit under brief Controller lock.
     let (session_id, editor_generation, cancel_flag, voiceovers_dir) = {
         let mut ctrl = controller.lock().await;
+        if ctrl.is_shutting_down {
+            return Err("Cannot record voiceover while the application is closing".to_string());
+        }
         if ctrl.is_exporting() {
             return Err("Cannot record voiceover while an export is in progress".to_string());
         }
@@ -3148,6 +3179,17 @@ pub async fn start_voiceover_recording_with_backend_logic(
     };
 
     // Phase 2: Lazily create `<config_dir>/voiceovers/` and open the capture backend off-lock.
+    if cancel_flag.load(Ordering::Acquire) {
+        let editor_closed =
+            clear_voiceover_session_and_check_closed(&controller, session_id, editor_generation)
+                .await;
+        return Err(if editor_closed {
+            "Editor closed while starting voiceover recording".to_string()
+        } else {
+            "Voiceover recording cancelled during startup".to_string()
+        });
+    }
+
     if let Err(e) = tokio::fs::create_dir_all(&voiceovers_dir).await {
         clear_voiceover_session_if_matching(&controller, session_id).await;
         return Err(format!(
@@ -3155,6 +3197,17 @@ pub async fn start_voiceover_recording_with_backend_logic(
             voiceovers_dir.display(),
             e
         ));
+    }
+
+    if cancel_flag.load(Ordering::Acquire) {
+        let editor_closed =
+            clear_voiceover_session_and_check_closed(&controller, session_id, editor_generation)
+                .await;
+        return Err(if editor_closed {
+            "Editor closed while starting voiceover recording".to_string()
+        } else {
+            "Voiceover recording cancelled during startup".to_string()
+        });
     }
 
     let file_name = next_voiceover_filename();
@@ -3187,7 +3240,8 @@ pub async fn start_voiceover_recording_with_backend_logic(
     // Phase 3: Atomically validate generation, session identity, and cancel_flag before installing.
     let stale_handle = {
         let mut ctrl = controller.lock().await;
-        let is_valid = ctrl.editor_generation == editor_generation
+        let is_valid = !ctrl.is_shutting_down
+            && ctrl.editor_generation == editor_generation
             && !cancel_flag.load(Ordering::Acquire)
             && ctrl.active_voiceover.as_ref().is_some_and(|s| {
                 s.session_id == session_id && matches!(s.state, VoiceoverSessionState::Starting)
@@ -3206,11 +3260,9 @@ pub async fn start_voiceover_recording_with_backend_logic(
     if let Some(handle) = stale_handle {
         // Cancel off-lock and clear session ONLY after capture stops & temp file is deleted.
         let _ = tokio::task::spawn_blocking(move || handle.cancel()).await;
-        let editor_closed = {
-            let ctrl = controller.lock().await;
-            ctrl.editor_generation != editor_generation
-        };
-        clear_voiceover_session_if_matching(&controller, session_id).await;
+        let editor_closed =
+            clear_voiceover_session_and_check_closed(&controller, session_id, editor_generation)
+                .await;
         return Err(if editor_closed {
             "Editor closed while starting voiceover recording".to_string()
         } else {
@@ -3367,7 +3419,7 @@ where
     let phase3_outcome: Result<PreparedAudioAsset, String> = {
         let mut ctrl = controller.lock().await;
         let editor_closed = ctrl.editor_generation != editor_generation;
-        let cancelled = cancel_flag.load(Ordering::Acquire);
+        let cancelled = cancel_flag.load(Ordering::Acquire) || ctrl.is_shutting_down;
         let session_matches = ctrl
             .active_voiceover
             .as_ref()
@@ -3486,8 +3538,7 @@ pub async fn cancel_voiceover_recording_logic(
     match action {
         CancelAction::Idle => Ok(false),
         CancelAction::CancelHandle { session_id, handle } => {
-            let _ = tokio::task::spawn_blocking(move || handle.cancel()).await;
-            clear_voiceover_session_if_matching(&controller, session_id).await;
+            let _ = spawn_cancel_voiceover_handle(controller, session_id, handle).await;
             Ok(true)
         }
         CancelAction::AwaitPermit(semaphore) => {

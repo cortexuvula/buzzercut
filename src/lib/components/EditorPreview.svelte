@@ -60,7 +60,10 @@
   let analyserBuf: Float32Array<ArrayBuffer> | null = null;
   const mediaAudioNodes = new WeakMap<HTMLMediaElement, MediaAudioChain>();
   const normalMediaGains = new WeakMap<HTMLMediaElement, { gain: number; mainBus: boolean }>();
-  const muteForVoiceover = $derived(store?.voiceoverState === 'recording' && store.voiceoverMuteTimeline);
+  const muteForVoiceover = $derived(
+    (store?.voiceoverState === 'recording' || store?.voiceoverState === 'saving') &&
+      store.voiceoverMuteTimeline
+  );
   const retainedAudioEls = new Map<string, HTMLAudioElement>();
   const lastAudioParams = new Map<string, { trimStart: number; timelineOffset: number }>();
   const pendingAudioReseek = new Set<string>();
@@ -199,6 +202,10 @@
       dims.width, dims.height);
   });
 
+  export function unlockAudio() {
+    ensureAudioGraph();
+  }
+
   function ensureAudioGraph() {
     if (audioCtx) {
       if (audioCtx.state === 'suspended') {
@@ -283,11 +290,15 @@
     }
   }
 
-  // Apply monitor changes immediately, including paused tracks on Stop/Discard.
+  // Apply monitor changes immediately, pausing inactive tracks before restoring
+  // gain/mute so Stop/Discard never leaks an unmuted frame before the next rAF.
   $effect(() => {
     const muted = muteForVoiceover;
+    const playing = Boolean(store?.isPlaying);
+    if (!muted && playing) ensureAudioGraph();
     for (const el of [deckA, deckB, ...Object.values(audioEls)]) {
       if (!el) continue;
+      if (!playing && !el.paused) el.pause();
       const normal = normalMediaGains.get(el);
       applyMediaVolume(el, normal?.gain ?? 0, normal?.mainBus ?? el instanceof HTMLVideoElement);
       if (muted && el instanceof HTMLAudioElement) el.pause();
@@ -318,7 +329,8 @@
         el.playbackRate = rate;
       }
       const clampedTarget = clampMediaSeekTarget(el, targetTime);
-      if (Math.abs((el.currentTime || 0) - clampedTarget) > tolerance) {
+      const effectiveTolerance = shouldPlay ? tolerance * Math.max(1, rate) : tolerance;
+      if ((!shouldPlay || !el.seeking) && Math.abs((el.currentTime || 0) - clampedTarget) > effectiveTolerance) {
         try {
           el.currentTime = clampedTarget;
         } catch {
@@ -774,9 +786,10 @@
             const local = store.reelTime - a.timeline_offset;
             const targetTime = clampMediaSeekTarget(el, a.trim_start + local);
             const forceReseek = pendingAudioReseek.has(a.uid);
+            const audioDriftTol = AUDIO_DRIFT_TOLERANCE * Math.max(1, absShuttle);
             if (
               el.readyState >= 1 &&
-              (forceReseek || Math.abs((el.currentTime || 0) - targetTime) > AUDIO_DRIFT_TOLERANCE)
+              (forceReseek || (!el.seeking && Math.abs((el.currentTime || 0) - targetTime) > audioDriftTol))
             ) {
               try {
                 el.currentTime = targetTime;

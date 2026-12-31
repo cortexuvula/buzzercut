@@ -138,6 +138,9 @@ pub struct Controller {
     pub voiceover_semaphore: Arc<Semaphore>,
     pub(crate) next_voiceover_session_id: u64,
     pub(crate) active_voiceover: Option<ActiveVoiceoverSession>,
+    /// Set during window close to reject new voiceover recordings and exports
+    /// while in-flight work drains and the frontend flushes project saves.
+    pub is_shutting_down: bool,
 }
 
 impl Controller {
@@ -215,6 +218,7 @@ impl Controller {
             voiceover_semaphore: Arc::new(Semaphore::new(1)),
             next_voiceover_session_id: 0,
             active_voiceover: None,
+            is_shutting_down: false,
         })
     }
 
@@ -231,6 +235,13 @@ impl Controller {
     /// Returns true if a voiceover recording session is starting, recording, or finalizing.
     pub fn is_recording_voiceover(&self) -> bool {
         self.active_voiceover.is_some() || self.voiceover_semaphore.available_permits() == 0
+    }
+
+    /// Returns true if an active voiceover session has been signalled to cancel.
+    pub fn is_voiceover_cancelling(&self) -> bool {
+        self.active_voiceover
+            .as_ref()
+            .is_some_and(|session| session.cancel_flag.load(Ordering::Acquire))
     }
 
     /// Monotonic generation counter incremented each time editor assets are released.

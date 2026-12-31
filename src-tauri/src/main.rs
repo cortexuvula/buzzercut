@@ -157,6 +157,7 @@ async fn shutdown_before_close(
 ) {
     let (was_exporting, export_semaphore) = {
         let mut ctrl = controller.lock().await;
+        ctrl.is_shutting_down = true;
         let signalled = ctrl
             .active_export_cancel
             .take()
@@ -252,5 +253,100 @@ mod tests {
             controller.lock().await.export_semaphore.available_permits(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn shutdown_before_close_cancels_active_voiceover_and_rejects_late_starts() {
+        struct ContinuousDummyBackend;
+
+        impl buzzercut::voiceover::AudioCaptureBackend for ContinuousDummyBackend {
+            fn list_devices(
+                &self,
+            ) -> buzzercut::error::AppResult<Vec<buzzercut::voiceover::AudioInputDevice>>
+            {
+                Ok(vec![])
+            }
+
+            fn start_capture(
+                &self,
+                _device_id: Option<&str>,
+                sink_factory: buzzercut::voiceover::SinkFactory,
+            ) -> buzzercut::error::AppResult<buzzercut::voiceover::ActiveCaptureStream>
+            {
+                let sink = sink_factory(48_000, 1)?;
+                let stop = Arc::new(AtomicBool::new(false));
+                let stop_thread = Arc::clone(&stop);
+                let handle = std::thread::spawn(move || {
+                    while !stop_thread.load(Ordering::Acquire) {
+                        sink.push_mono_i16(vec![1000; 512]);
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                });
+                Ok(buzzercut::voiceover::ActiveCaptureStream::new(
+                    "Dummy Mic".to_string(),
+                    48_000,
+                    move || {
+                        stop.store(true, Ordering::Release);
+                        let _ = handle.join();
+                    },
+                ))
+            }
+        }
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let ctrl = controller::Controller::with_paths(
+            temp.path().join("config.json"),
+            temp.path().join("clips.db"),
+            temp.path().join("clips"),
+        )
+        .unwrap();
+        let voiceovers_dir = ctrl.voiceovers_dir.clone();
+        let controller = Arc::new(Mutex::new(ctrl));
+
+        let backend = Arc::new(ContinuousDummyBackend);
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        commands::start_voiceover_recording_with_backend_logic(
+            controller.clone(),
+            backend.clone(),
+            None,
+            tx,
+        )
+        .await
+        .unwrap();
+        assert!(controller.lock().await.is_recording_voiceover());
+
+        shutdown_before_close(
+            controller.clone(),
+            Duration::from_secs(2),
+            Duration::from_millis(0),
+        )
+        .await;
+
+        {
+            let c = controller.lock().await;
+            assert!(c.is_shutting_down);
+            assert!(!c.is_recording_voiceover());
+            assert_eq!(c.voiceover_semaphore.available_permits(), 1);
+        }
+        let leftover: Vec<_> = std::fs::read_dir(&voiceovers_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "shutdown must remove voiceover files: {:?}",
+            leftover
+        );
+
+        let (late_tx, _late_rx) = tokio::sync::mpsc::channel(16);
+        let late_err = commands::start_voiceover_recording_with_backend_logic(
+            controller.clone(),
+            backend,
+            None,
+            late_tx,
+        )
+        .await
+        .unwrap_err();
+        assert!(late_err.contains("closing"), "{late_err}");
     }
 }
