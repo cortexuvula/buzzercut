@@ -12,6 +12,7 @@
   } from '$lib/editor/timelineMath';
   import EditorPreview from './EditorPreview.svelte';
   import TimelineWorkspace from './TimelineWorkspace.svelte';
+  import VoiceoverRecorderBar from './VoiceoverRecorderBar.svelte';
   import InspectorPanel from './InspectorPanel.svelte';
   import ExportPanel from './ExportPanel.svelte';
   import AddClipsModal from './AddClipsModal.svelte';
@@ -54,6 +55,12 @@
   let exportTask: Promise<void> | null = null;
   let assetsReleased = false;
   let lastProjectId: string | null = null;
+  let voiceoverOpen = $state(false);
+  let voiceoverRecorder = $state<{
+    cancelRecording: () => Promise<void>;
+    stopAndSave: () => Promise<void>;
+  } | undefined>(undefined);
+  const isVoiceoverBusy = $derived(store.voiceoverState !== 'idle');
 
   $effect(() => {
     const pid = store.projectId;
@@ -89,8 +96,23 @@
   );
 
   const modalOrBusy = $derived(
-    addClipsOpen || projectsOpen || isExporting || isChoosingOutput || isLeaving
+    addClipsOpen || projectsOpen || isExporting || isChoosingOutput || isLeaving || isVoiceoverBusy
   );
+
+  async function cancelActiveVoiceover() {
+    if (!isVoiceoverBusy) return;
+    if (voiceoverRecorder) {
+      await voiceoverRecorder.cancelRecording();
+    } else {
+      store.isPlaying = false;
+      store.shuttleRate = 1;
+      await api.cancelVoiceoverRecording();
+      store.reelTime = store.voiceoverStartTime;
+      store.voiceoverState = 'idle';
+      store.voiceoverElapsed = 0;
+      store.voiceoverClockOriginMs = null;
+    }
+  }
 
   onMount(() => {
     let mounted = true;
@@ -145,7 +167,8 @@
     // Flush any pending debounced project save when the desktop window is closing.
     listen<void>('app-closing', () => {
       if (!mounted) return;
-      store.flushSave().catch((err) => {
+      isLeaving = true;
+      cancelActiveVoiceover().then(() => store.flushSave()).catch((err) => {
         console.error('Failed to flush project save on close:', err);
       });
     })
@@ -161,7 +184,7 @@
       });
 
     const handlePageHide = () => {
-      store.flushSave().catch(() => {});
+      cancelActiveVoiceover().then(() => store.flushSave()).catch(() => {});
     };
     window.addEventListener('pagehide', handlePageHide);
 
@@ -185,8 +208,31 @@
 
     // Guarded NLE keyboard shortcuts (`GE8`): strictly disabled in inputs, modals, active drags, or active exports
     const handleKeydown = (e: KeyboardEvent) => {
-      if (modalOrBusy || store.isPointerDragging) return;
       const target = e.target;
+      const typingText = target instanceof HTMLElement && (
+        target instanceof HTMLTextAreaElement ||
+        (target instanceof HTMLInputElement && !['checkbox', 'radio', 'button', 'submit', 'range'].includes(target.type)) ||
+        target.isContentEditable || target.closest('[contenteditable="true"], [contenteditable=""]')
+      );
+      if (isVoiceoverBusy) {
+        if (typingText) return;
+        // Capture recorder shortcuts before button defaults, even with focus on
+        // Stop/Discard. All other NLE shortcuts remain locked for this take.
+        if (((e.key === ' ' || e.key === 'Enter') && store.voiceoverState === 'recording') || e.key === 'Escape' ||
+            e.metaKey || e.ctrlKey || ['j', 'k', 'l', 's', 'i', 'o', 'delete', 'backspace', '+', '=', '-'].includes(e.key.toLowerCase())) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+        if (e.repeat || isLeaving) return;
+        if ((e.key === ' ' || e.key === 'Enter') && store.voiceoverState === 'recording') {
+          void voiceoverRecorder?.stopAndSave();
+        } else if (e.key === 'Escape' && ['countdown', 'starting', 'recording'].includes(store.voiceoverState)) {
+          void cancelActiveVoiceover().catch((cause) => onToast(`Could not discard voiceover: ${String(cause)}`, 'error'));
+        }
+        return;
+      }
+      if (modalOrBusy || store.isPointerDragging) return;
+      if (target instanceof HTMLElement && target.closest('[data-voiceover-recorder]')) return;
       if (
         target instanceof HTMLElement &&
         (target instanceof HTMLInputElement ||
@@ -298,15 +344,17 @@
       }
     };
 
-    window.addEventListener('keydown', handleKeydown);
+    window.addEventListener('keydown', handleKeydown, true);
 
     return () => {
       mounted = false;
-      window.removeEventListener('keydown', handleKeydown);
+      window.removeEventListener('keydown', handleKeydown, true);
       window.removeEventListener('pagehide', handlePageHide);
       store.flushSave().catch((err) => console.error('Failed to auto-save project on exit:', err));
+      const voiceoverCleanup = cancelActiveVoiceover();
+      voiceoverCleanup.catch((err) => console.error('Failed to cancel voiceover on exit:', err));
       if (!assetsReleased && !isExporting) {
-        api.releaseEditorAssets().catch((err) => {
+        voiceoverCleanup.catch(() => {}).then(() => api.releaseEditorAssets()).catch((err) => {
           console.error('Failed to release editor preview assets:', err);
         });
       }
@@ -424,7 +472,7 @@
   }
 
   function handleStartExport() {
-    if (exportTask || isLeaving || store.clips.length === 0 || store.hasMissingAssets) return;
+    if (exportTask || isLeaving || isVoiceoverBusy || store.clips.length === 0 || store.hasMissingAssets) return;
     exportTask = runExport().finally(() => {
       exportTask = null;
     });
@@ -553,6 +601,14 @@
     isLeaving = true;
     try {
       store.isPlaying = false;
+      if (isVoiceoverBusy) {
+        const proceed = await confirm(
+          'A voiceover take is in progress. Discard the take and return to Clipping?',
+          { title: 'Voiceover In Progress', kind: 'warning' }
+        );
+        if (!proceed) return;
+        await cancelActiveVoiceover();
+      }
       if (isExporting) {
         const proceed = await confirm(
           'An export is currently in progress. Cancel the export and return to Clipping?',
@@ -591,7 +647,7 @@
         type="button"
         class="project-btn"
         onclick={() => { projectsOpen = true; }}
-        disabled={isInitializing || isExporting || isChoosingOutput || isLeaving}
+        disabled={isInitializing || isExporting || isChoosingOutput || isLeaving || isVoiceoverBusy}
         title="Switch, rename, duplicate, or create projects"
       >
         {store.projectName} ▾
@@ -639,11 +695,22 @@
     <div class="editor-body" inert={addClipsOpen || projectsOpen || isLeaving || isChoosingOutput}>
       <div class="workspace-col">
         <div class="preview-slot">
-          <EditorPreview {store} disabled={isExporting || isChoosingOutput || isLeaving} />
+          <EditorPreview {store} disabled={isExporting || isChoosingOutput || isLeaving || isVoiceoverBusy} />
         </div>
+        <VoiceoverRecorderBar
+          bind:this={voiceoverRecorder}
+          {store}
+          open={voiceoverOpen}
+          disabled={isExporting || isChoosingOutput || isLeaving}
+          onClose={() => { voiceoverOpen = false; }}
+          onSaved={() => { rightTab = 'inspector'; }}
+          {onToast}
+        />
         <TimelineWorkspace
           {store}
-          disabled={isExporting || isChoosingOutput || isLeaving}
+          disabled={isExporting || isChoosingOutput || isLeaving || isVoiceoverBusy}
+          {voiceoverOpen}
+          onToggleVoiceover={() => { if (!modalOrBusy) voiceoverOpen = !voiceoverOpen; }}
           onOpenAddClips={(opener) => {
             addClipsOpener = opener;
             addClipsOpen = true;
@@ -657,9 +724,10 @@
         {#if rightTab === 'inspector'}
           <InspectorPanel
             {store}
-            disabled={isExporting || isChoosingOutput || isLeaving}
+            disabled={isExporting || isChoosingOutput || isLeaving || isVoiceoverBusy}
           />
         {:else}
+          <div class="export-slot" inert={isVoiceoverBusy}>
           <ExportPanel
             presets={store.presets}
             presetId={store.presetId}
@@ -681,6 +749,7 @@
             onStartExport={handleStartExport}
             onCancelExport={handleCancelExport}
           />
+          </div>
         {/if}
       </div>
     </div>
@@ -849,6 +918,9 @@
     flex: 1;
     min-height: 0;
   }
+
+  .export-slot { display: flex; flex-direction: column; }
+  .export-slot > :global(*) { flex: 1; min-height: 0; }
 
   @media (max-width: 58rem) {
     .editor-body {

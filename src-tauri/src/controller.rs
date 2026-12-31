@@ -2,11 +2,11 @@ use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tokio::sync::{watch, Mutex, Semaphore};
+use tokio::sync::{watch, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::AbortHandle;
 
 use crate::clipper::Clipper;
@@ -14,6 +14,7 @@ use crate::editor::{AudioProbeInfo, ImageProbeInfo, MediaProbeInfo};
 use crate::error::{AppError, AppResult};
 use crate::settings::Settings;
 use crate::storage::{Clip, ClipStore};
+use crate::voiceover::VoiceoverRecorderHandle;
 
 /// Backend-verified clip or external media asset registered for the Video Editor.
 #[derive(Debug, Clone)]
@@ -53,6 +54,23 @@ pub struct RegisteredThumbnailAsset {
     pub stream_url: String,
 }
 
+/// Lifecycle phase of an active in-app voiceover recording session.
+pub enum VoiceoverSessionState {
+    Starting,
+    Recording { handle: VoiceoverRecorderHandle },
+    Stopping,
+}
+
+/// Pre-reserved voiceover session tracked across startup, live capture, and finalization.
+pub struct ActiveVoiceoverSession {
+    pub session_id: u64,
+    pub editor_generation: u64,
+    pub cancel_flag: Arc<AtomicBool>,
+    pub state: VoiceoverSessionState,
+    /// Held until capture/finalization cleanup finishes and `active_voiceover` is cleared.
+    pub _permit: OwnedSemaphorePermit,
+}
+
 static WRITE_PROBE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Central orchestrator that owns all backend components.
@@ -67,6 +85,9 @@ pub struct Controller {
     pub current_video: Option<PathBuf>,
     pub clip_count: i32,
     pub clips_dir: PathBuf,
+    /// Managed directory for user-recorded voiceover WAV files (`<config_dir>/voiceovers/`),
+    /// exempt from 7-day converted-clip cache cleanup. Created lazily on first recording.
+    pub voiceovers_dir: PathBuf,
     pub config_path: PathBuf,
     /// Path of the file currently being played back (the converted MP4 when a
     /// conversion happened, otherwise the source). The background cleanup task
@@ -112,6 +133,11 @@ pub struct Controller {
     pub registered_image_assets: HashMap<String, RegisteredImageAsset>,
     /// Backend-authoritative registry for active thumbnail strip cache assets (`GE6`).
     pub registered_thumbnail_assets: HashMap<String, RegisteredThumbnailAsset>,
+    /// Single-permit semaphore serializing voiceover recording sessions and enabling
+    /// deterministic drain on cancel, editor close, and window shutdown.
+    pub voiceover_semaphore: Arc<Semaphore>,
+    pub(crate) next_voiceover_session_id: u64,
+    pub(crate) active_voiceover: Option<ActiveVoiceoverSession>,
 }
 
 impl Controller {
@@ -159,6 +185,8 @@ impl Controller {
             std::fs::create_dir_all(&clips_dir).map_err(AppError::Io)?;
         }
 
+        let voiceovers_dir = clips_dir.parent().unwrap_or(&clips_dir).join("voiceovers");
+
         Ok(Self {
             clipper,
             settings,
@@ -166,6 +194,7 @@ impl Controller {
             current_video: None,
             clip_count: 0,
             clips_dir,
+            voiceovers_dir,
             config_path,
             last_play_path: None,
             clip_semaphore: Arc::new(Semaphore::new(1)),
@@ -183,6 +212,9 @@ impl Controller {
             registered_audio_assets: HashMap::new(),
             registered_image_assets: HashMap::new(),
             registered_thumbnail_assets: HashMap::new(),
+            voiceover_semaphore: Arc::new(Semaphore::new(1)),
+            next_voiceover_session_id: 0,
+            active_voiceover: None,
         })
     }
 
@@ -194,6 +226,16 @@ impl Controller {
     /// Returns true if a highlight reel export currently holds the export permit.
     pub fn is_exporting(&self) -> bool {
         self.export_semaphore.available_permits() == 0
+    }
+
+    /// Returns true if a voiceover recording session is starting, recording, or finalizing.
+    pub fn is_recording_voiceover(&self) -> bool {
+        self.active_voiceover.is_some() || self.voiceover_semaphore.available_permits() == 0
+    }
+
+    /// Monotonic generation counter incremented each time editor assets are released.
+    pub fn editor_generation(&self) -> u64 {
+        self.editor_generation
     }
 
     /// Return all cached playback/preview paths currently in use by the active
@@ -279,6 +321,9 @@ impl Controller {
         self.editor_generation = self.editor_generation.wrapping_add(1);
         for (_, abort) in self.active_editor_prep_aborts.drain() {
             abort.abort();
+        }
+        if let Some(ref session) = self.active_voiceover {
+            session.cancel_flag.store(true, Ordering::Release);
         }
         self.registered_editor_assets.clear();
         self.registered_audio_assets.clear();

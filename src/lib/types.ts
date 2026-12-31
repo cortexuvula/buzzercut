@@ -84,6 +84,23 @@ export interface PreparedAudioAsset {
   missing: boolean;
 }
 
+export interface AudioInputDevice {
+  id: string;
+  name: string;
+  is_default: boolean;
+}
+
+export interface VoiceoverStartInfo {
+  device_name: string;
+  file_name: string;
+}
+
+export interface VoiceoverLevelEvent {
+  elapsed_secs: number;
+  level: number;
+  peak: number;
+}
+
 export interface PreparedImageAsset {
   asset_id: string;
   source_path: string;

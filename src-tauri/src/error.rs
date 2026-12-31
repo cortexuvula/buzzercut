@@ -42,6 +42,12 @@ pub enum AppError {
 
     #[error("Export cancelled")]
     ExportCancelled,
+
+    #[error("Voiceover error: {0}")]
+    Voiceover(String),
+
+    #[error("Voiceover recording already in progress")]
+    VoiceoverInProgress,
 }
 
 impl From<rusqlite::Error> for AppError {

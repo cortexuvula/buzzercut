@@ -59,6 +59,8 @@
   let mainAnalyser: AnalyserNode | null = null;
   let analyserBuf: Float32Array<ArrayBuffer> | null = null;
   const mediaAudioNodes = new WeakMap<HTMLMediaElement, MediaAudioChain>();
+  const normalMediaGains = new WeakMap<HTMLMediaElement, { gain: number; mainBus: boolean }>();
+  const muteForVoiceover = $derived(store?.voiceoverState === 'recording' && store.voiceoverMuteTimeline);
   const retainedAudioEls = new Map<string, HTMLAudioElement>();
   const lastAudioParams = new Map<string, { trimStart: number; timelineOffset: number }>();
   const pendingAudioReseek = new Set<string>();
@@ -264,7 +266,12 @@
   }
 
   function setMediaVolume(el: HTMLMediaElement, gain: number, routeToMainBus: boolean) {
-    const safe = Math.max(0, Math.min(2, Number.isFinite(gain) ? gain : 0));
+    normalMediaGains.set(el, { gain, mainBus: routeToMainBus });
+    applyMediaVolume(el, gain, routeToMainBus);
+  }
+
+  function applyMediaVolume(el: HTMLMediaElement, gain: number, routeToMainBus: boolean) {
+    const safe = muteForVoiceover ? 0 : Math.max(0, Math.min(2, Number.isFinite(gain) ? gain : 0));
     const node = getOrAttachGain(el, routeToMainBus);
     if (node) {
       node.gain.value = safe;
@@ -275,6 +282,17 @@
       el.volume = Math.min(1, safe);
     }
   }
+
+  // Apply monitor changes immediately, including paused tracks on Stop/Discard.
+  $effect(() => {
+    const muted = muteForVoiceover;
+    for (const el of [deckA, deckB, ...Object.values(audioEls)]) {
+      if (!el) continue;
+      const normal = normalMediaGains.get(el);
+      applyMediaVolume(el, normal?.gain ?? 0, normal?.mainBus ?? el instanceof HTMLVideoElement);
+      if (muted && el instanceof HTMLAudioElement) el.pause();
+    }
+  });
 
   function clampMediaSeekTarget(el: HTMLMediaElement, targetTime: number): number {
     const safe = Number.isFinite(targetTime) ? Math.max(0, targetTime) : 0;
@@ -559,11 +577,16 @@
           }
           drawOverlaysCanvas();
         } else {
-          const playing = store.isPlaying;
+          const recording = store.voiceoverState === 'recording';
           const rawNextTime = store.reelTime + dt * store.shuttleRate;
           const candidateTime = resolveCandidateStepTime(store.reelTime, dt, store.shuttleRate);
-          const playbackReady = store.shuttleRate < 0 || playbackReadyAt(candidateTime, dt);
-          if (playing && playbackReady && store.totalDuration > 0) {
+          const playbackReady = recording || store.shuttleRate < 0 || playbackReadyAt(candidateTime, dt);
+          if (recording) {
+            const targetTime = store.voiceoverStartTime + store.getVoiceoverCaptureElapsed(now);
+            store.shuttleRate = 1;
+            store.reelTime = Math.min(store.totalDuration, targetTime);
+            store.isPlaying = store.clips.length > 0 && targetTime < store.totalDuration;
+          } else if (store.isPlaying && playbackReady && store.totalDuration > 0) {
             if (store.shuttleRate > 0 && candidateTime >= store.totalDuration) {
               store.reelTime = store.totalDuration;
               store.isPlaying = false;
@@ -626,7 +649,7 @@
             if (deckBSrc !== targetBSrc) deckBSrc = targetBSrc;
           }
 
-          const forwardPlay = playing && playbackReady && store.shuttleRate > 0;
+          const forwardPlay = store.isPlaying && playbackReady && store.shuttleRate > 0;
           const absShuttle = Math.max(0.25, Math.abs(store.shuttleRate));
 
           if (outItem && outSeg && !outItem.clip.missing) {
@@ -721,6 +744,11 @@
             }
             lastAudioParams.set(a.uid, { trimStart: a.trim_start, timelineOffset: a.timeline_offset });
             if (!el || a.audio.missing) continue;
+            if (muteForVoiceover) {
+              setMediaVolume(el, a.muted ? 0 : a.volume, false);
+              el.pause();
+              continue;
+            }
             const segDur = Math.max(0, a.trim_end - a.trim_start);
             const segEnd = a.timeline_offset + segDur;
             const inWindow = store.reelTime >= a.timeline_offset && store.reelTime < segEnd;

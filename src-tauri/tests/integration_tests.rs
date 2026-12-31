@@ -4476,3 +4476,767 @@ async fn test_export_audit_regressions_mismatched_overlays_audio_reinit_avi_exif
     .unwrap();
     assert!(pct_thumb.is_file() && std::fs::metadata(&pct_thumb).unwrap().len() > 0);
 }
+
+// ---------------------------------------------------------------------------
+// In-App Voiceover Recording Integration Tests
+// ---------------------------------------------------------------------------
+
+struct FakeVoiceoverBackend {
+    sample_rate: u32,
+    channels: usize,
+    /// Total frames to synthesize before stopping emission (`None` = stream continuously until stopped).
+    fixed_frames: Option<usize>,
+    /// Optional barrier pair to pause inside `start_capture` for `Starting` cancellation races.
+    start_entered: Option<Arc<std::sync::Barrier>>,
+    start_release: Option<Arc<std::sync::Barrier>>,
+    active_threads: Arc<std::sync::atomic::AtomicUsize>,
+    produced_enough: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl FakeVoiceoverBackend {
+    fn fixed_duration(sample_rate: u32, channels: usize, duration_secs: f64) -> Self {
+        Self {
+            sample_rate,
+            channels,
+            fixed_frames: Some((sample_rate as f64 * duration_secs).round() as usize),
+            start_entered: None,
+            start_release: None,
+            active_threads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            produced_enough: Some(Arc::new(tokio::sync::Notify::new())),
+        }
+    }
+
+    fn continuous(sample_rate: u32, channels: usize) -> Self {
+        Self {
+            sample_rate,
+            channels,
+            fixed_frames: None,
+            start_entered: None,
+            start_release: None,
+            active_threads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            produced_enough: Some(Arc::new(tokio::sync::Notify::new())),
+        }
+    }
+}
+
+impl buzzercut::voiceover::AudioCaptureBackend for FakeVoiceoverBackend {
+    fn list_devices(
+        &self,
+    ) -> buzzercut::error::AppResult<Vec<buzzercut::voiceover::AudioInputDevice>> {
+        Ok(vec![buzzercut::voiceover::AudioInputDevice {
+            id: "mic:0:Studio USB".to_string(),
+            name: "Studio USB".to_string(),
+            is_default: true,
+        }])
+    }
+
+    fn start_capture(
+        &self,
+        device_id: Option<&str>,
+        sink_factory: buzzercut::voiceover::SinkFactory,
+    ) -> buzzercut::error::AppResult<buzzercut::voiceover::ActiveCaptureStream> {
+        if let Some(id) = device_id {
+            if id != "mic:0:Studio USB" {
+                return Err(buzzercut::error::AppError::Voiceover(format!(
+                    "Selected microphone '{}' is no longer available",
+                    id
+                )));
+            }
+        }
+        if let Some(ref entered) = self.start_entered {
+            entered.wait();
+        }
+        if let Some(ref release) = self.start_release {
+            release.wait();
+        }
+
+        let sink = sink_factory(self.sample_rate, self.channels)?;
+        let sample_rate = self.sample_rate;
+        let channels = self.channels;
+        let fixed_frames = self.fixed_frames;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let active_threads = Arc::clone(&self.active_threads);
+        let produced_enough = self.produced_enough.clone();
+
+        active_threads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let handle = std::thread::spawn(move || {
+            let mut frames_sent = 0usize;
+            let mut notified = false;
+            let min_notify_frames = fixed_frames.unwrap_or((sample_rate as usize) / 4);
+            let chunk_frames = 512usize;
+
+            while !stop_thread.load(std::sync::atomic::Ordering::Acquire) {
+                if let Some(limit) = fixed_frames {
+                    if frames_sent >= limit {
+                        break;
+                    }
+                }
+                let count = match fixed_frames {
+                    Some(limit) => (limit - frames_sent).min(chunk_frames),
+                    None => chunk_frames,
+                };
+                let mut buf = Vec::with_capacity(count * channels);
+                for i in 0..count {
+                    let t = (frames_sent + i) as f32 / sample_rate as f32;
+                    let val = (2.0 * std::f32::consts::PI * 520.0 * t).sin() * 0.45;
+                    for _ in 0..channels {
+                        buf.push(val);
+                    }
+                }
+                sink.push_interleaved_f32(&buf);
+                frames_sent += count;
+                if !notified && frames_sent >= min_notify_frames {
+                    notified = true;
+                    if let Some(ref n) = produced_enough {
+                        n.notify_waiters();
+                    }
+                }
+                if fixed_frames.is_none() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            if !notified {
+                if let Some(ref n) = produced_enough {
+                    n.notify_waiters();
+                }
+            }
+            active_threads.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        Ok(buzzercut::voiceover::ActiveCaptureStream::new(
+            "Studio USB".to_string(),
+            sample_rate,
+            move || {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+                let _ = handle.join();
+            },
+        ))
+    }
+}
+
+fn dir_entries(dir: &Path) -> Vec<std::path::PathBuf> {
+    match std::fs::read_dir(dir) {
+        Ok(rd) => rd.filter_map(|e| e.ok().map(|e| e.path())).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn test_voiceover_record_prepare_waveform_persist_and_export() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+
+    // 1. Record a 0.5s stereo voiceover take via fake backend -> mono 16-bit PCM WAV.
+    let backend = Arc::new(FakeVoiceoverBackend::fixed_duration(48_000, 2, 0.5));
+    let produced = backend.produced_enough.clone().unwrap();
+    let (ev_tx, _ev_rx) = mpsc::channel(32);
+
+    let start_info = commands::start_voiceover_recording_with_backend_logic(
+        ctrl.clone(),
+        backend.clone(),
+        Some("mic:0:Studio USB".to_string()),
+        ev_tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(start_info.device_name, "Studio USB");
+    assert!(start_info.file_name.ends_with(".wav"));
+
+    produced.notified().await;
+    // Allow writer thread a brief tick to finish flushing queued chunks.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let prepared = commands::stop_voiceover_recording_logic(ctrl.clone(), server.clone())
+        .await
+        .unwrap();
+    assert!(!prepared.missing);
+    assert!(prepared.duration >= 0.45 && prepared.duration <= 0.55);
+    assert_eq!(prepared.sample_rate, Some(48_000));
+    assert_eq!(prepared.channels, Some(1));
+
+    let voiceovers_dir = ctrl.lock().await.voiceovers_dir.clone();
+    let saved_path = std::path::PathBuf::from(&prepared.source_path);
+    assert!(saved_path.is_file());
+    assert!(saved_path.starts_with(std::fs::canonicalize(&voiceovers_dir).unwrap()));
+
+    // 2. Verify HTTP streaming via VideoServer returns 200 audio/wav with RIFF/WAVE bytes.
+    let url = prepared.stream_url.strip_prefix("http://").unwrap();
+    let (host_port, req_path) = url.split_once('/').unwrap();
+    let mut stream = TcpStream::connect(host_port).unwrap();
+    write!(
+        stream,
+        "GET /{} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        req_path, host_port
+    )
+    .unwrap();
+    let mut raw_resp = Vec::new();
+    stream.read_to_end(&mut raw_resp).unwrap();
+    let hdr_end = raw_resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP response header");
+    let headers = String::from_utf8_lossy(&raw_resp[..hdr_end]);
+    assert!(headers.starts_with("HTTP/1.1 200 OK"), "{headers}");
+    assert!(
+        headers
+            .to_ascii_lowercase()
+            .contains("content-type: audio/wav"),
+        "{headers}"
+    );
+    let body = &raw_resp[hdr_end + 4..];
+    assert_eq!(&body[0..4], b"RIFF");
+    assert_eq!(&body[8..12], b"WAVE");
+
+    // 3. Extract waveform peaks via get_audio_waveform_logic.
+    let wave =
+        commands::get_audio_waveform_logic(ctrl.clone(), prepared.asset_id.clone(), Some(32))
+            .await
+            .unwrap();
+    assert_eq!(wave.peaks.len(), 32);
+    assert!(wave.peaks.iter().any(|&p| p > 0.1));
+
+    // 4. Persist inside a v2 EditorProject on track A2 and reload cleanly.
+    let vid_path = temp_dir.path().join("game_clip.mp4");
+    let mk_vid = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=navy:s=320x180:r=30:d=1.2",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=48000:cl=stereo",
+            "-t",
+            "1.2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+        ])
+        .arg(&vid_path)
+        .output()
+        .await
+        .unwrap();
+    assert!(mk_vid.status.success());
+
+    let clip_prep = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(vid_path.to_string_lossy().into_owned()),
+    )
+    .await
+    .unwrap();
+
+    let project = EditorProject {
+        id: "proj_vo_test".to_string(),
+        name: "Voiceover Reel".to_string(),
+        source_video_path: None,
+        schema_version: EDITOR_PROJECT_SCHEMA_VERSION,
+        clips: vec![EditorProjectClipItem {
+            id: "c1".to_string(),
+            clip_id: None,
+            source_path: clip_prep.source_path.clone(),
+            trim_start: 0.0,
+            trim_end: clip_prep.duration,
+            speed: 1.0,
+            volume: 1.0,
+            muted: false,
+            audio_fade_in: 0.0,
+            audio_fade_out: 0.0,
+            rotation: 0,
+            flip_h: false,
+            flip_v: false,
+            crop: None,
+            color: ColorAdjustments::default(),
+        }],
+        transitions: vec![],
+        audio_clips: vec![EditorProjectAudioItem {
+            id: "vo1".to_string(),
+            source_path: prepared.source_path.clone(),
+            track_index: 1,
+            timeline_offset: 0.2,
+            trim_start: 0.0,
+            trim_end: prepared.duration,
+            volume: 1.0,
+            muted: false,
+            fade_in: 0.0,
+            fade_out: 0.0,
+            duck_under_video: false,
+        }],
+        overlays: vec![],
+        preset_id: ExportPresetId::DesktopOriginal,
+        framing_mode: FramingMode::Letterbox,
+        custom_export: None,
+        created_at: None,
+        updated_at: None,
+    };
+    commands::save_editor_project_logic(ctrl.clone(), project)
+        .await
+        .unwrap();
+
+    let loaded = commands::load_editor_project_logic(
+        ctrl.clone(),
+        server.clone(),
+        Some("proj_vo_test".to_string()),
+        None,
+    )
+    .await
+    .unwrap()
+    .expect("saved project must reload");
+    assert_eq!(loaded.audio_clips.len(), 1);
+    assert!(!loaded.audio_clips[0].audio.missing);
+    assert_eq!(loaded.audio_clips[0].track_index, 1);
+
+    // 5. Export the timeline with the recorded voiceover mixed in via FFmpeg.
+    let export_out = temp_dir.path().join("voiceover_export.mp4");
+    let (exp_tx, _exp_rx) = mpsc::channel::<ExportStatus>(64);
+    let exp_res = commands::export_nle_video_logic(
+        ctrl.clone(),
+        NleExportRequest {
+            clips: vec![NleClipSpec {
+                asset_id: loaded.clips[0].clip.asset_id.clone(),
+                trim_start: 0.0,
+                trim_end: loaded.clips[0].clip.duration,
+                speed: 1.0,
+                volume: 0.5,
+                muted: false,
+                audio_fade_in: 0.0,
+                audio_fade_out: 0.0,
+                rotation: 0,
+                flip_h: false,
+                flip_v: false,
+                crop: None,
+                color: ColorAdjustments::default(),
+            }],
+            transitions: vec![],
+            audio_clips: vec![AudioTrackClipSpec {
+                asset_id: loaded.audio_clips[0].audio.asset_id.clone(),
+                track_index: 1,
+                timeline_offset: 0.2,
+                trim_start: 0.0,
+                trim_end: loaded.audio_clips[0].audio.duration,
+                volume: 1.0,
+                muted: false,
+                fade_in: 0.0,
+                fade_out: 0.0,
+                duck_under_video: false,
+            }],
+            overlays: vec![],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            custom_export: None,
+            output_path: export_out.to_string_lossy().into_owned(),
+        },
+        exp_tx,
+    )
+    .await
+    .unwrap();
+    assert!(!exp_res.used_stream_copy);
+    let exp_probe = Exporter::probe_media(&export_out).await.unwrap();
+    assert!(exp_probe.has_audio);
+    assert!(exp_probe.duration >= 1.0);
+}
+
+#[tokio::test]
+async fn test_voiceover_cancel_and_release_lifecycle_across_all_phases() {
+    let (ctrl, _temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+    let voiceovers_dir = ctrl.lock().await.voiceovers_dir.clone();
+
+    // (a) Cancel an active `Recording` session.
+    let backend_a = Arc::new(FakeVoiceoverBackend::continuous(48_000, 1));
+    let (tx_a, _rx_a) = mpsc::channel(16);
+    commands::start_voiceover_recording_with_backend_logic(
+        ctrl.clone(),
+        backend_a.clone(),
+        None,
+        tx_a,
+    )
+    .await
+    .unwrap();
+    assert!(ctrl.lock().await.is_recording_voiceover());
+    let cancelled = commands::cancel_voiceover_recording_logic(ctrl.clone())
+        .await
+        .unwrap();
+    assert!(cancelled);
+    assert_eq!(
+        backend_a
+            .active_threads
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    assert!(!ctrl.lock().await.is_recording_voiceover());
+    assert!(dir_entries(&voiceovers_dir).is_empty());
+
+    // (b1) Cancel during off-lock `Starting` (barrier-synchronized).
+    let entered_b1 = Arc::new(std::sync::Barrier::new(2));
+    let release_b1 = Arc::new(std::sync::Barrier::new(2));
+    let backend_b1 = Arc::new(FakeVoiceoverBackend {
+        start_entered: Some(Arc::clone(&entered_b1)),
+        start_release: Some(Arc::clone(&release_b1)),
+        ..FakeVoiceoverBackend::continuous(48_000, 1)
+    });
+    let (tx_b1, _rx_b1) = mpsc::channel(16);
+    let ctrl_b1 = ctrl.clone();
+    let backend_b1_clone = backend_b1.clone();
+    let start_task = tokio::spawn(async move {
+        commands::start_voiceover_recording_with_backend_logic(
+            ctrl_b1,
+            backend_b1_clone,
+            None,
+            tx_b1,
+        )
+        .await
+    });
+    tokio::task::spawn_blocking(move || entered_b1.wait())
+        .await
+        .unwrap();
+    assert!(ctrl.lock().await.is_recording_voiceover());
+
+    let ctrl_cancel = ctrl.clone();
+    let cancel_task =
+        tokio::spawn(async move { commands::cancel_voiceover_recording_logic(ctrl_cancel).await });
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    tokio::task::spawn_blocking(move || release_b1.wait())
+        .await
+        .unwrap();
+
+    assert!(start_task.await.unwrap().is_err());
+    assert!(cancel_task.await.unwrap().unwrap());
+    assert_eq!(
+        backend_b1
+            .active_threads
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    assert!(!ctrl.lock().await.is_recording_voiceover());
+    assert!(ctrl.lock().await.registered_audio_assets.is_empty());
+    assert!(dir_entries(&voiceovers_dir).is_empty());
+
+    // (b2) `release_editor_assets_logic` during off-lock `Starting` (barrier-synchronized).
+    let entered_b2 = Arc::new(std::sync::Barrier::new(2));
+    let release_b2 = Arc::new(std::sync::Barrier::new(2));
+    let backend_b2 = Arc::new(FakeVoiceoverBackend {
+        start_entered: Some(Arc::clone(&entered_b2)),
+        start_release: Some(Arc::clone(&release_b2)),
+        ..FakeVoiceoverBackend::continuous(48_000, 1)
+    });
+    let (tx_b2, _rx_b2) = mpsc::channel(16);
+    let ctrl_b2 = ctrl.clone();
+    let backend_b2_clone = backend_b2.clone();
+    let start_task2 = tokio::spawn(async move {
+        commands::start_voiceover_recording_with_backend_logic(
+            ctrl_b2,
+            backend_b2_clone,
+            None,
+            tx_b2,
+        )
+        .await
+    });
+    tokio::task::spawn_blocking(move || entered_b2.wait())
+        .await
+        .unwrap();
+
+    let ctrl_rel = ctrl.clone();
+    let srv_rel = server.clone();
+    let rel_task =
+        tokio::spawn(async move { commands::release_editor_assets_logic(ctrl_rel, srv_rel).await });
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    tokio::task::spawn_blocking(move || release_b2.wait())
+        .await
+        .unwrap();
+
+    assert!(start_task2.await.unwrap().is_err());
+    rel_task.await.unwrap().unwrap();
+    assert_eq!(
+        backend_b2
+            .active_threads
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    assert!(!ctrl.lock().await.is_recording_voiceover());
+    assert!(ctrl.lock().await.registered_audio_assets.is_empty());
+    assert!(dir_entries(&voiceovers_dir).is_empty());
+
+    // (c) `release_editor_assets_logic` while Stop is in `Stopping` (barrier-synchronized).
+    let backend_c = Arc::new(FakeVoiceoverBackend::fixed_duration(48_000, 1, 0.25));
+    let produced_c = backend_c.produced_enough.clone().unwrap();
+    let (tx_c, _rx_c) = mpsc::channel(16);
+    commands::start_voiceover_recording_with_backend_logic(
+        ctrl.clone(),
+        backend_c.clone(),
+        None,
+        tx_c,
+    )
+    .await
+    .unwrap();
+    produced_c.notified().await;
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+    let stop_entered_c = Arc::new(tokio::sync::Barrier::new(2));
+    let stop_release_c = Arc::new(tokio::sync::Barrier::new(2));
+    let ctrl_stop_c = ctrl.clone();
+    let srv_stop_c = server.clone();
+    let se_c = Arc::clone(&stop_entered_c);
+    let sr_c = Arc::clone(&stop_release_c);
+    let stop_task_c = tokio::spawn(async move {
+        commands::stop_voiceover_recording_with_hook_logic(
+            ctrl_stop_c,
+            srv_stop_c,
+            move || async move {
+                se_c.wait().await;
+                sr_c.wait().await;
+            },
+        )
+        .await
+    });
+
+    stop_entered_c.wait().await;
+    let ctrl_rel_c = ctrl.clone();
+    let srv_rel_c = server.clone();
+    let rel_task_c =
+        tokio::spawn(
+            async move { commands::release_editor_assets_logic(ctrl_rel_c, srv_rel_c).await },
+        );
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    stop_release_c.wait().await;
+
+    let stop_err_c = stop_task_c.await.unwrap().unwrap_err();
+    assert!(stop_err_c.contains("Editor closed"), "{stop_err_c}");
+    rel_task_c.await.unwrap().unwrap();
+    assert!(!ctrl.lock().await.is_recording_voiceover());
+    assert!(ctrl.lock().await.registered_audio_assets.is_empty());
+    assert!(dir_entries(&voiceovers_dir).is_empty());
+
+    // (d) `cancel_voiceover_recording_logic` right before Phase 3 registration (same editor_generation).
+    let gen_before_d = ctrl.lock().await.editor_generation();
+    let backend_d = Arc::new(FakeVoiceoverBackend::fixed_duration(48_000, 1, 0.25));
+    let produced_d = backend_d.produced_enough.clone().unwrap();
+    let (tx_d, _rx_d) = mpsc::channel(16);
+    commands::start_voiceover_recording_with_backend_logic(
+        ctrl.clone(),
+        backend_d.clone(),
+        None,
+        tx_d,
+    )
+    .await
+    .unwrap();
+    produced_d.notified().await;
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+    let stop_entered_d = Arc::new(tokio::sync::Barrier::new(2));
+    let stop_release_d = Arc::new(tokio::sync::Barrier::new(2));
+    let ctrl_stop_d = ctrl.clone();
+    let srv_stop_d = server.clone();
+    let se_d = Arc::clone(&stop_entered_d);
+    let sr_d = Arc::clone(&stop_release_d);
+    let stop_task_d = tokio::spawn(async move {
+        commands::stop_voiceover_recording_with_hook_logic(
+            ctrl_stop_d,
+            srv_stop_d,
+            move || async move {
+                se_d.wait().await;
+                sr_d.wait().await;
+            },
+        )
+        .await
+    });
+
+    stop_entered_d.wait().await;
+    let ctrl_cancel_d = ctrl.clone();
+    let cancel_task_d =
+        tokio::spawn(
+            async move { commands::cancel_voiceover_recording_logic(ctrl_cancel_d).await },
+        );
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    stop_release_d.wait().await;
+
+    let stop_err_d = stop_task_d.await.unwrap().unwrap_err();
+    assert!(stop_err_d.contains("cancelled"), "{stop_err_d}");
+    assert!(cancel_task_d.await.unwrap().unwrap());
+    // editor_generation did NOT change, yet neither Controller nor VideoServer registered anything.
+    assert_eq!(ctrl.lock().await.editor_generation(), gen_before_d);
+    assert!(!ctrl.lock().await.is_recording_voiceover());
+    assert!(ctrl.lock().await.registered_audio_assets.is_empty());
+    assert!(dir_entries(&voiceovers_dir).is_empty());
+
+    // Follow-up recording must succeed cleanly and be the first/only registered asset.
+    let backend_ok = Arc::new(FakeVoiceoverBackend::fixed_duration(48_000, 1, 0.25));
+    let produced_ok = backend_ok.produced_enough.clone().unwrap();
+    let (tx_ok, _rx_ok) = mpsc::channel(16);
+    commands::start_voiceover_recording_with_backend_logic(ctrl.clone(), backend_ok, None, tx_ok)
+        .await
+        .unwrap();
+    produced_ok.notified().await;
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    let prepared_ok = commands::stop_voiceover_recording_logic(ctrl.clone(), server.clone())
+        .await
+        .unwrap();
+    assert_eq!(prepared_ok.asset_id, "a1");
+    assert_eq!(ctrl.lock().await.registered_audio_assets.len(), 1);
+    assert!(std::path::Path::new(&prepared_ok.source_path).is_file());
+}
+
+#[tokio::test]
+async fn test_cleanup_preserves_old_voiceovers_while_pruning_converted_cache() {
+    let (ctrl, _temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+
+    let backend = Arc::new(FakeVoiceoverBackend::fixed_duration(48_000, 1, 0.2));
+    let produced = backend.produced_enough.clone().unwrap();
+    let (tx, _rx) = mpsc::channel(16);
+    commands::start_voiceover_recording_with_backend_logic(ctrl.clone(), backend, None, tx)
+        .await
+        .unwrap();
+    produced.notified().await;
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    let prepared = commands::stop_voiceover_recording_logic(ctrl.clone(), server.clone())
+        .await
+        .unwrap();
+
+    // Release editor assets so nothing is protected in memory, then backdate both files 30 days.
+    commands::release_editor_assets_logic(ctrl.clone(), server.clone())
+        .await
+        .unwrap();
+
+    let clips_dir = ctrl.lock().await.clips_dir.clone();
+    let stale_converted = clips_dir.join("stale_game.converted.mp4");
+    std::fs::write(&stale_converted, b"stale converted").unwrap();
+
+    let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 24 * 60 * 60);
+    for p in [Path::new(&prepared.source_path), stale_converted.as_path()] {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+    }
+
+    cleanup::cleanup_old_files_for_controller(&clips_dir, 7, &ctrl).await;
+
+    assert!(
+        Path::new(&prepared.source_path).is_file(),
+        "recorded voiceover WAV must never be pruned by 7-day cache cleanup"
+    );
+    assert!(
+        !stale_converted.exists(),
+        "expired .converted.mp4 cache file must still be pruned"
+    );
+}
+
+#[tokio::test]
+async fn test_voiceover_error_paths() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+    let voiceovers_dir = ctrl.lock().await.voiceovers_dir.clone();
+
+    // 1. Stopping when idle fails cleanly; cancelling when idle returns Ok(false).
+    let idle_stop = commands::stop_voiceover_recording_logic(ctrl.clone(), server.clone())
+        .await
+        .unwrap_err();
+    assert!(idle_stop.contains("No voiceover recording"), "{idle_stop}");
+    assert!(!commands::cancel_voiceover_recording_logic(ctrl.clone())
+        .await
+        .unwrap());
+
+    // 2. Unknown device ID fails cleanly and leaves recorder idle.
+    let backend = Arc::new(FakeVoiceoverBackend::continuous(48_000, 1));
+    let (tx1, _rx1) = mpsc::channel(16);
+    let bad_dev = commands::start_voiceover_recording_with_backend_logic(
+        ctrl.clone(),
+        backend.clone(),
+        Some("mic:99:Ghost".to_string()),
+        tx1,
+    )
+    .await
+    .unwrap_err();
+    assert!(bad_dev.contains("no longer available"), "{bad_dev}");
+    assert!(!ctrl.lock().await.is_recording_voiceover());
+
+    // 3. Starting while already recording fails; exporting while recording fails.
+    let (tx2, _rx2) = mpsc::channel(16);
+    commands::start_voiceover_recording_with_backend_logic(
+        ctrl.clone(),
+        backend.clone(),
+        None,
+        tx2,
+    )
+    .await
+    .unwrap();
+    let (tx3, _rx3) = mpsc::channel(16);
+    let dup_err = commands::start_voiceover_recording_with_backend_logic(
+        ctrl.clone(),
+        backend.clone(),
+        None,
+        tx3,
+    )
+    .await
+    .unwrap_err();
+    assert!(dup_err.contains("already in progress"), "{dup_err}");
+
+    let (exp_tx, _exp_rx) = mpsc::channel::<ExportStatus>(8);
+    let exp_err = commands::export_nle_video_logic(
+        ctrl.clone(),
+        NleExportRequest {
+            clips: vec![NleClipSpec {
+                asset_id: "a1".to_string(),
+                trim_start: 0.0,
+                trim_end: 1.0,
+                speed: 1.0,
+                volume: 1.0,
+                muted: false,
+                audio_fade_in: 0.0,
+                audio_fade_out: 0.0,
+                rotation: 0,
+                flip_h: false,
+                flip_v: false,
+                crop: None,
+                color: ColorAdjustments::default(),
+            }],
+            transitions: vec![],
+            audio_clips: vec![],
+            overlays: vec![],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            custom_export: None,
+            output_path: temp_dir
+                .path()
+                .join("blocked.mp4")
+                .to_string_lossy()
+                .into_owned(),
+        },
+        exp_tx,
+    )
+    .await
+    .unwrap_err();
+    assert!(exp_err.contains("recording a voiceover"), "{exp_err}");
+
+    assert!(commands::cancel_voiceover_recording_logic(ctrl.clone())
+        .await
+        .unwrap());
+
+    // 4. Rejecting a <0.1s recording removes temp files and leaves recorder idle.
+    let short_backend = Arc::new(FakeVoiceoverBackend::fixed_duration(48_000, 1, 0.02));
+    let produced_short = short_backend.produced_enough.clone().unwrap();
+    let (tx4, _rx4) = mpsc::channel(16);
+    commands::start_voiceover_recording_with_backend_logic(ctrl.clone(), short_backend, None, tx4)
+        .await
+        .unwrap();
+    produced_short.notified().await;
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    let short_err = commands::stop_voiceover_recording_logic(ctrl.clone(), server.clone())
+        .await
+        .unwrap_err();
+    assert!(short_err.contains("too short"), "{short_err}");
+    assert!(!ctrl.lock().await.is_recording_voiceover());
+    assert!(dir_entries(&voiceovers_dir).is_empty());
+}

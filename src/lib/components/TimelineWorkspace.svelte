@@ -21,6 +21,8 @@
     onOpenAddClips: (opener: HTMLButtonElement) => void;
     onAddAudio: (trackIndex: 0 | 1) => void;
     onAddImageOverlay: () => void;
+    voiceoverOpen?: boolean;
+    onToggleVoiceover: () => void;
   }
 
   let {
@@ -29,6 +31,8 @@
     onOpenAddClips,
     onAddAudio,
     onAddImageOverlay,
+    voiceoverOpen = false,
+    onToggleVoiceover,
   }: Props = $props();
 
   const BASE_PX_PER_SEC = 72;
@@ -43,7 +47,8 @@
     store.overlays.reduce((max, ov) => Math.max(max, ov.end_time), 0)
   );
   const timelineDuration = $derived(
-    Math.max(10, store.totalDuration + 4, maxAudioEnd + 2, maxOverlayEnd + 2)
+    Math.max(10, store.totalDuration + 4, maxAudioEnd + 2, maxOverlayEnd + 2,
+      store.voiceoverState === 'recording' ? store.voiceoverStartTime + store.voiceoverElapsed + 2 : 0)
   );
   let dragMinTrackWidthPx = $state<number | null>(null);
   const naturalTrackWidthPx = $derived(Math.max(640, Math.ceil(timelineDuration * pxPerSec)));
@@ -61,6 +66,14 @@
 
   $effect(() => () => {
     activePointerCleanup?.();
+  });
+
+  $effect(() => {
+    if (disabled) {
+      activePointerCleanup?.();
+      draggedClipIndex = null;
+      dragOverClipIndex = null;
+    }
   });
 
   const TRANSITION_LABELS: Record<TransitionKind, string> = {
@@ -596,6 +609,18 @@
       </button>
       <button
         type="button"
+        class="tool-btn voiceover-toggle"
+        class:voiceover-open={voiceoverOpen}
+        class:recording={store.voiceoverState === 'recording'}
+        aria-pressed={voiceoverOpen}
+        onclick={onToggleVoiceover}
+        {disabled}
+        title="Record microphone voiceover to A2"
+      >
+        <span aria-hidden="true">●</span> Record VO
+      </button>
+      <button
+        type="button"
         class="tool-btn"
         onclick={() => store.addOverlay('text')}
         {disabled}
@@ -897,7 +922,16 @@
 
         <!-- A2 SFX / Commentary Track -->
         <div class="track-lane audio-lane">
-          {#if audioTrack1.length === 0}
+          {#if store.voiceoverState === 'recording'}
+            <div
+              class="track-block live-recording-block"
+              style="left: {store.voiceoverStartTime * pxPerSec}px; width: {Math.max(2, store.voiceoverElapsed * pxPerSec)}px;"
+              aria-label="Voiceover recording on A2"
+            >
+              <span class="block-label">● REC · Voiceover</span>
+            </div>
+          {/if}
+          {#if audioTrack1.length === 0 && store.voiceoverState !== 'recording'}
             <span class="lane-hint">Voiceover or SFX track (+ SFX A2)</span>
           {/if}
           {#each audioTrack1 as a (a.uid)}
@@ -1028,6 +1062,34 @@
   .tool-btn:disabled {
     opacity: 0.4;
     cursor: not-allowed;
+  }
+
+  .voiceover-toggle.voiceover-open {
+    color: var(--accent-text);
+    border-color: var(--accent);
+    background: var(--bg-primary);
+  }
+
+  .voiceover-toggle.recording {
+    color: var(--danger-text);
+    border-color: var(--danger-text);
+    opacity: 1;
+  }
+
+  .voiceover-toggle.recording span { animation: recording-pulse 1.2s ease-in-out infinite; }
+
+  .live-recording-block {
+    z-index: 4;
+    padding: 0 0.5rem;
+    border-color: var(--danger-text);
+    background: color-mix(in srgb, var(--danger-text) 22%, transparent);
+    pointer-events: none;
+  }
+
+  .live-recording-block .block-label { color: var(--danger-text); }
+  @keyframes recording-pulse { 50% { opacity: 0.35; } }
+  @media (prefers-reduced-motion: reduce) {
+    .voiceover-toggle.recording span { animation: none; }
   }
 
   .zoom-group {

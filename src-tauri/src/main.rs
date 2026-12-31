@@ -62,6 +62,7 @@ async fn run() {
                     Ok(ctrl) => {
                         ctrl.is_exporting()
                             || ctrl.active_export_cancel.is_some()
+                            || ctrl.is_recording_voiceover()
                             || !ctrl.registered_editor_assets.is_empty()
                             || !ctrl.registered_audio_assets.is_empty()
                             || !ctrl.registered_image_assets.is_empty()
@@ -137,13 +138,18 @@ async fn run() {
             commands::export_nle_video,
             commands::cancel_export,
             commands::release_editor_assets,
+            commands::list_audio_input_devices,
+            commands::start_voiceover_recording,
+            commands::stop_voiceover_recording,
+            commands::cancel_voiceover_recording,
         ])
         .run(context)
         .expect("error while running tauri application");
 }
 
-/// Cancel any active export, wait briefly for FFmpeg & `TempFileGuard` cleanup
-/// plus any pending debounced frontend project save, and never hang past bounds.
+/// Cancel any active export or voiceover recording, wait briefly for FFmpeg &
+/// `TempFileGuard` cleanup plus any pending debounced frontend project save,
+/// and never hang past bounds.
 async fn shutdown_before_close(
     controller: Arc<Mutex<controller::Controller>>,
     export_drain_timeout: Duration,
@@ -164,6 +170,12 @@ async fn shutdown_before_close(
     if was_exporting {
         let _ = tokio::time::timeout(export_drain_timeout, export_semaphore.acquire_owned()).await;
     }
+
+    let _ = tokio::time::timeout(
+        export_drain_timeout,
+        commands::cancel_voiceover_recording_logic(controller.clone()),
+    )
+    .await;
 
     if !editor_flush_wait.is_zero() {
         tokio::time::sleep(editor_flush_wait).await;

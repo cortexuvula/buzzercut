@@ -9,3 +9,4 @@ pub mod settings;
 pub mod storage;
 pub mod util;
 pub mod video_server;
+pub mod voiceover;
