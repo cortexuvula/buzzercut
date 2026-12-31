@@ -115,10 +115,24 @@ pub struct Controller {
 }
 
 impl Controller {
-    /// Create a new controller using the platform application config directory,
-    /// loading persisted settings and initializing the clip database.
+    /// Load the normal profile, or an explicitly isolated profile for native QA.
+    /// `BUZZERCUT_PROFILE_DIR` must be an absolute path and takes precedence over
+    /// legacy-profile discovery. An invalid override never falls back to real data.
     pub fn new() -> AppResult<Self> {
-        Self::from_config_dir(&crate::util::app_config_dir()?)
+        Self::from_profile_override(std::env::var_os("BUZZERCUT_PROFILE_DIR").map(PathBuf::from))
+    }
+
+    fn from_profile_override(profile_dir: Option<PathBuf>) -> AppResult<Self> {
+        let base_dir = match profile_dir {
+            Some(path) if path.is_absolute() => path,
+            Some(_) => {
+                return Err(AppError::Validation(
+                    "BUZZERCUT_PROFILE_DIR must be an absolute, non-empty directory path".into(),
+                ));
+            }
+            None => crate::util::app_config_dir()?,
+        };
+        Self::from_config_dir(&base_dir)
     }
 
     pub(crate) fn from_config_dir(base_dir: &Path) -> AppResult<Self> {
@@ -560,6 +574,68 @@ fn verify_dir_writable(output_dir: &Path) -> AppResult<()> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn test_profile_override_rejects_invalid_paths_without_fallback() {
+        for path in [PathBuf::new(), PathBuf::from("relative-profile")] {
+            let result = Controller::from_profile_override(Some(path));
+            assert!(matches!(result, Err(AppError::Validation(ref message))
+                if message.contains("BUZZERCUT_PROFILE_DIR")));
+        }
+        let temp = TempDir::new().unwrap();
+        let file = temp.path().join("file");
+        std::fs::write(&file, b"sentinel").unwrap();
+        assert!(Controller::from_profile_override(Some(file.clone())).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"sentinel");
+    }
+
+    #[test]
+    fn test_profile_override_native_entrypoint_keeps_all_state_in_one_root() {
+        // Exercise the actual environment-reading constructor in a child process
+        // so parallel tests never mutate the process-wide environment.
+        if std::env::var_os("BUZZERCUT_PROFILE_TEST_CHILD").is_some() {
+            let profile = PathBuf::from(std::env::var_os("BUZZERCUT_PROFILE_DIR").unwrap());
+            let mut controller = Controller::new().unwrap();
+            assert_eq!(controller.config_path, profile.join("config.json"));
+            assert_eq!(controller.clips_dir, profile.join("clips"));
+            assert!(profile.join("clips.db").is_file());
+            let settings = Settings {
+                clip_key: "v".into(),
+                ..Settings::default()
+            };
+            controller.update_settings(settings.clone()).unwrap();
+            controller
+                .store
+                .save_editor_project("qa", "Isolated QA", None, "{}")
+                .unwrap();
+            let cache = crate::editor::media_cache::editor_cache_dir(&controller.clips_dir);
+            std::fs::create_dir_all(&cache).unwrap();
+            std::fs::write(cache.join("probe.peaks.json"), b"[0]").unwrap();
+            drop(controller);
+            let reopened = Controller::new().unwrap();
+            assert_eq!(reopened.settings, settings);
+            assert!(reopened.store.get_editor_project("qa").unwrap().is_some());
+            println!("ISOLATED_PROFILE_OK {}", profile.display());
+            return;
+        }
+        let temp = TempDir::new().unwrap();
+        let profile = temp.path().join("isolated profile");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "controller::tests::test_profile_override_native_entrypoint_keeps_all_state_in_one_root", "--nocapture"])
+            .env("BUZZERCUT_PROFILE_DIR", &profile)
+            .env("BUZZERCUT_PROFILE_TEST_CHILD", "1")
+            .output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("ISOLATED_PROFILE_OK"));
+        assert!(profile
+            .join("clips/editor_cache/probe.peaks.json")
+            .is_file());
+    }
 
     fn create_test_controller() -> (Controller, TempDir) {
         let temp_dir = TempDir::new().unwrap();
