@@ -10,12 +10,14 @@ use tokio::sync::Mutex;
 use buzzercut::{cleanup, commands, controller, util, video_server};
 
 fn main() {
-    // GtkFileChooserNative otherwise uses its own GTK chooser in AppImages.
-    // Prefer the desktop's chooser on Hyprland so it follows the host's dialog
-    // and scaling setup. Do this before GTK caches the preference or Tokio
-    // starts worker threads, and preserve explicit user overrides.
+    // Configure Linux desktop and WebKitGTK environment defaults before GTK
+    // caches preferences or Tokio starts worker threads, preserving explicit
+    // user overrides.
     #[cfg(target_os = "linux")]
     {
+        // GtkFileChooserNative otherwise uses its own GTK chooser in AppImages.
+        // Prefer the desktop's chooser on Hyprland so it follows the host's
+        // dialog and scaling setup.
         let is_hyprland = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| {
             desktop
                 .split(':')
@@ -24,6 +26,14 @@ fn main() {
             .is_some_and(|signature| !signature.is_empty());
         if is_hyprland && std::env::var_os("GTK_USE_PORTAL").is_none() {
             std::env::set_var("GTK_USE_PORTAL", "1");
+        }
+
+        // Disable GStreamer's DMA-BUF video sink handoff in WebKitGTK to prevent
+        // HTML5 <video> flickering under Wayland/NVIDIA/AppImage setups while
+        // preserving page GPU compositing and avoiding WEBKIT_DISABLE_DMABUF_RENDERER
+        // crashes on WebKitGTK 2.48+.
+        if std::env::var_os("WEBKIT_GST_DMABUF_SINK_DISABLED").is_none() {
+            std::env::set_var("WEBKIT_GST_DMABUF_SINK_DISABLED", "1");
         }
     }
 

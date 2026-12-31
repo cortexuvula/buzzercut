@@ -158,9 +158,13 @@ export function renderOverlayToContext(
     const fontSize = Math.max(10, Math.round((overlay.font_size || 42) * scaleFactor));
     ctx.font = `800 ${fontSize}px ${fontFamily}`;
     ctx.fillStyle = overlay.color || '#ffffff';
+    const ctm = typeof ctx.getTransform === 'function' ? ctx.getTransform() : null;
+    const shadowScaleX = ctm ? Math.hypot(ctm.a, ctm.b) || 1 : 1;
+    const shadowScaleY = ctm ? Math.hypot(ctm.c, ctm.d) || 1 : 1;
+    const shadowScale = (shadowScaleX + shadowScaleY) / 2;
     ctx.shadowColor = 'rgba(0, 0, 0, 0.72)';
-    ctx.shadowBlur = 8 * scaleFactor;
-    ctx.shadowOffsetY = 2 * scaleFactor;
+    ctx.shadowBlur = 8 * scaleFactor * shadowScale;
+    ctx.shadowOffsetY = 2 * scaleFactor * shadowScaleY;
 
     const align =
       overlay.text_align === 'left' || overlay.text_align === 'right'

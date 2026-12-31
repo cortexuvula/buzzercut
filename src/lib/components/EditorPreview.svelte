@@ -38,25 +38,25 @@
   const DUCK_RELEASE_SECS = 0.25;
 
   // Sync tolerances & cooldowns tuned to avoid play/pause/seek thrashing on WebKitGTK/GStreamer
-  const VIDEO_RATE_NUDGE_DEADBAND = 0.08;
-  const VIDEO_HARD_SEEK_TOLERANCE = 0.45;
+  const VIDEO_HARD_SEEK_TOLERANCE = 0.6;
   const VIDEO_RECORDING_HARD_SEEK_TOLERANCE = 0.75;
-  const VIDEO_SEEK_COOLDOWN_MS = 600;
-  const VIDEO_RECORDING_SEEK_COOLDOWN_MS = 750;
+  const VIDEO_SEEK_COOLDOWN_MS = 1500;
+  const VIDEO_RECORDING_SEEK_COOLDOWN_MS = 1500;
   const VIDEO_PLAY_GRACE_MS = 400;
   const VIDEO_RECORDING_PLAY_GRACE_MS = 500;
   const VIDEO_PAUSED_TOLERANCE = 0.03;
+  const DECK_STALL_TIMEOUT_MS = 400;
 
-  const AUDIO_RATE_NUDGE_DEADBAND = 0.06;
-  const AUDIO_HARD_SEEK_TOLERANCE = 0.45;
-  const AUDIO_SEEK_COOLDOWN_MS = 600;
+  const AUDIO_INITIAL_SEEK_TOLERANCE = 0.06;
+  const AUDIO_HARD_SEEK_TOLERANCE = 0.6;
+  const AUDIO_SEEK_COOLDOWN_MS = 1500;
   const AUDIO_PLAY_GRACE_MS = 400;
   const AUDIO_PAUSED_TOLERANCE = 0.02;
   const PREROLL_MAX_WAIT_MS = 1200;
 
   const IDLE_TRANSITION_STYLES = Object.freeze({
     outStyle: 'opacity: 1;',
-    inStyle: 'opacity: 0; pointer-events: none;',
+    inStyle: 'opacity: 0; visibility: hidden; pointer-events: none; z-index: 0;',
     backgroundOffset: 0,
   });
 
@@ -137,6 +137,11 @@
   let deckBSrc = $state('');
   let primaryDeckIsB = $state(false);
   let playbackError = $state<string | null>(null);
+  let stageCssWidth = $state(0);
+  let stageCssHeight = $state(0);
+  let scrubberValue = $state(0);
+  let lastScrubberValue = 0;
+  let lastScrubberSyncMs = 0;
 
   function resolveActiveTrimPreview(): { index: number; item: NleTimelineItem; sourceTime: number } | null {
     const preview = store?.activeTrimPreview;
@@ -173,6 +178,16 @@
         ? store.clips[resolved.activeTransition.incomingSegment.index] ?? null
         : null
   );
+
+  const hasActiveTransition = $derived(!trimPreviewState && Boolean(resolved.activeTransition));
+
+  const activeOverlays = $derived.by(() => {
+    if (!store) return [];
+    const t = store.reelTime;
+    return store.overlays.filter((ov) => t >= ov.start_time && t <= ov.end_time);
+  });
+
+  const hasActiveOverlays = $derived(activeOverlays.length > 0);
 
   const stageAspectRatio = $derived.by(() => {
     if (!store) return 16 / 9;
@@ -244,7 +259,21 @@
     const scaleY = g.fh / g.ch;
     const width = g.sourceWidth * (g.quarterTurn ? scaleY : scaleX) / g.fw * 100;
     const height = g.sourceHeight * (g.quarterTurn ? scaleX : scaleY) / g.fh * 100;
-    return `width: ${width}%; height: ${height}%; left: ${(g.rw / 2 - g.x) / g.cw * 100}%; top: ${(g.rh / 2 - g.y) / g.ch * 100}%; transform: translate(-50%, -50%) scale(${item.flip_h ? -1 : 1}, ${item.flip_v ? -1 : 1}) rotate(${g.rotation}deg);`;
+    const left = (g.rw / 2 - g.x) / g.cw * 100;
+    const top = (g.rh / 2 - g.y) / g.ch * 100;
+    const isIdentity =
+      g.rotation === 0 &&
+      !item.flip_h &&
+      !item.flip_v &&
+      !item.crop &&
+      Math.abs(width - 100) < 0.01 &&
+      Math.abs(height - 100) < 0.01 &&
+      Math.abs(left - 50) < 0.01 &&
+      Math.abs(top - 50) < 0.01;
+    if (isIdentity) {
+      return 'inset: 0; width: 100%; height: 100%;';
+    }
+    return `width: ${width}%; height: ${height}%; left: ${left}%; top: ${top}%; transform: translate3d(-50%, -50%, 0) scale(${item.flip_h ? -1 : 1}, ${item.flip_v ? -1 : 1}) rotate(${g.rotation}deg);`;
   }
 
   function colorStyle(item: NleTimelineItem | null, filterId: string): string {
@@ -508,10 +537,13 @@
     safePlay(el, nowMs);
     if (el.readyState < 1) return;
 
+    // Keep playbackRate pinned to baseRate: mutating playbackRate on WebKitGTK/GStreamer
+    // triggers a flushing seek (GST_SEEK_FLAG_FLUSH) that drops/flashes frames.
+    if (Math.abs(el.playbackRate - baseRate) > 0.005) {
+      el.playbackRate = baseRate;
+    }
+
     if (options?.skipDriftCorrection) {
-      if (Math.abs(el.playbackRate - baseRate) > 0.005) {
-        el.playbackRate = baseRate;
-      }
       return;
     }
 
@@ -523,23 +555,6 @@
 
     if (!el.seeking && !inGrace && cooldownOk && absDrift > hardSeekTol) {
       safeSeek(el, clampedTarget, nowMs, 0.02, true);
-      if (Math.abs(el.playbackRate - baseRate) > 0.005) {
-        el.playbackRate = baseRate;
-      }
-      return;
-    }
-
-    if (!el.seeking && !inGrace && absDrift > VIDEO_RATE_NUDGE_DEADBAND * Math.max(1, baseRate)) {
-      const maxBoost = options?.recording ? 0.1 : 0.05;
-      const nudge = Math.max(-0.05, Math.min(maxBoost, drift * 0.25));
-      const desiredRate = Math.max(0.25, Math.min(4, baseRate * (1 + nudge)));
-      if (Math.abs(el.playbackRate - desiredRate) > 0.005) {
-        el.playbackRate = desiredRate;
-      }
-    } else if (!el.seeking && absDrift <= VIDEO_RATE_NUDGE_DEADBAND * 0.5 * Math.max(1, baseRate)) {
-      if (Math.abs(el.playbackRate - baseRate) > 0.005) {
-        el.playbackRate = baseRate;
-      }
     }
   }
 
@@ -681,18 +696,61 @@
     }
   });
 
+  // Track stage CSS dimensions so the overlay canvas renders at display resolution
+  // (instead of allocating a 1920x1080 backing store over a smaller preview) and
+  // `blurStyle` stays pixel-accurate without `container-type: size` on `.stage-frame`.
+  $effect(() => {
+    const el = stageFrameEl;
+    if (!el) return;
+    const update = () => {
+      const w = Math.round(el.clientWidth);
+      const h = Math.round(el.clientHeight);
+      if (w !== stageCssWidth) stageCssWidth = w;
+      if (h !== stageCssHeight) stageCssHeight = h;
+    };
+    update();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  });
+
+  // Throttle scrubber range-input updates during playback (~15–20 Hz) to avoid 60 Hz
+  // native range repaints inside `.workspace-col`; always stay immediate when paused/scrubbing.
+  $effect(() => {
+    const t = store?.reelTime ?? 0;
+    const playing = Boolean(store?.isPlaying);
+    const total = store?.totalDuration ?? 0;
+    const now = performance.now();
+    const delta = Math.abs(t - lastScrubberValue);
+    const elapsed = now - lastScrubberSyncMs;
+    if (
+      !playing ||
+      t <= 0.001 ||
+      (total > 0 && t >= total - 0.01) ||
+      delta >= 0.35 ||
+      (delta >= 0.05 && elapsed >= 55)
+    ) {
+      lastScrubberValue = t;
+      scrubberValue = t;
+      lastScrubberSyncMs = now;
+    }
+  });
+
   function drawOverlaysCanvas() {
     if (!store || !overlayCanvas) {
       canvasHasContent = false;
       lastOverlayRenderKey = '';
       return;
     }
-    const t = store.reelTime;
-    const activeOverlays = store.overlays.filter((ov) => t >= ov.start_time && t <= ov.end_time);
-    if (activeOverlays.length === 0) {
+    const visibleOverlays = activeOverlays;
+    if (visibleOverlays.length === 0) {
       if (canvasHasContent) {
         const ctx = overlayCanvas.getContext('2d');
-        if (ctx) ctx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+        if (ctx) {
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+        }
         canvasHasContent = false;
         lastOverlayRenderKey = '';
       }
@@ -702,17 +760,30 @@
     const dims = store.getEstimatedExportDimensions();
     const targetW = Math.max(16, Math.round(dims.width));
     const targetH = Math.max(16, Math.round(dims.height));
-    // Match exact export pixel resolution up to 1920px longest edge (and scale
-    // proportionally for >2K canvases) so wrapping, font clamps, and aspect ratio
-    // stay parity-locked with exported PNGs.
-    const maxPreviewEdge = 1920;
-    const maxDim = Math.max(targetW, targetH);
-    const previewScale = maxDim > maxPreviewEdge ? maxPreviewEdge / maxDim : 1;
-    const w = Math.max(16, Math.round(targetW * previewScale));
-    const h = Math.max(16, Math.round(targetH * previewScale));
+    const dpr =
+      typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio)
+        ? Math.max(1, Math.min(2, window.devicePixelRatio))
+        : 1;
+    const cssW = stageCssWidth || stageFrameEl?.clientWidth || 0;
+    const cssH = stageCssHeight || stageFrameEl?.clientHeight || 0;
 
-    // Skip redundant full-HD canvas redraws while visible overlays are unchanged
-    const renderKey = `${w}x${h}|${imageLoadVersion}|` + activeOverlays.map((ov) => {
+    let w: number;
+    let h: number;
+    if (cssW > 0 && cssH > 0) {
+      const desiredW = Math.max(16, Math.round(cssW * dpr));
+      const previewScale = Math.min(1, desiredW / targetW, 1920 / Math.max(targetW, targetH));
+      w = Math.max(16, Math.round(targetW * previewScale));
+      h = Math.max(16, Math.round(targetH * previewScale));
+    } else {
+      const maxPreviewEdge = 1280;
+      const maxDim = Math.max(targetW, targetH);
+      const previewScale = maxDim > maxPreviewEdge ? maxPreviewEdge / maxDim : 1;
+      w = Math.max(16, Math.round(targetW * previewScale));
+      h = Math.max(16, Math.round(targetH * previewScale));
+    }
+
+    // Skip redundant canvas redraws while visible overlays and backing size are unchanged
+    const renderKey = `${w}x${h}|${targetW}x${targetH}|${imageLoadVersion}|` + visibleOverlays.map((ov) => {
       const imgReady = ov.kind === 'image' && ov.image_asset?.stream_url
         ? Boolean(loadedImages.get(ov.image_asset.stream_url)?.complete)
         : false;
@@ -728,26 +799,31 @@
     }
     const ctx = overlayCanvas.getContext('2d');
     if (!ctx) return;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, w, h);
+    // Draw in logical export dimensions scaled onto the display-sized backing store so
+    // wrapping, font clamps, and opacity scratch compositing stay parity-locked with exports.
+    ctx.setTransform(w / targetW, 0, 0, h / targetH, 0, 0);
 
-    for (const ov of activeOverlays) {
+    for (const ov of visibleOverlays) {
       const img =
         ov.kind === 'image' && ov.image_asset?.stream_url
           ? loadedImages.get(ov.image_asset.stream_url) ?? null
           : null;
-      renderOverlayToContext(ctx, ov, w, h, { applyOpacity: true, loadedImage: img });
+      renderOverlayToContext(ctx, ov, targetW, targetH, { applyOpacity: true, loadedImage: img });
     }
     canvasHasContent = true;
     lastOverlayRenderKey = renderKey;
   }
 
-  // Single reactive canvas draw path (only redraws when visible overlays actually change)
+  // Single reactive canvas draw path (only redraws when visible overlays or stage size change)
   $effect(() => {
     if (!store) return;
     void overlayCanvas;
-    void store.reelTime;
-    void store.overlays;
+    void activeOverlays;
     void stageAspectRatio;
+    void stageCssWidth;
+    void stageCssHeight;
     void imageLoadVersion;
     drawOverlaysCanvas();
   });
@@ -760,6 +836,15 @@
     let playbackEngaged = false;
     let prerollStartedAtMs = 0;
     let lastTickReelTime = -1;
+    let lastDeckClockKey: string | null = null;
+    let lastDeckClockTime = -1;
+    let lastDeckAdvanceAtMs = 0;
+
+    const resetDeckClockTracker = () => {
+      lastDeckClockKey = null;
+      lastDeckClockTime = -1;
+      lastDeckAdvanceAtMs = 0;
+    };
 
     const tick = (now: number) => {
       const dt = Math.min(0.1, Math.max(0.001, (now - lastTs) / 1000));
@@ -770,6 +855,7 @@
         if (trimPreview) {
           playbackEngaged = false;
           prerollStartedAtMs = 0;
+          resetDeckClockTracker();
           const targetASrc = trimPreview.item.clip.stream_url;
           const standbySrc = primaryDeckIsB ? deckASrc : deckBSrc;
           if (primaryUid !== trimPreview.item.uid) {
@@ -826,6 +912,7 @@
           if (!store.isPlaying || recording || store.shuttleRate <= 0 || externalJump) {
             playbackEngaged = false;
             prerollStartedAtMs = 0;
+            resetDeckClockTracker();
           }
 
           const rawNextTime = store.reelTime + dt * store.shuttleRate;
@@ -843,6 +930,7 @@
                 playbackEngaged = true;
                 playbackJustEngaged = true;
                 prerollStartedAtMs = 0;
+                resetDeckClockTracker();
               } else {
                 playbackReady = false;
               }
@@ -880,12 +968,25 @@
                 !activeDeck.ended
               ) {
                 const st = getSyncState(activeDeck);
+                const deckTime = activeDeck.currentTime;
                 const deckReelTime =
-                  prevSeg.startTime + (activeDeck.currentTime - prevSeg.trimStart) / prevSeg.speed;
+                  prevSeg.startTime + (deckTime - prevSeg.trimStart) / prevSeg.speed;
                 const inGrace =
                   st.playStartedAtMs > 0 && now - st.playStartedAtMs < VIDEO_PLAY_GRACE_MS;
 
                 if (!activeDeck.paused && Math.abs(deckReelTime - store.reelTime) <= 0.5) {
+                  const clockKey = `${prevSeg.uid}|${primaryDeckIsB ? 'B' : 'A'}`;
+                  if (lastDeckClockKey !== clockKey || lastDeckAdvanceAtMs === 0) {
+                    lastDeckClockKey = clockKey;
+                    lastDeckClockTime = deckTime;
+                    lastDeckAdvanceAtMs = now;
+                  } else if (deckTime > lastDeckClockTime + 1e-4) {
+                    lastDeckClockTime = deckTime;
+                    lastDeckAdvanceAtMs = now;
+                  }
+
+                  const deckStalled = !inGrace && now - lastDeckAdvanceAtMs > DECK_STALL_TIMEOUT_MS;
+
                   if (deckReelTime >= prevSeg.endTime - 0.002) {
                     if (prevSeg.endTime >= store.totalDuration - 0.002) {
                       store.reelTime = store.totalDuration;
@@ -895,16 +996,23 @@
                       store.reelTime = Math.min(store.totalDuration, prevSeg.endTime);
                     }
                     usedPrimaryDeckClock = true;
-                  } else if (deckReelTime > store.reelTime + 1e-4) {
-                    store.reelTime = Math.min(store.totalDuration, deckReelTime);
-                    usedPrimaryDeckClock = true;
-                  } else if (inGrace) {
-                    // Hold reelTime calmly during GStreamer startup preroll instead of racing ahead
+                  } else if (!deckStalled) {
+                    // Hold reelTime monotonically against primaryDeck between video frames
+                    // (e.g. 30fps video on 60Hz/120Hz displays) unless the deck genuinely stalls.
+                    const monotonic = Math.min(store.totalDuration, Math.max(store.reelTime, deckReelTime));
+                    if (monotonic > store.reelTime + 1e-5) {
+                      store.reelTime = monotonic;
+                    }
                     usedPrimaryDeckClock = true;
                   }
-                } else if (inGrace || st.playPending || playbackJustEngaged) {
-                  usedPrimaryDeckClock = true;
+                } else {
+                  resetDeckClockTracker();
+                  if (inGrace || st.playPending || playbackJustEngaged) {
+                    usedPrimaryDeckClock = true;
+                  }
                 }
+              } else {
+                resetDeckClockTracker();
               }
 
               if (!usedPrimaryDeckClock) {
@@ -953,6 +1061,7 @@
           const targetASrc = outItem && !outItem.clip.missing ? outItem.clip.stream_url : '';
           const standbySrc = primaryDeckIsB ? deckASrc : deckBSrc;
           if (outSeg && primaryUid !== outSeg.uid) {
+            resetDeckClockTracker();
             if (primaryUid !== null && targetASrc && standbySrc === targetASrc) {
               primaryDeckIsB = !primaryDeckIsB;
             } else if (!recording && store.isPlaying) {
@@ -1175,14 +1284,20 @@
               const needsInitialSeek =
                 el.paused &&
                 !el.seeking &&
-                Math.abs((el.currentTime || 0) - targetTime) > AUDIO_RATE_NUDGE_DEADBAND;
+                Math.abs((el.currentTime || 0) - targetTime) > AUDIO_INITIAL_SEEK_TOLERANCE;
               if (forceReseek || needsInitialSeek) {
                 if (safeSeek(el, targetTime, now, AUDIO_PAUSED_TOLERANCE, true)) {
                   if (forceReseek) pendingAudioReseek.delete(a.uid);
                 }
               }
+              if (Math.abs(el.playbackRate - baseAudioRate) > 0.005) {
+                el.playbackRate = baseAudioRate;
+              }
               safePlay(el, now);
-            } else if (targetTime <= AUDIO_RATE_NUDGE_DEADBAND) {
+            } else if (targetTime <= AUDIO_INITIAL_SEEK_TOLERANCE) {
+              if (Math.abs(el.playbackRate - baseAudioRate) > 0.005) {
+                el.playbackRate = baseAudioRate;
+              }
               safePlay(el, now);
             }
 
@@ -1194,20 +1309,6 @@
 
               if (!inGrace && cooldownOk && absDrift > audioHardSeekTol) {
                 safeSeek(el, targetTime, now, 0.02, true);
-                if (Math.abs(el.playbackRate - baseAudioRate) > 0.005) {
-                  el.playbackRate = baseAudioRate;
-                }
-              } else if (!inGrace && absDrift > AUDIO_RATE_NUDGE_DEADBAND * Math.max(1, absShuttle)) {
-                const maxBoost = recording ? 0.1 : 0.05;
-                const nudge = Math.max(-0.05, Math.min(maxBoost, drift * 0.25));
-                const desiredRate = Math.max(0.25, Math.min(4, baseAudioRate * (1 + nudge)));
-                if (Math.abs(el.playbackRate - desiredRate) > 0.005) {
-                  el.playbackRate = desiredRate;
-                }
-              } else if (absDrift <= AUDIO_RATE_NUDGE_DEADBAND * 0.5 * Math.max(1, absShuttle)) {
-                if (Math.abs(el.playbackRate - baseAudioRate) > 0.005) {
-                  el.playbackRate = baseAudioRate;
-                }
               }
             }
           }
@@ -1360,7 +1461,9 @@
   const blurStyle = $derived.by(() => {
     const dims = store?.getEstimatedExportDimensions() ?? { width: 1920, height: 1080 };
     const sigma = Math.max(4, Math.min(24, Math.min(dims.width, dims.height) * 0.025));
-    return `filter: blur(${sigma / dims.width * 100}cqw);`;
+    const refWidth = stageCssWidth > 0 ? stageCssWidth : 640;
+    const blurPx = (sigma / Math.max(1, dims.width)) * refWidth;
+    return `filter: blur(${blurPx.toFixed(2)}px);`;
   });
 
   // Keyboard transport starts the same Web Audio graph as the Play button when needed.
@@ -1466,7 +1569,12 @@
       {:else}
         <div class="transition-scene" style="background: {stageBackdropColor}; {deckTransitionStyles.backgroundOffset !== 0 ? 'filter: url(#xfade-range);' : ''}">
           <!-- Physical decks exchange roles at boundaries, retaining decoded incoming media. -->
-          <div class="deck-layer" class:incoming={primaryDeckIsB} style={primaryDeckIsB ? deckTransitionStyles.inStyle : deckTransitionStyles.outStyle}>
+          <div
+            class="deck-layer"
+            class:incoming={primaryDeckIsB && hasActiveTransition}
+            class:standby={primaryDeckIsB && !hasActiveTransition}
+            style={primaryDeckIsB ? deckTransitionStyles.inStyle : deckTransitionStyles.outStyle}
+          >
             <div class="media-layer" style={colorStyle(deckAClip, 'clip-eq-deckA')}>
               {#if store.framingMode === 'blur_fill' && deckASrc}
                 <div class="blurred-layer" style={blurStyle}>
@@ -1493,7 +1601,12 @@
             </div>
           </div>
 
-          <div class="deck-layer" class:incoming={!primaryDeckIsB} style={primaryDeckIsB ? deckTransitionStyles.outStyle : deckTransitionStyles.inStyle}>
+          <div
+            class="deck-layer"
+            class:incoming={!primaryDeckIsB && hasActiveTransition}
+            class:standby={!primaryDeckIsB && !hasActiveTransition}
+            style={primaryDeckIsB ? deckTransitionStyles.outStyle : deckTransitionStyles.inStyle}
+          >
             <div class="media-layer" style={colorStyle(deckBClip, 'clip-eq-deckB')}>
               {#if deckBSrc}
                 {#if store.framingMode === 'blur_fill'}
@@ -1523,13 +1636,13 @@
           </div>
         </div>
 
-        <!-- Live WYSIWYG Canvas Overlay Layer (only mounted when overlays exist) -->
-        {#if store.overlays.length > 0}
+        <!-- Live WYSIWYG Canvas Overlay Layer (mounted only while an overlay is active) -->
+        {#if hasActiveOverlays}
           <canvas bind:this={overlayCanvas} class="overlay-canvas"></canvas>
         {/if}
 
-        <!-- Interactive Drag/Resize Handle for Selected Active Overlay -->
-        {#if !disabled && !trimPreviewState && store.selectedOverlay && store.reelTime >= store.selectedOverlay.start_time && store.reelTime <= store.selectedOverlay.end_time}
+        <!-- Interactive Drag/Resize Handle for Selected Active Overlay (hidden during playback) -->
+        {#if !disabled && !trimPreviewState && !store.isPlaying && store.selectedOverlay && store.reelTime >= store.selectedOverlay.start_time && store.reelTime <= store.selectedOverlay.end_time}
           {@const ov = store.selectedOverlay}
           <div
             class="overlay-box-handle"
@@ -1592,11 +1705,14 @@
         min="0"
         max={Math.max(0.1, store?.totalDuration ?? 0.1)}
         step="0.02"
-        value={store?.reelTime ?? 0}
+        value={scrubberValue}
         oninput={(e) => {
           if (disabled || !store) return;
           store.isPlaying = false;
-          store.reelTime = e.currentTarget.valueAsNumber;
+          const next = e.currentTarget.valueAsNumber;
+          lastScrubberValue = next;
+          scrubberValue = next;
+          store.reelTime = next;
         }}
         disabled={disabled || !store || store.totalDuration <= 0}
         aria-label="Global reel playhead"
@@ -1648,19 +1764,21 @@
     overflow: hidden;
     position: relative;
     container-type: size;
+    isolation: isolate;
+    contain: layout paint;
   }
 
   .stage-frame {
     position: relative;
     width: min(100%, calc(100cqh * var(--stage-aspect)));
     aspect-ratio: var(--stage-aspect);
-    border-radius: 6px;
     overflow: hidden;
     display: flex;
     align-items: center;
     justify-content: center;
-    box-shadow: 0 4px 20px rgba(0, 0, 0, 0.45);
-    container-type: size;
+    isolation: isolate;
+    contain: layout paint;
+    transform: translateZ(0);
   }
 
   .blurred-layer {
@@ -1681,6 +1799,7 @@
     position: absolute;
     inset: 0;
     overflow: hidden;
+    isolation: isolate;
   }
 
   .media-layer {
@@ -1690,6 +1809,14 @@
 
   .deck-layer.incoming {
     z-index: 2;
+    visibility: visible;
+  }
+
+  .deck-layer.standby {
+    z-index: 0;
+    visibility: hidden;
+    background: transparent;
+    pointer-events: none;
   }
 
   .video-fg {
@@ -1710,6 +1837,8 @@
     width: 100%;
     height: 100%;
     pointer-events: none;
+    transform: translateZ(0);
+    backface-visibility: hidden;
   }
 
   .overlay-box-handle {
@@ -1782,6 +1911,7 @@
     border: 1px solid var(--border);
     border-radius: 8px;
     flex-shrink: 0;
+    contain: layout paint;
   }
 
   .transport-buttons {

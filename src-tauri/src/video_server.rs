@@ -8,11 +8,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const STREAM_WRITE_POLL_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_BACKPRESSURE_IDLE: Duration = Duration::from_secs(30 * 60);
 const MAX_LINE_BYTES: usize = 8 * 1024;
 const MAX_HEADERS: usize = 64;
 const MAX_TOTAL_HEADER_BYTES: usize = 32 * 1024;
@@ -105,6 +107,9 @@ impl VideoServer {
                             eprintln!("[video-server] Failed to configure client socket: {}", e);
                             continue;
                         }
+                        // Avoid 40ms loopback Nagle + delayed-ACK stalls when
+                        // response headers and small range probes are written separately.
+                        let _ = stream.set_nodelay(true);
 
                         let Some(permit) = ConnectionPermit::try_acquire(
                             Arc::clone(&active_connections),
@@ -123,14 +128,19 @@ impl VideoServer {
                         let video_path = Arc::clone(&video_path);
                         let assets = Arc::clone(&assets);
                         let token = Arc::clone(&token);
+                        let shutdown_for_req = Arc::clone(&shutdown);
 
                         // Handle each request in its own bounded worker thread to
                         // support concurrent range requests from HTML5 <video>.
                         thread::spawn(move || {
                             let _permit = permit;
-                            if let Err(e) =
-                                handle_request(&mut stream, &video_path, &assets, &token)
-                            {
+                            if let Err(e) = handle_request(
+                                &mut stream,
+                                &video_path,
+                                &assets,
+                                &token,
+                                &shutdown_for_req,
+                            ) {
                                 if !is_expected_disconnect(e.as_ref()) {
                                     eprintln!("[video-server] Error handling request: {}", e);
                                 }
@@ -529,6 +539,76 @@ impl ResolvedTarget {
             Self::Asset(_) => "private, max-age=3600",
         }
     }
+
+    fn is_immutable_asset(&self) -> bool {
+        matches!(self, Self::Asset(_))
+    }
+}
+
+/// Compute a deterministic strong ETag from `(file_size, mtime_nanos)` so
+/// WebKit/libsoup can safely cache and combine `206 Partial Content` ranges.
+fn compute_asset_etag(metadata: &std::fs::Metadata) -> String {
+    let size = metadata.len();
+    let mtime_nanos = metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("\"{:x}-{:x}\"", size, mtime_nanos)
+}
+
+/// Write a body chunk while tolerating downstream media-player backpressure
+/// (e.g. a paused `<video>`/`<audio>` holding an open-ended range stream).
+///
+/// Uses `stream.write` in a loop with a short socket write timeout so server
+/// shutdown interrupts stalled writers promptly while legitimately paused
+/// players are not disconnected mid-stream before `max_idle` elapses.
+fn write_chunk_with_backpressure<W: Write>(
+    stream: &mut W,
+    mut chunk: &[u8],
+    shutdown: &AtomicBool,
+    max_idle: Duration,
+) -> io::Result<()> {
+    let mut stalled_since: Option<Instant> = None;
+
+    while !chunk.is_empty() {
+        if shutdown.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                ErrorKind::ConnectionAborted,
+                "Video server shutting down",
+            ));
+        }
+
+        match stream.write(chunk) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    ErrorKind::WriteZero,
+                    "Failed to write video chunk to socket",
+                ));
+            }
+            Ok(written) => {
+                chunk = &chunk[written..];
+                stalled_since = None;
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                if shutdown.load(Ordering::Acquire) {
+                    return Err(io::Error::new(
+                        ErrorKind::ConnectionAborted,
+                        "Video server shutting down",
+                    ));
+                }
+                let start = *stalled_since.get_or_insert_with(Instant::now);
+                if start.elapsed() >= max_idle {
+                    return Err(e);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    Ok(())
 }
 
 fn resolve_request_target(
@@ -572,6 +652,7 @@ fn handle_request(
     video_path: &Arc<Mutex<Option<PathBuf>>>,
     assets: &Arc<Mutex<HashMap<String, PathBuf>>>,
     expected_token: &str,
+    shutdown: &AtomicBool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     stream.set_read_timeout(Some(READ_TIMEOUT))?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
@@ -812,6 +893,10 @@ fn handle_request(
         ));
     }
 
+    if resolved_target.is_immutable_asset() {
+        response.push_str(&format!("ETag: {}\r\n", compute_asset_etag(&metadata)));
+    }
+
     append_cors_headers(&mut response, cors_origin);
     response.push_str("Connection: close\r\n\r\n");
 
@@ -820,6 +905,9 @@ fn handle_request(
 
     // Write body (if not HEAD request)
     if method == "GET" {
+        // Use a short poll write timeout during body streaming so backpressured
+        // paused media players stay connected while shutdown exits promptly.
+        stream.set_write_timeout(Some(STREAM_WRITE_POLL_TIMEOUT))?;
         file.seek(SeekFrom::Start(start))?;
 
         let mut remaining = content_length;
@@ -836,7 +924,12 @@ fn handle_request(
                     .into());
                 }
                 Ok(n) => {
-                    stream.write_all(&buffer[..n])?;
+                    write_chunk_with_backpressure(
+                        stream,
+                        &buffer[..n],
+                        shutdown,
+                        MAX_BACKPRESSURE_IDLE,
+                    )?;
                     remaining -= n as u64;
                 }
                 Err(e) => {
@@ -1474,7 +1567,8 @@ mod tests {
             .split_once('/')
             .unwrap();
 
-        // Immutable /asset/{id} responses are privately cacheable (both 200 and 206).
+        // Immutable /asset/{id} responses are privately cacheable (both 200 and 206)
+        // and include a deterministic strong ETag for RFC 9110 range caching.
         let asset_200 = send_request_full(
             port,
             &format!("GET /{asset_request_path} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
@@ -1483,6 +1577,14 @@ mod tests {
         assert_eq!(
             asset_200.headers.get("cache-control").map(String::as_str),
             Some("private, max-age=3600")
+        );
+        let etag_200 = asset_200
+            .headers
+            .get("etag")
+            .expect("asset 200 response must include ETag");
+        assert!(
+            etag_200.starts_with('"') && etag_200.ends_with('"') && etag_200.contains('-'),
+            "expected strong ETag, got {etag_200}"
         );
 
         let asset_206 = send_request_full(
@@ -1496,17 +1598,19 @@ mod tests {
             asset_206.headers.get("cache-control").map(String::as_str),
             Some("private, max-age=3600")
         );
+        assert_eq!(asset_206.headers.get("etag"), Some(etag_200));
         assert_eq!(asset_206.body, b"01234567");
 
-        // Mutable /video endpoint remains no-store.
+        // Mutable /video endpoint remains no-store without ETag.
         let video_200 = send_request_full(port, &authed_get(&token, ""));
         assert!(video_200.status.contains("200"));
         assert_eq!(
             video_200.headers.get("cache-control").map(String::as_str),
             Some("no-store")
         );
+        assert!(!video_200.headers.contains_key("etag"));
 
-        // Missing asset errors remain no-store.
+        // Missing asset errors remain no-store without ETag.
         let missing_404 = send_request_full(
             port,
             &format!("GET /{token}/asset/missing HTTP/1.1\r\nHost: localhost\r\n\r\n"),
@@ -1516,5 +1620,146 @@ mod tests {
             missing_404.headers.get("cache-control").map(String::as_str),
             Some("no-store")
         );
+        assert!(!missing_404.headers.contains_key("etag"));
+    }
+
+    #[test]
+    fn test_write_chunk_with_backpressure_survives_pause_and_exits_on_shutdown() {
+        // 1. Verify a writer retries across write-timeout backpressure and finishes
+        //    delivering the full payload once the reader resumes draining.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = vec![0xABu8; 4 * 1024 * 1024];
+        let payload_len = payload.len();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_writer = Arc::clone(&shutdown);
+
+        let reader_handle = thread::spawn(move || {
+            let mut client = TcpStream::connect(addr).unwrap();
+            // Pause briefly so the server hits write backpressure on the 4 MiB chunk.
+            thread::sleep(Duration::from_millis(120));
+            let mut received = Vec::with_capacity(payload_len);
+            client.read_to_end(&mut received).unwrap();
+            received
+        });
+
+        let (mut server_stream, _) = listener.accept().unwrap();
+        server_stream
+            .set_write_timeout(Some(Duration::from_millis(25)))
+            .unwrap();
+        write_chunk_with_backpressure(
+            &mut server_stream,
+            &payload,
+            &shutdown_writer,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        drop(server_stream);
+
+        let received = reader_handle.join().unwrap();
+        assert_eq!(received.len(), payload_len);
+        assert!(received.iter().all(|&b| b == 0xAB));
+
+        // 2. Verify retries across WouldBlock/TimedOut/Interrupted deliver full payload
+        //    deterministically across all platforms (independent of OS TCP buffer sizes).
+        struct ScriptedWriter {
+            outcomes: std::collections::VecDeque<io::Result<usize>>,
+            written: Vec<u8>,
+        }
+
+        impl Write for ScriptedWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                match self.outcomes.pop_front() {
+                    Some(Ok(n)) => {
+                        let take = n.min(buf.len());
+                        self.written.extend_from_slice(&buf[..take]);
+                        Ok(take)
+                    }
+                    Some(Err(e)) => Err(e),
+                    None => {
+                        self.written.extend_from_slice(buf);
+                        Ok(buf.len())
+                    }
+                }
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut scripted = ScriptedWriter {
+            outcomes: std::collections::VecDeque::from([
+                Err(io::Error::new(ErrorKind::WouldBlock, "backpressure")),
+                Ok(3),
+                Err(io::Error::new(ErrorKind::Interrupted, "signal")),
+                Err(io::Error::new(ErrorKind::TimedOut, "paused player")),
+                Ok(5),
+            ]),
+            written: Vec::new(),
+        };
+        let shutdown_ok = AtomicBool::new(false);
+        write_chunk_with_backpressure(
+            &mut scripted,
+            b"abcdefgh",
+            &shutdown_ok,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(scripted.written, b"abcdefgh");
+
+        // 3. Verify shutdown interrupts a backpressured writer promptly with ConnectionAborted.
+        struct AlwaysTimedOutWriter {
+            attempts: usize,
+            shutdown: Arc<AtomicBool>,
+            trigger_after: usize,
+        }
+
+        impl Write for AlwaysTimedOutWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                self.attempts += 1;
+                if self.attempts >= self.trigger_after {
+                    self.shutdown.store(true, Ordering::Release);
+                }
+                Err(io::Error::new(ErrorKind::TimedOut, "backpressure"))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let shutdown2 = Arc::new(AtomicBool::new(false));
+        let mut stalled_writer = AlwaysTimedOutWriter {
+            attempts: 0,
+            shutdown: Arc::clone(&shutdown2),
+            trigger_after: 3,
+        };
+        let err = write_chunk_with_backpressure(
+            &mut stalled_writer,
+            b"payload",
+            &shutdown2,
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert_eq!(stalled_writer.attempts, 3);
+        assert_eq!(err.kind(), ErrorKind::ConnectionAborted);
+        assert!(is_expected_disconnect(&err));
+
+        // 4. Verify max_idle terminates a permanently stalled writer when shutdown is false.
+        let shutdown3 = Arc::new(AtomicBool::new(false));
+        let mut permanent_stall = AlwaysTimedOutWriter {
+            attempts: 0,
+            shutdown: Arc::clone(&shutdown3),
+            trigger_after: usize::MAX,
+        };
+        let idle_err = write_chunk_with_backpressure(
+            &mut permanent_stall,
+            b"payload",
+            &shutdown3,
+            Duration::from_millis(10),
+        )
+        .unwrap_err();
+        assert_eq!(idle_err.kind(), ErrorKind::TimedOut);
     }
 }
