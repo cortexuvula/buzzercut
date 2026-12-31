@@ -2518,7 +2518,7 @@ async fn test_nle_ge3_rotate_flip_crop_color_and_even_dimensions() {
     let vert_out = temp_dir.path().join("ge3_vertical.mp4");
     let (tx2, _rx2) = export_channel();
     commands::export_nle_video_logic(
-        ctrl,
+        ctrl.clone(),
         NleExportRequest {
             clips: vec![spec],
             transitions: vec![],
@@ -2535,6 +2535,128 @@ async fn test_nle_ge3_rotate_flip_crop_color_and_even_dimensions() {
     .unwrap();
     let vert_probe = Exporter::probe_media(&vert_out).await.unwrap();
     assert_eq!((vert_probe.width, vert_probe.height), (1080, 1920));
+
+    // 3. Full-Range BT.709 YUV color/gamma parity between export `eq` and preview SVG filter (`B6`)
+    fn preview_svg_bt709_yuv_eq(rgb: (u8, u8, u8), color: &ColorAdjustments) -> (u8, u8, u8) {
+        let r = rgb.0 as f64 / 255.0;
+        let g = rgb.1 as f64 / 255.0;
+        let b = rgb.2 as f64 / 255.0;
+        let mut y = 0.212600 * r + 0.715200 * g + 0.072200 * b;
+        let mut cb = -0.114572 * r - 0.385428 * g + 0.500000 * b + 0.5;
+        let mut cr = 0.500000 * r - 0.454153 * g - 0.045847 * b + 0.5;
+        y = (y * color.contrast + 0.5 * (1.0 - color.contrast) + color.brightness).clamp(0.0, 1.0);
+        cb = (cb * color.saturation + 0.5 * (1.0 - color.saturation)).clamp(0.0, 1.0);
+        cr = (cr * color.saturation + 0.5 * (1.0 - color.saturation)).clamp(0.0, 1.0);
+        y = if y > 0.0 {
+            y.powf(1.0 / color.gamma.max(0.1)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let ro = (y + 1.574800 * (cr - 0.5)).clamp(0.0, 1.0);
+        let go = (y - 0.187324 * (cb - 0.5) - 0.468124 * (cr - 0.5)).clamp(0.0, 1.0);
+        let bo = (y + 1.855600 * (cb - 0.5)).clamp(0.0, 1.0);
+        (
+            (ro * 255.0).round() as u8,
+            (go * 255.0).round() as u8,
+            (bo * 255.0).round() as u8,
+        )
+    }
+
+    let parity_cases: [(&str, &str, ColorAdjustments); 4] = [
+        (
+            "black_gamma2",
+            "0x000000",
+            ColorAdjustments {
+                brightness: 0.0,
+                contrast: 1.0,
+                saturation: 1.0,
+                gamma: 2.0,
+            },
+        ),
+        (
+            "black_bright025",
+            "0x000000",
+            ColorAdjustments {
+                brightness: 0.25,
+                contrast: 1.0,
+                saturation: 1.0,
+                gamma: 1.0,
+            },
+        ),
+        (
+            "gray_combined",
+            "0x808080",
+            ColorAdjustments {
+                brightness: 0.15,
+                contrast: 1.3,
+                saturation: 1.0,
+                gamma: 1.4,
+            },
+        ),
+        (
+            "red_sat_gamma",
+            "0xdc2828",
+            ColorAdjustments {
+                brightness: 0.0,
+                contrast: 1.0,
+                saturation: 1.5,
+                gamma: 1.5,
+            },
+        ),
+    ];
+
+    for (label, hex_color, color) in parity_cases {
+        let src_clip = temp_dir.path().join(format!("parity_src_{label}.mp4"));
+        create_solid_video_fixture(&src_clip, 64, 64, 30, 0.5, hex_color, None).await;
+        let src_rgb = sample_rgb_at(&src_clip, 0.2).await;
+        let prep_p = commands::prepare_editor_clip_logic(
+            ctrl.clone(),
+            server.clone(),
+            None,
+            Some(src_clip.to_string_lossy().to_string()),
+        )
+        .await
+        .unwrap();
+        let mut pspec = default_nle_clip_spec(prep_p.asset_id, 0.0, prep_p.duration);
+        pspec.color = color;
+        let dst_clip = temp_dir.path().join(format!("parity_out_{label}.mp4"));
+        let (tx_p, _rx_p) = export_channel();
+        commands::export_nle_video_logic(
+            ctrl.clone(),
+            NleExportRequest {
+                clips: vec![pspec],
+                transitions: vec![],
+                audio_clips: vec![],
+                overlays: vec![],
+                preset_id: ExportPresetId::DesktopOriginal,
+                framing_mode: FramingMode::Letterbox,
+                custom_export: Some(CustomExportSettings {
+                    width: Some(64),
+                    height: Some(64),
+                    crf: Some(16),
+                    ..CustomExportSettings::default()
+                }),
+                output_path: dst_clip.to_string_lossy().to_string(),
+            },
+            tx_p,
+        )
+        .await
+        .unwrap();
+        let exp_rgb = sample_rgb_at(&dst_clip, 0.2).await;
+        let svg_rgb = preview_svg_bt709_yuv_eq(src_rgb, &color);
+        let max_diff = [
+            exp_rgb.0.abs_diff(svg_rgb.0),
+            exp_rgb.1.abs_diff(svg_rgb.1),
+            exp_rgb.2.abs_diff(svg_rgb.2),
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+        assert!(
+            max_diff <= 6,
+            "BT.709 YUV color/gamma parity failed for {label}: src={src_rgb:?}, export={exp_rgb:?}, svg_yuv={svg_rgb:?}, max_diff={max_diff}"
+        );
+    }
 }
 
 #[tokio::test]

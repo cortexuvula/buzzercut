@@ -1363,22 +1363,35 @@ mod tests {
         let temp_file = NamedTempFile::new().unwrap();
         std::fs::write(temp_file.path(), b"test").unwrap();
 
-        let port = {
+        let (port, token) = {
             let mut server = VideoServer::new();
             let port = server.start(temp_file.path().to_path_buf()).unwrap();
-            let resp = send_request_full(port, &authed_get(server.token(), ""));
+            let token = server.token().to_string();
+            let resp = send_request_full(port, &authed_get(&token, ""));
             assert!(resp.status.contains("200"));
-            port
+            (port, token)
         }; // server dropped here — listener + accept thread must shut down
 
-        // Connecting after Drop should fail with connection refused
-        let connect_result = TcpStream::connect_timeout(
+        // Connecting after Drop should fail with connection refused. Under parallel
+        // test execution the OS may immediately reassign the freed ephemeral port to
+        // another test's listener, in which case our dropped server's unique session
+        // token must NOT be served with 200 OK.
+        if let Ok(mut stream) = TcpStream::connect_timeout(
             &SocketAddr::from(([127, 0, 0, 1], port)),
             Duration::from_millis(200),
-        );
-        assert!(
-            connect_result.is_err(),
-            "listener should be closed after VideoServer is dropped"
-        );
+        ) {
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+            if stream.write_all(authed_get(&token, "").as_bytes()).is_ok() {
+                let mut buf = [0u8; 256];
+                if let Ok(n) = stream.read(&mut buf) {
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    assert!(
+                        !head.contains("200 OK"),
+                        "dropped VideoServer listener is still serving its session token on port {port}: {head}"
+                    );
+                }
+            }
+        }
     }
 }

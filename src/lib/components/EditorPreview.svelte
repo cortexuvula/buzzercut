@@ -694,35 +694,56 @@
 </script>
 
 <div class="preview-root">
-  <!-- Declarative SVG filters matching FFmpeg `eq` exact additive brightness + contrast + gamma + saturation (`3A`) -->
+  <!--
+    Declarative 4-stage Full-Range BT.709 YUV SVG equalizer matching FFmpeg `eq`
+    (`scale=out_color_matrix=bt709:out_range=full,format=yuvj444p,eq=...` in `filter_graph.rs`):
+      1. sRGB [R,G,B] -> Full-Range BT.709 [Y,Cb,Cr] (all channels remain inside [0, 1])
+      2. Linear contrast+brightness on Y (R), linear saturation on Cb/Cr (G/B)
+      3. Gamma (Y^(1/gamma)) on Y (R) only; chroma (G/B) identity
+      4. Full-Range BT.709 [Y',Cb',Cr'] -> sRGB [R',G',B']
+  -->
   <svg class="svg-defs" width="0" height="0" aria-hidden="true">
     <defs>
-      <filter id="clip-eq-deckA" color-interpolation-filters="sRGB">
+      <filter id="clip-eq-deckA" color-interpolation-filters="sRGB" x="0%" y="0%" width="100%" height="100%">
+        <feColorMatrix
+          type="matrix"
+          values="0.212600 0.715200 0.072200 0 0  -0.114572 -0.385428 0.500000 0 0.5  0.500000 -0.454153 -0.045847 0 0.5  0 0 0 1 0"
+        />
         <feComponentTransfer>
           <feFuncR type="linear" slope={outColor.contrast} intercept={0.5 * (1 - outColor.contrast) + outColor.brightness} />
-          <feFuncG type="linear" slope={outColor.contrast} intercept={0.5 * (1 - outColor.contrast) + outColor.brightness} />
-          <feFuncB type="linear" slope={outColor.contrast} intercept={0.5 * (1 - outColor.contrast) + outColor.brightness} />
+          <feFuncG type="linear" slope={outColor.saturation} intercept={0.5 * (1 - outColor.saturation)} />
+          <feFuncB type="linear" slope={outColor.saturation} intercept={0.5 * (1 - outColor.saturation)} />
         </feComponentTransfer>
         <feComponentTransfer>
           <feFuncR type="gamma" amplitude="1" exponent={1 / Math.max(0.1, outColor.gamma)} offset="0" />
-          <feFuncG type="gamma" amplitude="1" exponent={1 / Math.max(0.1, outColor.gamma)} offset="0" />
-          <feFuncB type="gamma" amplitude="1" exponent={1 / Math.max(0.1, outColor.gamma)} offset="0" />
+          <feFuncG type="identity" />
+          <feFuncB type="identity" />
         </feComponentTransfer>
-        <feColorMatrix type="saturate" values={String(outColor.saturation)} />
+        <feColorMatrix
+          type="matrix"
+          values="1 0 1.574800 0 -0.787400  1 -0.187324 -0.468124 0 0.327724  1 1.855600 0 0 -0.927800  0 0 0 1 0"
+        />
       </filter>
 
-      <filter id="clip-eq-deckB" color-interpolation-filters="sRGB">
+      <filter id="clip-eq-deckB" color-interpolation-filters="sRGB" x="0%" y="0%" width="100%" height="100%">
+        <feColorMatrix
+          type="matrix"
+          values="0.212600 0.715200 0.072200 0 0  -0.114572 -0.385428 0.500000 0 0.5  0.500000 -0.454153 -0.045847 0 0.5  0 0 0 1 0"
+        />
         <feComponentTransfer>
           <feFuncR type="linear" slope={inColor.contrast} intercept={0.5 * (1 - inColor.contrast) + inColor.brightness} />
-          <feFuncG type="linear" slope={inColor.contrast} intercept={0.5 * (1 - inColor.contrast) + inColor.brightness} />
-          <feFuncB type="linear" slope={inColor.contrast} intercept={0.5 * (1 - inColor.contrast) + inColor.brightness} />
+          <feFuncG type="linear" slope={inColor.saturation} intercept={0.5 * (1 - inColor.saturation)} />
+          <feFuncB type="linear" slope={inColor.saturation} intercept={0.5 * (1 - inColor.saturation)} />
         </feComponentTransfer>
         <feComponentTransfer>
           <feFuncR type="gamma" amplitude="1" exponent={1 / Math.max(0.1, inColor.gamma)} offset="0" />
-          <feFuncG type="gamma" amplitude="1" exponent={1 / Math.max(0.1, inColor.gamma)} offset="0" />
-          <feFuncB type="gamma" amplitude="1" exponent={1 / Math.max(0.1, inColor.gamma)} offset="0" />
+          <feFuncG type="identity" />
+          <feFuncB type="identity" />
         </feComponentTransfer>
-        <feColorMatrix type="saturate" values={String(inColor.saturation)} />
+        <feColorMatrix
+          type="matrix"
+          values="1 0 1.574800 0 -0.787400  1 -0.187324 -0.468124 0 0.327724  1 1.855600 0 0 -0.927800  0 0 0 1 0"
+        />
       </filter>
     </defs>
   </svg>

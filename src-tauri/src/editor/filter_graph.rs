@@ -521,14 +521,18 @@ pub fn build_nle_filter_complex(
         let base_v = format!("[{i}:V:0]{}", pre_filters.join(","));
 
         // 4. Canonical Transform Step 4: Color (`eq`) suffix applied after Framing (`GE3`).
+        // Operate in full-range BT.709 YUV (`yuvj444p`) before converting back to TV-range
+        // BT.709 `yuv420p` so black stays at Y=0 (not limited-range Y=16) and matches the
+        // preview's 4-stage BT.709 YUV SVG equalizer filter on black, gray, and colors.
         let color_suffix = if !vc.color.is_identity() {
             format!(
-                ",eq=brightness={:.4}:contrast={:.4}:saturation={:.4}:gamma={:.4}",
+                ",scale=out_color_matrix=bt709:out_range=full,format=yuvj444p,eq=brightness={:.4}:contrast={:.4}:saturation={:.4}:gamma={:.4},scale=in_color_matrix=bt709:in_range=full:out_color_matrix=bt709:out_range=tv",
                 vc.color.brightness, vc.color.contrast, vc.color.saturation, vc.color.gamma
             )
         } else {
-            String::new()
+            ",scale=out_color_matrix=bt709:out_range=tv".to_string()
         };
+        let bt709_tv_tail = "setsar=1,settb=AVTB,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
 
         // 3. Canonical Transform Step 3: Framing (`BlurFill`/`CenterCrop`/`Letterbox`) to even target dims.
         match framing_mode {
@@ -542,19 +546,19 @@ pub fn build_nle_filter_complex(
                 ));
                 chains.push(format!("[fg{i}]{fit_scale},format=yuv420p[fgs{i}]"));
                 chains.push(format!(
-                    "[bgb{i}][fgs{i}]overlay=(W-w)/2:(H-h)/2{color_suffix},setsar=1,settb=AVTB,format=yuv420p[v{i}]",
+                    "[bgb{i}][fgs{i}]overlay=(W-w)/2:(H-h)/2{color_suffix},{bt709_tv_tail}[v{i}]",
                 ));
             }
             FramingMode::CenterCrop => {
                 chains.push(format!(
-                    "{base_v},{cover_scale},crop={w}:{h}{color_suffix},setsar=1,settb=AVTB,format=yuv420p[v{i}]",
+                    "{base_v},{cover_scale},crop={w}:{h}{color_suffix},{bt709_tv_tail}[v{i}]",
                     w = target_w,
                     h = target_h,
                 ));
             }
             FramingMode::Letterbox => {
                 chains.push(format!(
-                    "{base_v},{fit_scale},pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black{color_suffix},setsar=1,settb=AVTB,format=yuv420p[v{i}]",
+                    "{base_v},{fit_scale}{color_suffix},pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,{bt709_tv_tail}[v{i}]",
                     w = target_w,
                     h = target_h,
                 ));
@@ -823,7 +827,9 @@ pub fn build_nle_filter_complex(
             next_input_idx += 1;
         }
 
-        chains.push(format!("[{cur_v_label}]format=yuv420p[vfinal]"));
+        chains.push(format!(
+            "[{cur_v_label}]format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv[vfinal]"
+        ));
         cur_v_label = "vfinal".to_string();
     }
 
