@@ -96,9 +96,15 @@ export interface VoiceoverStartInfo {
 }
 
 export interface VoiceoverLevelEvent {
+  recording_id: string;
   elapsed_secs: number;
   level: number;
   peak: number;
+}
+
+export interface VoiceoverErrorEvent {
+  recording_id: string;
+  message: string;
 }
 
 export interface PreparedImageAsset {

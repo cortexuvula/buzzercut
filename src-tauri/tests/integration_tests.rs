@@ -4589,7 +4589,7 @@ impl buzzercut::voiceover::AudioCaptureBackend for FakeVoiceoverBackend {
                 if !notified && frames_sent >= min_notify_frames {
                     notified = true;
                     if let Some(ref n) = produced_enough {
-                        n.notify_waiters();
+                        n.notify_one();
                     }
                 }
                 if fixed_frames.is_none() {
@@ -4598,7 +4598,7 @@ impl buzzercut::voiceover::AudioCaptureBackend for FakeVoiceoverBackend {
             }
             if !notified {
                 if let Some(ref n) = produced_enough {
-                    n.notify_waiters();
+                    n.notify_one();
                 }
             }
             active_threads.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
@@ -4843,6 +4843,41 @@ async fn test_voiceover_record_prepare_waveform_persist_and_export() {
     let exp_probe = Exporter::probe_media(&export_out).await.unwrap();
     assert!(exp_probe.has_audio);
     assert!(exp_probe.duration >= 1.0);
+    assert!(sample_audio_rms(&export_out, 0.02, 0.1).await < 0.01);
+    assert!(sample_audio_rms(&export_out, 0.3, 0.2).await > 0.1);
+    assert!(sample_audio_rms(&export_out, 0.9, 0.1).await < 0.01);
+}
+
+#[tokio::test]
+async fn test_voiceover_capture_readiness_survives_late_waiter() {
+    let (ctrl, _temp_dir) = create_test_controller();
+    let backend = Arc::new(FakeVoiceoverBackend::fixed_duration(48_000, 1, 0.25));
+    let produced = backend.produced_enough.clone().unwrap();
+    let (tx, _rx) = mpsc::channel(16);
+    commands::start_voiceover_recording_with_backend_logic(ctrl.clone(), backend.clone(), None, tx)
+        .await
+        .unwrap();
+    // Force the fast finite backend to finish before attaching the test's waiter.
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while backend
+            .active_threads
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != 0
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let readiness =
+        tokio::time::timeout(std::time::Duration::from_millis(100), produced.notified()).await;
+    commands::cancel_voiceover_recording_logic(ctrl.clone())
+        .await
+        .unwrap();
+    assert!(
+        readiness.is_ok(),
+        "Capture readiness must not be lost before a waiter attaches"
+    );
 }
 
 #[tokio::test]

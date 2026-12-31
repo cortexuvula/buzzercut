@@ -346,6 +346,9 @@ pub struct VoiceoverRecorderHandle {
     capture: ActiveCaptureStream,
     cancel_writer: Arc<AtomicBool>,
     writer_handle: Option<WriterJoinHandle>,
+    /// Reserve the final name without overwriting an earlier take. Keep ownership
+    /// until Stop succeeds so Cancel/Drop also delete a take whose backend reached EOF.
+    target_guard: TempFileGuard,
 }
 
 impl VoiceoverRecorderHandle {
@@ -365,7 +368,10 @@ impl VoiceoverRecorderHandle {
         let outcome = writer_handle
             .join()
             .map_err(|_| AppError::Voiceover("Voiceover writer thread panicked".to_string()))??;
-        outcome.ok_or_else(|| AppError::Voiceover("Voiceover recording was cancelled".to_string()))
+        let result = outcome
+            .ok_or_else(|| AppError::Voiceover("Voiceover recording was cancelled".to_string()))?;
+        self.target_guard.disarm();
+        Ok(result)
     }
 
     /// Stop capture immediately, abort WAV finalization, and delete any partial temp file.
@@ -395,6 +401,10 @@ pub fn start_recording_with_backend(
     target_path: PathBuf,
     event_tx: tokio::sync::mpsc::Sender<VoiceoverEvent>,
 ) -> AppResult<VoiceoverRecorderHandle> {
+    if let Some(parent) = target_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let target_guard = TempFileGuard::reserve(target_path.clone())?;
     let cancel_writer = Arc::new(AtomicBool::new(false));
     let aborted = Arc::new(AtomicBool::new(false));
     let fatal_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -550,6 +560,7 @@ pub fn start_recording_with_backend(
         capture,
         cancel_writer,
         writer_handle: Some(writer_handle),
+        target_guard,
     })
 }
 
@@ -592,9 +603,7 @@ fn device_display_name(device: &cpal::Device, fallback_idx: usize) -> String {
 }
 
 fn enumerate_cpal_devices(host: &cpal::Host) -> AppResult<Vec<(AudioInputDevice, cpal::Device)>> {
-    let default_name = host
-        .default_input_device()
-        .and_then(|d| d.description().ok().map(|desc| desc.name().to_string()));
+    let default_device = host.default_input_device();
 
     let devices_iter = host.input_devices().map_err(|e| {
         AppError::Voiceover(format!("Failed to enumerate audio input devices: {}", e))
@@ -607,11 +616,16 @@ fn enumerate_cpal_devices(host: &cpal::Host) -> AppResult<Vec<(AudioInputDevice,
     for (idx, device) in devices_iter.enumerate() {
         let name = device_display_name(&device, idx);
         let occurrence = name_counts.entry(name.clone()).or_insert(0);
-        let id = format!("mic:{}:{}", *occurrence, name);
+        let id = device
+            .id()
+            .map(|id| id.to_string())
+            .unwrap_or_else(|_| format!("mic:{}:{}", *occurrence, name));
         *occurrence += 1;
 
         let is_default = if !default_marked {
-            default_name.as_deref() == Some(name.as_str())
+            default_device
+                .as_ref()
+                .is_some_and(|default| default == &device)
         } else {
             false
         };
@@ -997,6 +1011,47 @@ mod tests {
         let handle = start_recording_with_backend(&backend, None, target.clone(), tx).unwrap();
         handle.cancel();
         assert!(!target.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn test_voiceover_existing_destination_is_preserved() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("existing.wav");
+        std::fs::write(&target, b"previous saved voiceover").unwrap();
+        let backend = SineCaptureBackend {
+            sample_rate: 48_000,
+            channels: 1,
+            duration_secs: 0.25,
+        };
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let result = start_recording_with_backend(&backend, None, target.clone(), tx);
+        if let Ok(handle) = result {
+            thread::sleep(Duration::from_millis(80));
+            let _ = handle.stop_and_finalize();
+        }
+        assert!(std::fs::read(&target).unwrap() == b"previous saved voiceover");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn test_voiceover_cancel_after_capture_eof_removes_take() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("cancelled_after_eof.wav");
+        let backend = SineCaptureBackend {
+            sample_rate: 48_000,
+            channels: 1,
+            duration_secs: 0.25,
+        };
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let handle = start_recording_with_backend(&backend, None, target.clone(), tx).unwrap();
+        // The finite backend can reach EOF before the user clicks Discard.
+        thread::sleep(Duration::from_millis(80));
+        handle.cancel();
+        assert!(
+            !target.exists(),
+            "Discard must remove even an already finalized take"
+        );
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 

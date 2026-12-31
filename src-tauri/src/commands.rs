@@ -30,7 +30,7 @@ use crate::storage::Clip;
 use crate::video_server::VideoServer;
 use crate::voiceover::{
     self, AudioCaptureBackend, AudioInputDevice, CpalCaptureBackend, VoiceoverEvent,
-    VoiceoverRecorderHandle,
+    VoiceoverLevelEvent, VoiceoverRecorderHandle,
 };
 
 const CONVERSION_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
@@ -81,6 +81,19 @@ pub struct LoadedEditorDraft {
 pub struct VoiceoverStartInfo {
     pub device_name: String,
     pub file_name: String,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct VoiceoverLevelNotification {
+    recording_id: String,
+    #[serde(flatten)]
+    level: VoiceoverLevelEvent,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct VoiceoverErrorNotification {
+    recording_id: String,
+    message: String,
 }
 
 /// Prepared external audio asset ready for NLE preview and export (`GE4`, `GE6`).
@@ -3067,7 +3080,7 @@ static VOICEOVER_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn next_voiceover_filename() -> String {
     let seq = VOICEOVER_FILE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-    let stamp = Local::now().format("%Y%m%d_%H%M%S");
+    let stamp = Local::now().format("%Y%m%d_%H%M%S_%f");
     format!("voiceover_{}_{:03}.wav", stamp, seq)
 }
 
@@ -3231,6 +3244,7 @@ pub async fn start_voiceover_recording(
     app: tauri::AppHandle,
     state: State<'_, Arc<Mutex<Controller>>>,
     device_id: Option<String>,
+    recording_id: String,
 ) -> Result<VoiceoverStartInfo, String> {
     let (event_tx, mut event_rx) = mpsc::channel::<VoiceoverEvent>(64);
     let app_clone = app.clone();
@@ -3238,10 +3252,22 @@ pub async fn start_voiceover_recording(
         while let Some(event) = event_rx.recv().await {
             match event {
                 VoiceoverEvent::Level(level) => {
-                    let _ = app_clone.emit("voiceover-level", level);
+                    let _ = app_clone.emit(
+                        "voiceover-level",
+                        VoiceoverLevelNotification {
+                            recording_id: recording_id.clone(),
+                            level,
+                        },
+                    );
                 }
                 VoiceoverEvent::Error(msg) => {
-                    let _ = app_clone.emit("voiceover-error", msg);
+                    let _ = app_clone.emit(
+                        "voiceover-error",
+                        VoiceoverErrorNotification {
+                            recording_id: recording_id.clone(),
+                            message: msg,
+                        },
+                    );
                 }
             }
         }
@@ -3484,6 +3510,29 @@ mod tests {
     use std::path::PathBuf;
     use tempfile::TempDir;
     use tokio::process::Command;
+
+    #[test]
+    fn test_voiceover_notifications_keep_recording_identity() {
+        let level = serde_json::to_value(VoiceoverLevelNotification {
+            recording_id: "take-1".into(),
+            level: VoiceoverLevelEvent {
+                elapsed_secs: 0.5,
+                level: 0.25,
+                peak: 0.5,
+            },
+        })
+        .unwrap();
+        assert_eq!(level["recording_id"], "take-1");
+        assert_eq!(level["elapsed_secs"], 0.5);
+        assert_eq!(level["level"], 0.25);
+        let error = serde_json::to_value(VoiceoverErrorNotification {
+            recording_id: "take-2".into(),
+            message: "disconnected".into(),
+        })
+        .unwrap();
+        assert_eq!(error["recording_id"], "take-2");
+        assert_eq!(error["message"], "disconnected");
+    }
 
     fn create_test_controller() -> (Arc<Mutex<Controller>>, TempDir) {
         let temp_dir = TempDir::new().unwrap();

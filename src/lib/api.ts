@@ -61,8 +61,8 @@ export const api = {
   listAudioInputDevices: () =>
     invoke<AudioInputDevice[]>('list_audio_input_devices'),
 
-  startVoiceoverRecording: (deviceId: string | null) =>
-    invoke<VoiceoverStartInfo>('start_voiceover_recording', { deviceId }),
+  startVoiceoverRecording: (deviceId: string | null, recordingId: string) =>
+    invoke<VoiceoverStartInfo>('start_voiceover_recording', { deviceId, recordingId }),
 
   stopVoiceoverRecording: () =>
     invoke<PreparedAudioAsset>('stop_voiceover_recording'),

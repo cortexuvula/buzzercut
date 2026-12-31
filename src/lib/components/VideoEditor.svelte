@@ -215,7 +215,8 @@
         target.isContentEditable || target.closest('[contenteditable="true"], [contenteditable=""]')
       );
       if (isVoiceoverBusy) {
-        if (typingText) return;
+        // Preserve native keyboard interaction with the recorder's monitor checkbox.
+        if (typingText || target instanceof HTMLInputElement || target instanceof HTMLSelectElement) return;
         // Capture recorder shortcuts before button defaults, even with focus on
         // Stop/Discard. All other NLE shortcuts remain locked for this take.
         if (((e.key === ' ' || e.key === 'Enter') && store.voiceoverState === 'recording') || e.key === 'Escape' ||

@@ -3,7 +3,7 @@
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import { api } from '$lib/api';
   import type { EditorStore } from '$lib/stores/editorStore.svelte';
-  import type { AudioInputDevice, VoiceoverLevelEvent, VoiceoverStartInfo } from '$lib/types';
+  import type { AudioInputDevice, VoiceoverErrorEvent, VoiceoverLevelEvent, VoiceoverStartInfo } from '$lib/types';
 
   interface Props {
     store: EditorStore;
@@ -29,6 +29,7 @@
   let discarding = $state(false);
   let mounted = false;
   let generation = 0;
+  let activeRecordingId: string | null = null;
   let countdownTimer: ReturnType<typeof setInterval> | null = null;
   let startupTask: Promise<VoiceoverStartInfo> | null = null;
   let saveTask: Promise<void> | null = null;
@@ -87,6 +88,7 @@
     store.voiceoverState = 'idle';
     store.voiceoverElapsed = 0;
     store.voiceoverClockOriginMs = null;
+    activeRecordingId = null;
     pendingLevel = null;
     startupTask = null;
     level = 0;
@@ -140,10 +142,11 @@
   }
 
   async function beginCapture(token: number) {
-    if (!mounted || token !== generation) return;
+    const recordingId = activeRecordingId;
+    if (!mounted || token !== generation || !recordingId) return;
     store.voiceoverState = 'starting';
     try {
-      startupTask = api.startVoiceoverRecording(deviceId || null);
+      startupTask = api.startVoiceoverRecording(deviceId || null, recordingId);
       const info = await startupTask;
       if (!mounted || token !== generation) return;
       deviceName = info.device_name;
@@ -171,6 +174,7 @@
   function record() {
     if (busy || disabled || refreshing || !listenersReady || devices.length === 0) return;
     const token = ++generation;
+    activeRecordingId = crypto.getRandomValues(new Uint32Array(4)).join('-');
     error = null;
     pendingLevel = null;
     store.voiceoverStartTime = store.reelTime;
@@ -236,6 +240,7 @@
     }
     void Promise.all([
       register<VoiceoverLevelEvent>('voiceover-level', (payload) => {
+        if (payload.recording_id !== activeRecordingId) return;
         if (store.voiceoverState !== 'starting' && store.voiceoverState !== 'recording') return;
         const now = performance.now();
         pendingLevel = { payload, now };
@@ -244,8 +249,10 @@
         if (level > 0.003 || peak > 0.01) lastSignalElapsed = payload.elapsed_secs;
         store.syncVoiceoverElapsed(payload.elapsed_secs, now);
       }),
-      register<string>('voiceover-error', (message) => {
+      register<VoiceoverErrorEvent>('voiceover-error', (payload) => {
+        if (payload.recording_id !== activeRecordingId) return;
         if (store.voiceoverState === 'idle' || discarding) return;
+        const message = payload.message;
         void (async () => {
           await cancelRecording().catch(() => {});
           if (!mounted) return;
