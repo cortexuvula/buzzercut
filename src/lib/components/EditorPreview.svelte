@@ -36,6 +36,7 @@
   const DUCK_ATTACK_SECS = 0.02;
   const DUCK_RELEASE_SECS = 0.25;
   const AUDIO_DRIFT_TOLERANCE = 0.12;
+  const AUDIO_PAUSED_TOLERANCE = 0.02;
 
   let deckA = $state<HTMLVideoElement | undefined>(undefined);
   let deckB = $state<HTMLVideoElement | undefined>(undefined);
@@ -48,12 +49,20 @@
   let audioEls: Record<string, HTMLAudioElement | undefined> = $state({});
 
   // Web Audio graph state for 0–200% gain, crossfades, and AnalyserNode ducking (`2A`)
+  interface MediaAudioChain {
+    source: MediaElementAudioSourceNode;
+    gain: GainNode;
+  }
   let audioCtx: AudioContext | null = null;
   let mainBusGain: GainNode | null = null;
   let mainAnalyser: AnalyserNode | null = null;
   let analyserBuf: Float32Array<ArrayBuffer> | null = null;
-  const mediaGainNodes = new WeakMap<HTMLMediaElement, GainNode>();
+  const mediaAudioNodes = new WeakMap<HTMLMediaElement, MediaAudioChain>();
   const retainedAudioEls = new Map<string, HTMLAudioElement>();
+  const lastAudioParams = new Map<string, { trimStart: number; timelineOffset: number }>();
+  const pendingAudioReseek = new Set<string>();
+  let retainedDeckA: HTMLVideoElement | null = null;
+  let retainedDeckB: HTMLVideoElement | null = null;
   let duckEnvelope = 1.0;
 
   // Cached HTMLImageElements for image overlays
@@ -64,6 +73,20 @@
   let primaryDeckIsB = $state(false);
   let playbackError = $state<string | null>(null);
 
+  function resolveActiveTrimPreview(): { index: number; item: NleTimelineItem; sourceTime: number } | null {
+    const preview = store?.activeTrimPreview;
+    if (!store || !preview) return null;
+    const index = store.clips.findIndex((c) => c.uid === preview.uid);
+    if (index < 0) return null;
+    const item = store.clips[index];
+    if (!item || item.clip.missing) return null;
+    const maxDur = Number.isFinite(item.clip.duration) && item.clip.duration > 0 ? item.clip.duration : 0;
+    const sourceTime = Math.max(0, Math.min(maxDur, Number.isFinite(preview.sourceTime) ? preview.sourceTime : 0));
+    return { index, item, sourceTime };
+  }
+
+  const trimPreviewState = $derived.by(() => resolveActiveTrimPreview());
+
   const resolved: ResolvedReelState = $derived(
     store
       ? resolveReelTime(store.layout, store.reelTime)
@@ -71,13 +94,19 @@
   );
 
   const outgoingClip = $derived<NleTimelineItem | null>(
-    store && resolved.primarySegment ? store.clips[resolved.primarySegment.index] ?? null : null
+    trimPreviewState
+      ? trimPreviewState.item
+      : store && resolved.primarySegment
+        ? store.clips[resolved.primarySegment.index] ?? null
+        : null
   );
 
   const incomingClip = $derived<NleTimelineItem | null>(
-    store && resolved.activeTransition
-      ? store.clips[resolved.activeTransition.incomingSegment.index] ?? null
-      : null
+    trimPreviewState
+      ? null
+      : store && resolved.activeTransition
+        ? store.clips[resolved.activeTransition.incomingSegment.index] ?? null
+        : null
   );
 
   const stageAspectRatio = $derived.by(() => {
@@ -90,6 +119,7 @@
   });
 
   const stageBackdropColor = $derived.by(() => {
+    if (trimPreviewState) return '#000000';
     const kind = resolved.activeTransition?.transition.kind;
     if (kind === 'fade_white') return '#ffffff';
     return '#000000';
@@ -157,8 +187,11 @@
   }
 
   const deckTransitionStyles = $derived.by(() => {
-    const active = resolved.activeTransition;
     const dims = store?.getEstimatedExportDimensions() ?? { width: 1920, height: 1080 };
+    if (trimPreviewState) {
+      return transitionPreviewStyles(null, 0, dims.width, dims.height);
+    }
+    const active = resolved.activeTransition;
     return transitionPreviewStyles(active?.transition.kind ?? null, active?.progress ?? 0,
       dims.width, dims.height);
   });
@@ -181,16 +214,28 @@
     mainAnalyser.connect(audioCtx.destination);
   }
 
+  function disconnectMediaAudio(el: HTMLMediaElement) {
+    const chain = mediaAudioNodes.get(el);
+    if (!chain) return;
+    try {
+      chain.source.disconnect();
+    } catch {}
+    try {
+      chain.gain.disconnect();
+    } catch {}
+    mediaAudioNodes.delete(el);
+  }
+
   function getOrAttachGain(el: HTMLMediaElement, routeToMainBus: boolean): GainNode | null {
     if (!audioCtx || !mainBusGain) return null;
-    const existing = mediaGainNodes.get(el);
-    if (existing) return existing;
+    const existing = mediaAudioNodes.get(el);
+    if (existing) return existing.gain;
     try {
-      const src = audioCtx.createMediaElementSource(el);
+      const source = audioCtx.createMediaElementSource(el);
       const gain = audioCtx.createGain();
-      src.connect(gain);
+      source.connect(gain);
       gain.connect(routeToMainBus ? mainBusGain : audioCtx.destination);
-      mediaGainNodes.set(el, gain);
+      mediaAudioNodes.set(el, { source, gain });
       return gain;
     } catch {
       return null;
@@ -230,6 +275,11 @@
     }
   }
 
+  function clampMediaSeekTarget(el: HTMLMediaElement, targetTime: number): number {
+    const safe = Number.isFinite(targetTime) ? Math.max(0, targetTime) : 0;
+    return Number.isFinite(el.duration) && el.duration > 0 ? Math.min(el.duration, safe) : safe;
+  }
+
   function syncVideoElement(
     el: HTMLVideoElement | undefined,
     src: string,
@@ -239,14 +289,19 @@
     tolerance = 0.14
   ) {
     if (!el || !src) return;
+    if (el.currentSrc !== src) {
+      if (!el.paused) el.pause();
+      return;
+    }
     if (el.readyState >= 1) {
       const rate = Math.max(0.25, Math.min(4, speed));
       if (Math.abs(el.playbackRate - rate) > 0.01) {
         el.playbackRate = rate;
       }
-      if (Math.abs((el.currentTime || 0) - targetTime) > tolerance) {
+      const clampedTarget = clampMediaSeekTarget(el, targetTime);
+      if (Math.abs((el.currentTime || 0) - clampedTarget) > tolerance) {
         try {
-          el.currentTime = targetTime;
+          el.currentTime = clampedTarget;
         } catch {
           // Ignore transient seek before ready
         }
@@ -259,7 +314,30 @@
     }
   }
 
-  function playbackReadyAt(time: number): boolean {
+  function resolveCandidateStepTime(currentTime: number, dt: number, shuttleRate: number): number {
+    if (!store) return currentTime;
+    const raw = Math.max(0, Math.min(store.totalDuration, currentTime + dt * shuttleRate));
+    if (shuttleRate <= 0) return raw;
+    let clamped = raw;
+    for (const seg of store.layout.segments) {
+      if (seg.missing) continue;
+      if (seg.startTime > currentTime + 1e-6 && seg.startTime < clamped) {
+        clamped = seg.startTime;
+      }
+    }
+    for (const tr of store.layout.transitions) {
+      if (tr.kind === 'cut' || tr.duration <= 0) continue;
+      if (tr.startTime > currentTime + 1e-6 && tr.startTime < clamped) {
+        clamped = tr.startTime;
+      }
+      if (tr.endTime > currentTime + 1e-6 && tr.endTime < clamped) {
+        clamped = tr.endTime;
+      }
+    }
+    return clamped;
+  }
+
+  function playbackReadyAt(time: number, dt: number): boolean {
     if (!store) return false;
     const state = resolveReelTime(store.layout, time);
     const needed = state.activeTransition
@@ -268,23 +346,41 @@
           [state.activeTransition.incomingSegment, state.activeTransition.incomingClipTime] as const,
         ]
       : state.primarySegment ? [[state.primarySegment, state.primaryClipTime] as const] : [];
-    const decks = [deckA, deckB];
+    const absShuttle = Math.max(0.25, Math.abs(store.shuttleRate));
+    const candidateDecks: Array<{ el: HTMLVideoElement | undefined; assignedSrc: string }> =
+      primaryDeckIsB
+        ? [
+            { el: deckB, assignedSrc: deckBSrc },
+            { el: deckA, assignedSrc: deckASrc },
+          ]
+        : [
+            { el: deckA, assignedSrc: deckASrc },
+            { el: deckB, assignedSrc: deckBSrc },
+          ];
     for (const [segment, clipTime] of needed) {
       const clip = store.clips[segment.index];
       if (!clip || clip.clip.missing) continue;
-      const index = decks.findIndex((el) =>
-        el && el.currentSrc === clip.clip.stream_url && el.readyState >= 2 && !el.seeking &&
-        Math.abs(el.currentTime - clipTime) <= 0.25
+      const effRate = Math.max(1, segment.speed * absShuttle);
+      const videoTol = Math.max(0.25, 0.25 * effRate, dt * effRate + 0.15);
+      const index = candidateDecks.findIndex(({ el, assignedSrc }) =>
+        Boolean(assignedSrc) &&
+        assignedSrc === clip.clip.stream_url &&
+        Boolean(el) &&
+        el!.currentSrc === clip.clip.stream_url &&
+        el!.readyState >= 2 &&
+        !el!.seeking &&
+        Math.abs(el!.currentTime - clipTime) <= videoTol
       );
       if (index < 0) return false;
-      decks.splice(index, 1);
+      candidateDecks.splice(index, 1);
     }
+    const audioTol = Math.max(0.25, 0.25 * Math.max(1, absShuttle), dt * absShuttle + 0.15);
     for (const a of store.audioClips) {
       const local = time - a.timeline_offset;
       if (a.muted || a.audio.missing || a.volume <= 1e-4 || local < 0 || local >= a.trim_end - a.trim_start) continue;
       const el = audioEls[a.uid];
       if (!el || el.readyState < 2 || el.seeking ||
-          Math.abs(el.currentTime - (a.trim_start + local)) > 0.25) return false;
+          Math.abs(el.currentTime - (a.trim_start + local)) > audioTol) return false;
     }
     return needed.length > 0;
   }
@@ -312,14 +408,50 @@
     for (const [uid, el] of retainedAudioEls) {
       if (!activeIds.has(uid) || audioEls[uid] !== el) {
         el.pause();
-        mediaGainNodes.get(el)?.disconnect();
-        mediaGainNodes.delete(el);
+        disconnectMediaAudio(el);
         retainedAudioEls.delete(uid);
+      }
+    }
+    for (const uid of [...lastAudioParams.keys()]) {
+      if (!activeIds.has(uid)) {
+        lastAudioParams.delete(uid);
+        pendingAudioReseek.delete(uid);
       }
     }
     for (const uid of activeIds) {
       const el = audioEls[uid];
       if (el) retainedAudioEls.set(uid, el);
+    }
+  });
+
+  // Disconnect deckA/deckB Web Audio chains whenever their `<video>` elements unmount or swap.
+  $effect(() => {
+    const current = deckA ?? null;
+    if (retainedDeckA && retainedDeckA !== current) {
+      retainedDeckA.pause();
+      disconnectMediaAudio(retainedDeckA);
+    }
+    retainedDeckA = current;
+  });
+
+  $effect(() => {
+    const current = deckB ?? null;
+    if (retainedDeckB && retainedDeckB !== current) {
+      retainedDeckB.pause();
+      disconnectMediaAudio(retainedDeckB);
+    }
+    retainedDeckB = current;
+  });
+
+  // Clearing deckA's `src` attribute alone leaves `currentSrc`/`readyState` stale;
+  // call `removeAttribute('src'); load()` to fully reset the standby element.
+  $effect(() => {
+    const el = deckA;
+    if (!el || deckASrc) return;
+    if (el.hasAttribute('src') || el.currentSrc) {
+      el.pause();
+      el.removeAttribute('src');
+      el.load();
     }
   });
 
@@ -368,185 +500,269 @@
       lastTs = now;
 
       if (store) {
-        const playing = store.isPlaying;
-        const candidateTime = Math.max(0, Math.min(store.totalDuration, store.reelTime + dt * store.shuttleRate));
-        const playbackReady = store.shuttleRate < 0 || playbackReadyAt(candidateTime);
-        if (playing && playbackReady && store.totalDuration > 0) {
-          const nextTime = store.reelTime + dt * store.shuttleRate;
-          if (nextTime >= store.totalDuration) {
-            store.reelTime = store.totalDuration;
-            store.isPlaying = false;
-            store.shuttleRate = 1;
-          } else if (nextTime <= 0 && store.shuttleRate < 0) {
-            store.reelTime = 0;
-            store.isPlaying = false;
-            store.shuttleRate = 1;
+        const trimPreview = resolveActiveTrimPreview();
+        if (trimPreview) {
+          const targetASrc = trimPreview.item.clip.stream_url;
+          const standbySrc = primaryDeckIsB ? deckASrc : deckBSrc;
+          if (primaryUid !== trimPreview.item.uid) {
+            if (primaryUid !== null && targetASrc && standbySrc === targetASrc) {
+              primaryDeckIsB = !primaryDeckIsB;
+            }
+            primaryUid = trimPreview.item.uid;
+          }
+          const primaryDeck = primaryDeckIsB ? deckB : deckA;
+          const incomingDeck = primaryDeckIsB ? deckA : deckB;
+          const primaryBackground = primaryDeckIsB ? bgB : bgA;
+          const incomingBackground = primaryDeckIsB ? bgA : bgB;
+
+          if (primaryDeckIsB) {
+            if (deckBSrc !== targetASrc) deckBSrc = targetASrc;
+            if (deckASrc !== '') deckASrc = '';
           } else {
-            store.reelTime = nextTime;
+            if (deckASrc !== targetASrc) deckASrc = targetASrc;
+            if (deckBSrc !== '') deckBSrc = '';
           }
-        }
 
-        const state = resolveReelTime(store.layout, store.reelTime);
-        const outSeg = state.primarySegment;
-        const outItem = outSeg ? store.clips[outSeg.index] ?? null : null;
-        const tr = state.activeTransition;
-        const inSeg = tr ? tr.incomingSegment : null;
-        const inItem = inSeg ? store.clips[inSeg.index] ?? null : null;
-
-        // Preload upcoming clip on deckB within 0.6s of boundary so transitions are glitch-free
-        let nextPreloadItem: NleTimelineItem | null = null;
-        let nextPreloadTime = 0;
-        if (!inItem && outSeg && store.clips[outSeg.index + 1]) {
-          const candidate = store.clips[outSeg.index + 1];
-          const nextSegment = store.layout.segments[outSeg.index + 1];
-          if (!candidate.clip.missing && nextSegment && nextSegment.startTime - store.reelTime <= 0.6) {
-            nextPreloadItem = candidate;
-            nextPreloadTime = candidate.trim_start;
-          }
-        }
-
-        const targetASrc = outItem && !outItem.clip.missing ? outItem.clip.stream_url : '';
-        const standbySrc = primaryDeckIsB ? deckASrc : deckBSrc;
-        if (outSeg && primaryUid !== outSeg.uid) {
-          if (primaryUid !== null && targetASrc && standbySrc === targetASrc) {
-            primaryDeckIsB = !primaryDeckIsB;
-          }
-          primaryUid = outSeg.uid;
-        }
-        const primaryDeck = primaryDeckIsB ? deckB : deckA;
-        const incomingDeck = primaryDeckIsB ? deckA : deckB;
-        const primaryBackground = primaryDeckIsB ? bgB : bgA;
-        const incomingBackground = primaryDeckIsB ? bgA : bgB;
-
-        const targetBSrc = inItem && !inItem.clip.missing
-          ? inItem.clip.stream_url
-          : nextPreloadItem
-            ? nextPreloadItem.clip.stream_url
-            : '';
-        if (primaryDeckIsB) {
-          if (deckBSrc !== targetASrc) deckBSrc = targetASrc;
-          if (deckASrc !== targetBSrc) deckASrc = targetBSrc;
-        } else {
-          if (deckASrc !== targetASrc) deckASrc = targetASrc;
-          if (deckBSrc !== targetBSrc) deckBSrc = targetBSrc;
-        }
-
-        const forwardPlay = playing && playbackReady && store.shuttleRate > 0;
-        const absShuttle = Math.max(0.25, Math.abs(store.shuttleRate));
-
-        if (outItem && outSeg && !outItem.clip.missing) {
           syncVideoElement(
             primaryDeck,
             targetASrc,
-            state.primaryClipTime,
-            outItem.speed * absShuttle,
-            forwardPlay,
-            forwardPlay ? 0.16 : 0.03
+            trimPreview.sourceTime,
+            trimPreview.item.speed,
+            false,
+            0.008
           );
           if (primaryBackground && store.framingMode === 'blur_fill') {
             syncVideoElement(
               primaryBackground,
               targetASrc,
+              trimPreview.sourceTime,
+              trimPreview.item.speed,
+              false,
+              0.008
+            );
+          }
+          incomingDeck?.pause();
+          incomingBackground?.pause();
+          duckEnvelope = 1.0;
+          for (const a of store.audioClips) {
+            const el = audioEls[a.uid];
+            if (el && !el.paused) el.pause();
+          }
+          drawOverlaysCanvas();
+        } else {
+          const playing = store.isPlaying;
+          const rawNextTime = store.reelTime + dt * store.shuttleRate;
+          const candidateTime = resolveCandidateStepTime(store.reelTime, dt, store.shuttleRate);
+          const playbackReady = store.shuttleRate < 0 || playbackReadyAt(candidateTime, dt);
+          if (playing && playbackReady && store.totalDuration > 0) {
+            if (store.shuttleRate > 0 && candidateTime >= store.totalDuration) {
+              store.reelTime = store.totalDuration;
+              store.isPlaying = false;
+              store.shuttleRate = 1;
+            } else if (rawNextTime <= 0 && store.shuttleRate < 0) {
+              store.reelTime = 0;
+              store.isPlaying = false;
+              store.shuttleRate = 1;
+            } else {
+              store.reelTime = store.shuttleRate > 0 ? candidateTime : rawNextTime;
+            }
+          }
+
+          const state = resolveReelTime(store.layout, store.reelTime);
+          const outSeg = state.primarySegment;
+          const outItem = outSeg ? store.clips[outSeg.index] ?? null : null;
+          const tr = state.activeTransition;
+          const inSeg = tr ? tr.incomingSegment : null;
+          const inItem = inSeg ? store.clips[inSeg.index] ?? null : null;
+
+          // Preload next non-missing clip on standby deck within 0.6s of boundary so transitions are glitch-free
+          let nextPreloadItem: NleTimelineItem | null = null;
+          let nextPreloadTime = 0;
+          if (!inItem && outSeg) {
+            for (let idx = outSeg.index + 1; idx < store.clips.length; idx++) {
+              const candidate = store.clips[idx];
+              const nextSegment = store.layout.segments[idx];
+              if (!candidate || candidate.clip.missing || !nextSegment) continue;
+              if (nextSegment.startTime - store.reelTime <= 0.6) {
+                nextPreloadItem = candidate;
+                nextPreloadTime = candidate.trim_start;
+              }
+              break;
+            }
+          }
+
+          const targetASrc = outItem && !outItem.clip.missing ? outItem.clip.stream_url : '';
+          const standbySrc = primaryDeckIsB ? deckASrc : deckBSrc;
+          if (outSeg && primaryUid !== outSeg.uid) {
+            if (primaryUid !== null && targetASrc && standbySrc === targetASrc) {
+              primaryDeckIsB = !primaryDeckIsB;
+            }
+            primaryUid = outSeg.uid;
+          }
+          const primaryDeck = primaryDeckIsB ? deckB : deckA;
+          const incomingDeck = primaryDeckIsB ? deckA : deckB;
+          const primaryBackground = primaryDeckIsB ? bgB : bgA;
+          const incomingBackground = primaryDeckIsB ? bgA : bgB;
+
+          const targetBSrc = inItem && !inItem.clip.missing
+            ? inItem.clip.stream_url
+            : nextPreloadItem
+              ? nextPreloadItem.clip.stream_url
+              : '';
+          if (primaryDeckIsB) {
+            if (deckBSrc !== targetASrc) deckBSrc = targetASrc;
+            if (deckASrc !== targetBSrc) deckASrc = targetBSrc;
+          } else {
+            if (deckASrc !== targetASrc) deckASrc = targetASrc;
+            if (deckBSrc !== targetBSrc) deckBSrc = targetBSrc;
+          }
+
+          const forwardPlay = playing && playbackReady && store.shuttleRate > 0;
+          const absShuttle = Math.max(0.25, Math.abs(store.shuttleRate));
+
+          if (outItem && outSeg && !outItem.clip.missing) {
+            syncVideoElement(
+              primaryDeck,
+              targetASrc,
               state.primaryClipTime,
               outItem.speed * absShuttle,
               forwardPlay,
-              0.2
+              forwardPlay ? 0.16 : 0.03
             );
-          }
-          if (primaryDeck) {
-            const localOut = Math.max(0, store.reelTime - outSeg.startTime);
-            const baseGain = clipGainAtLocalTime(outItem, localOut, outSeg.duration);
-            const xfadeMul = tr ? 1 - tr.progress : 1;
-            setMediaVolume(primaryDeck, baseGain * xfadeMul, true);
-          }
-        } else if (primaryDeck && !primaryDeck.paused) {
-          primaryDeck.pause();
-        }
-
-        if (inItem && inSeg && tr && !inItem.clip.missing) {
-          syncVideoElement(
-            incomingDeck,
-            targetBSrc,
-            tr.incomingClipTime,
-            inItem.speed * absShuttle,
-            forwardPlay,
-            forwardPlay ? 0.16 : 0.03
-          );
-          if (incomingBackground && store.framingMode === 'blur_fill') {
-            syncVideoElement(incomingBackground, targetBSrc, tr.incomingClipTime, inItem.speed * absShuttle, forwardPlay, 0.2);
-          }
-          if (incomingDeck) {
-            const localIn = Math.max(0, store.reelTime - inSeg.startTime);
-            const baseGain = clipGainAtLocalTime(inItem, localIn, inSeg.duration);
-            setMediaVolume(incomingDeck, baseGain * tr.progress, true);
-          }
-        } else if (nextPreloadItem && incomingDeck) {
-          syncVideoElement(incomingDeck, targetBSrc, nextPreloadTime, nextPreloadItem.speed, false, 0.05);
-          setMediaVolume(incomingDeck, 0, true);
-          if (incomingBackground) syncVideoElement(incomingBackground, targetBSrc, nextPreloadTime, nextPreloadItem.speed, false, 0.05);
-        } else {
-          incomingDeck?.pause();
-          incomingBackground?.pause();
-        }
-
-        // Compute signal-dependent RMS envelope on main-video bus matching FFmpeg `sidechaincompress` (`2A`)
-        if (mainAnalyser && analyserBuf && forwardPlay) {
-          mainAnalyser.getFloatTimeDomainData(analyserBuf);
-          let sumSq = 0;
-          for (let i = 0; i < analyserBuf.length; i++) {
-            const s = analyserBuf[i];
-            sumSq += s * s;
-          }
-          const rms = Math.sqrt(sumSq / analyserBuf.length);
-          const targetEnv =
-            rms > DUCK_THRESHOLD ? Math.pow(rms / DUCK_THRESHOLD, 1 / DUCK_RATIO - 1) : 1.0;
-          const tau = targetEnv < duckEnvelope ? DUCK_ATTACK_SECS : DUCK_RELEASE_SECS;
-          const alpha = 1 - Math.exp(-dt / tau);
-          duckEnvelope += (targetEnv - duckEnvelope) * alpha;
-        } else {
-          duckEnvelope = 1.0;
-        }
-
-        // Synchronize external A1/A2 `<audio>` tracks with fades, ducking, and drift re-seek (`GE8`)
-        for (const a of store.audioClips) {
-          const el = audioEls[a.uid];
-          if (!el || a.audio.missing) continue;
-          const segDur = Math.max(0, a.trim_end - a.trim_start);
-          const segEnd = a.timeline_offset + segDur;
-          const inWindow = store.reelTime >= a.timeline_offset && store.reelTime < segEnd;
-          const approachingWindow = store.reelTime < a.timeline_offset && a.timeline_offset - store.reelTime <= 0.6;
-          if (!inWindow || !forwardPlay || a.muted || a.volume <= 1e-4) {
-            if (!el.paused) el.pause();
-            if ((inWindow || approachingWindow) && el.readyState >= 1) {
-              const target = a.trim_start + Math.max(0, store.reelTime - a.timeline_offset);
-              if (Math.abs((el.currentTime || 0) - target) > 0.08) {
-                try { el.currentTime = target; } catch {}
-              }
+            if (primaryBackground && store.framingMode === 'blur_fill') {
+              syncVideoElement(
+                primaryBackground,
+                targetASrc,
+                state.primaryClipTime,
+                outItem.speed * absShuttle,
+                forwardPlay,
+                forwardPlay ? 0.2 : 0.03
+              );
             }
-            continue;
+            if (primaryDeck) {
+              const localOut = Math.max(0, store.reelTime - outSeg.startTime);
+              const baseGain = clipGainAtLocalTime(outItem, localOut, outSeg.duration);
+              const xfadeMul = tr ? 1 - tr.progress : 1;
+              setMediaVolume(primaryDeck, baseGain * xfadeMul, true);
+            }
+          } else if (primaryDeck && !primaryDeck.paused) {
+            primaryDeck.pause();
           }
 
-          const local = store.reelTime - a.timeline_offset;
-          const targetTime = a.trim_start + local;
-          if (el.readyState >= 1 && Math.abs((el.currentTime || 0) - targetTime) > AUDIO_DRIFT_TOLERANCE) {
-            try { el.currentTime = targetTime; } catch {}
-          }
-          if (Math.abs(el.playbackRate - absShuttle) > 0.01) {
-            el.playbackRate = Math.max(0.25, Math.min(4, absShuttle));
-          }
-          if (el.paused) {
-            el.play().catch(() => {});
+          if (inItem && inSeg && tr && !inItem.clip.missing) {
+            syncVideoElement(
+              incomingDeck,
+              targetBSrc,
+              tr.incomingClipTime,
+              inItem.speed * absShuttle,
+              forwardPlay,
+              forwardPlay ? 0.16 : 0.03
+            );
+            if (incomingBackground && store.framingMode === 'blur_fill') {
+              syncVideoElement(
+                incomingBackground,
+                targetBSrc,
+                tr.incomingClipTime,
+                inItem.speed * absShuttle,
+                forwardPlay,
+                forwardPlay ? 0.2 : 0.03
+              );
+            }
+            if (incomingDeck) {
+              const localIn = Math.max(0, store.reelTime - inSeg.startTime);
+              const baseGain = clipGainAtLocalTime(inItem, localIn, inSeg.duration);
+              setMediaVolume(incomingDeck, baseGain * tr.progress, true);
+            }
+          } else if (nextPreloadItem && incomingDeck) {
+            syncVideoElement(incomingDeck, targetBSrc, nextPreloadTime, nextPreloadItem.speed, false, 0.05);
+            setMediaVolume(incomingDeck, 0, true);
+            if (incomingBackground) syncVideoElement(incomingBackground, targetBSrc, nextPreloadTime, nextPreloadItem.speed, false, 0.05);
+          } else {
+            incomingDeck?.pause();
+            incomingBackground?.pause();
           }
 
-          let gain = a.volume;
-          const [fi, fo] = audioFades(a.fade_in, a.fade_out, segDur);
-          if (fi > 1e-4 && local < fi) gain *= local / fi;
-          if (fo > 1e-4 && local > segDur - fo) gain *= Math.max(0, (segDur - local) / fo);
-          if (a.duck_under_video) gain *= duckEnvelope;
-          setMediaVolume(el, gain, false);
+          // Compute signal-dependent RMS envelope on main-video bus matching FFmpeg `sidechaincompress` (`2A`)
+          if (mainAnalyser && analyserBuf && forwardPlay) {
+            mainAnalyser.getFloatTimeDomainData(analyserBuf);
+            let sumSq = 0;
+            for (let i = 0; i < analyserBuf.length; i++) {
+              const s = analyserBuf[i];
+              sumSq += s * s;
+            }
+            const rms = Math.sqrt(sumSq / analyserBuf.length);
+            const targetEnv =
+              rms > DUCK_THRESHOLD ? Math.pow(rms / DUCK_THRESHOLD, 1 / DUCK_RATIO - 1) : 1.0;
+            const tau = targetEnv < duckEnvelope ? DUCK_ATTACK_SECS : DUCK_RELEASE_SECS;
+            const alpha = 1 - Math.exp(-dt / tau);
+            duckEnvelope += (targetEnv - duckEnvelope) * alpha;
+          } else {
+            duckEnvelope = 1.0;
+          }
+
+          // Synchronize external A1/A2 `<audio>` tracks with fades, ducking, and drift re-seek (`GE8`)
+          for (const a of store.audioClips) {
+            const el = audioEls[a.uid];
+            const prevParams = lastAudioParams.get(a.uid);
+            if (
+              prevParams &&
+              (prevParams.trimStart !== a.trim_start || prevParams.timelineOffset !== a.timeline_offset)
+            ) {
+              pendingAudioReseek.add(a.uid);
+            }
+            lastAudioParams.set(a.uid, { trimStart: a.trim_start, timelineOffset: a.timeline_offset });
+            if (!el || a.audio.missing) continue;
+            const segDur = Math.max(0, a.trim_end - a.trim_start);
+            const segEnd = a.timeline_offset + segDur;
+            const inWindow = store.reelTime >= a.timeline_offset && store.reelTime < segEnd;
+            const approachingWindow = store.reelTime < a.timeline_offset && a.timeline_offset - store.reelTime <= 0.6;
+            if (!inWindow || !forwardPlay || a.muted || a.volume <= 1e-4) {
+              if (!el.paused) el.pause();
+              if ((inWindow || approachingWindow) && el.readyState >= 1) {
+                const target = clampMediaSeekTarget(
+                  el,
+                  a.trim_start + Math.max(0, store.reelTime - a.timeline_offset)
+                );
+                const forceReseek = pendingAudioReseek.has(a.uid);
+                if (forceReseek || Math.abs((el.currentTime || 0) - target) > AUDIO_PAUSED_TOLERANCE) {
+                  try {
+                    el.currentTime = target;
+                    pendingAudioReseek.delete(a.uid);
+                  } catch {}
+                }
+              }
+              continue;
+            }
+
+            const local = store.reelTime - a.timeline_offset;
+            const targetTime = clampMediaSeekTarget(el, a.trim_start + local);
+            const forceReseek = pendingAudioReseek.has(a.uid);
+            if (
+              el.readyState >= 1 &&
+              (forceReseek || Math.abs((el.currentTime || 0) - targetTime) > AUDIO_DRIFT_TOLERANCE)
+            ) {
+              try {
+                el.currentTime = targetTime;
+                pendingAudioReseek.delete(a.uid);
+              } catch {}
+            }
+            if (Math.abs(el.playbackRate - absShuttle) > 0.01) {
+              el.playbackRate = Math.max(0.25, Math.min(4, absShuttle));
+            }
+            if (el.paused) {
+              el.play().catch(() => {});
+            }
+
+            let gain = a.volume;
+            const [fi, fo] = audioFades(a.fade_in, a.fade_out, segDur);
+            if (fi > 1e-4 && local < fi) gain *= local / fi;
+            if (fo > 1e-4 && local > segDur - fo) gain *= Math.max(0, (segDur - local) / fo);
+            if (a.duck_under_video) gain *= duckEnvelope;
+            setMediaVolume(el, gain, false);
+          }
+
+          drawOverlaysCanvas();
         }
-
-        drawOverlaysCanvas();
       }
 
       rafId = requestAnimationFrame(tick);
@@ -555,7 +771,23 @@
     rafId = requestAnimationFrame(tick);
     return () => {
       cancelAnimationFrame(rafId);
-      for (const el of [deckA, deckB, bgA, bgB, ...Object.values(audioEls)]) el?.pause();
+      activeStageDragCleanup?.();
+      for (const el of [deckA, deckB, bgA, bgB, ...Object.values(audioEls)]) {
+        if (el) {
+          el.pause();
+          disconnectMediaAudio(el);
+        }
+      }
+      if (retainedDeckA) {
+        retainedDeckA.pause();
+        disconnectMediaAudio(retainedDeckA);
+        retainedDeckA = null;
+      }
+      if (retainedDeckB) {
+        retainedDeckB.pause();
+        disconnectMediaAudio(retainedDeckB);
+        retainedDeckB = null;
+      }
       if (audioCtx) {
         audioCtx.close().catch(() => {});
         audioCtx = null;
@@ -588,52 +820,79 @@
     }
   }
 
+  let activeStageDragCleanup: (() => void) | null = null;
+
   // Interactive drag / resize for selected overlay on the stage
   function startStageOverlayDrag(mode: 'move' | 'resize', e: PointerEvent) {
-    if (!store || !store.selectedOverlay || !stageFrameEl) return;
+    if (!store || !store.selectedOverlay || !stageFrameEl || e.button !== 0 || store.isPointerDragging) return;
+    e.preventDefault();
     e.stopPropagation();
     const ov = store.selectedOverlay;
     const el = e.currentTarget as HTMLElement;
-    el.setPointerCapture(e.pointerId);
-    store.beginTransaction();
+    const pointerId = e.pointerId;
+    try {
+      el.setPointerCapture(pointerId);
+    } catch {}
+    store.setPointerDragging(true);
 
     const rect = stageFrameEl.getBoundingClientRect();
     const startX = e.clientX;
     const startY = e.clientY;
     const init = { x: ov.x, y: ov.y, width: ov.width, height: ov.height };
+    let began = false;
+    let finished = false;
 
     const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
       const dx = (ev.clientX - startX) / Math.max(1, rect.width);
       const dy = (ev.clientY - startY) / Math.max(1, rect.height);
       if (mode === 'move') {
-        store.updateOverlay(
-          ov.id,
-          {
-            x: Math.max(0, Math.min(1 - init.width, Math.round((init.x + dx) * 1000) / 1000)),
-            y: Math.max(0, Math.min(1 - init.height, Math.round((init.y + dy) * 1000) / 1000)),
-          },
-          true
-        );
+        const nextX = Math.max(0, Math.min(1 - init.width, Math.round((init.x + dx) * 1000) / 1000));
+        const nextY = Math.max(0, Math.min(1 - init.height, Math.round((init.y + dy) * 1000) / 1000));
+        if (!began && nextX === init.x && nextY === init.y) return;
+        if (!began) {
+          store.beginTransaction();
+          began = true;
+        }
+        store.updateOverlay(ov.id, { x: nextX, y: nextY }, true);
       } else {
-        store.updateOverlay(
-          ov.id,
-          {
-            width: Math.max(0.06, Math.min(1 - init.x, Math.round((init.width + dx) * 1000) / 1000)),
-            height: Math.max(0.04, Math.min(1 - init.y, Math.round((init.height + dy) * 1000) / 1000)),
-          },
-          true
-        );
+        const nextW = Math.max(0.06, Math.min(1 - init.x, Math.round((init.width + dx) * 1000) / 1000));
+        const nextH = Math.max(0.04, Math.min(1 - init.y, Math.round((init.height + dy) * 1000) / 1000));
+        if (!began && nextW === init.width && nextH === init.height) return;
+        if (!began) {
+          store.beginTransaction();
+          began = true;
+        }
+        store.updateOverlay(ov.id, { width: nextW, height: nextH }, true);
       }
     };
-    const onUp = () => {
-      store.commitTransaction();
+    const cleanup = () => finish();
+    const finish = (ev?: PointerEvent) => {
+      if (ev && ev.pointerId !== pointerId) return;
+      if (finished) return;
+      finished = true;
+      if (activeStageDragCleanup === cleanup) {
+        activeStageDragCleanup = null;
+      }
+      if (began) {
+        store.commitTransaction();
+      }
+      store.setPointerDragging(false);
+      if (el.hasPointerCapture(pointerId)) {
+        try {
+          el.releasePointerCapture(pointerId);
+        } catch {}
+      }
       el.removeEventListener('pointermove', onMove);
-      el.removeEventListener('pointerup', onUp);
-      el.removeEventListener('pointercancel', onUp);
+      el.removeEventListener('pointerup', finish);
+      el.removeEventListener('pointercancel', finish);
+      el.removeEventListener('lostpointercapture', finish);
     };
+    activeStageDragCleanup = cleanup;
     el.addEventListener('pointermove', onMove);
-    el.addEventListener('pointerup', onUp);
-    el.addEventListener('pointercancel', onUp);
+    el.addEventListener('pointerup', finish);
+    el.addEventListener('pointercancel', finish);
+    el.addEventListener('lostpointercapture', finish);
   }
 
   const deckAClip = $derived(primaryDeckIsB ? incomingClip : outgoingClip);
@@ -807,7 +1066,7 @@
         <canvas bind:this={overlayCanvas} class="overlay-canvas"></canvas>
 
         <!-- Interactive Drag/Resize Handle for Selected Active Overlay -->
-        {#if store.selectedOverlay && store.reelTime >= store.selectedOverlay.start_time && store.reelTime <= store.selectedOverlay.end_time}
+        {#if !trimPreviewState && store.selectedOverlay && store.reelTime >= store.selectedOverlay.start_time && store.reelTime <= store.selectedOverlay.end_time}
           {@const ov = store.selectedOverlay}
           <div
             class="overlay-box-handle"
@@ -881,7 +1140,9 @@
       />
       <div class="time-readout">
         <span>
-          {#if store && resolved.primarySegment}
+          {#if store && trimPreviewState}
+            Trim Clip {trimPreviewState.index + 1}/{store.clips.length} · Src {formatTimecode(trimPreviewState.sourceTime)}
+          {:else if store && resolved.primarySegment}
             Clip {resolved.primarySegment.index + 1}/{store.clips.length} · Src {formatTimecode(resolved.primaryClipTime)}
           {:else}
             Ready
@@ -993,6 +1254,7 @@
     background: rgba(255, 209, 102, 0.08);
     cursor: move;
     box-sizing: border-box;
+    touch-action: none;
   }
 
   .overlay-resize-corner {

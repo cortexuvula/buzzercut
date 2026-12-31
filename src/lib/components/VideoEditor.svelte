@@ -5,7 +5,11 @@
   import { api } from '$lib/api';
   import { EditorStore } from '$lib/stores/editorStore.svelte';
   import { buildExportOverlaySpecs } from '$lib/editor/overlayRenderer';
-  import { MIN_CLIP_DURATION, resolveReelTime } from '$lib/editor/timelineMath';
+  import {
+    clampTrimEdit,
+    segmentClipTimeAtReelTime,
+    snapEndToDuration,
+  } from '$lib/editor/timelineMath';
   import EditorPreview from './EditorPreview.svelte';
   import TimelineWorkspace from './TimelineWorkspace.svelte';
   import InspectorPanel from './InspectorPanel.svelte';
@@ -135,9 +139,9 @@
       }
     })();
 
-    // Guarded NLE keyboard shortcuts (`GE8`): strictly disabled in inputs, modals, or active exports
+    // Guarded NLE keyboard shortcuts (`GE8`): strictly disabled in inputs, modals, active drags, or active exports
     const handleKeydown = (e: KeyboardEvent) => {
-      if (modalOrBusy) return;
+      if (modalOrBusy || store.isPointerDragging) return;
       const target = e.target;
       if (
         target instanceof HTMLElement &&
@@ -198,15 +202,43 @@
       } else if (key === 'i' || key === 'o') {
         const clip = store.selectedClip;
         if (!clip || clip.clip.missing) return;
-        const resolved = resolveReelTime(store.layout, store.reelTime);
-        if (resolved.primarySegment?.uid !== clip.uid) return;
+        const seg = store.layout.segments.find((s) => s.uid === clip.uid);
+        if (!seg || seg.missing || seg.duration <= 0) return;
+        if (store.reelTime < seg.startTime - 1e-6 || store.reelTime > seg.endTime + 1e-6) return;
         e.preventDefault();
+        const clipSourceTime = segmentClipTimeAtReelTime(seg, store.reelTime);
         if (key === 'i') {
-          const nextIn = Math.max(0, Math.min(clip.trim_end - MIN_CLIP_DURATION, resolved.primaryClipTime));
-          store.updateClip(clip.uid, { trim_start: Math.round(nextIn * 100) / 100 });
+          const rounded = Math.round(clipSourceTime * 100) / 100;
+          const clamped = clampTrimEdit(
+            rounded,
+            clip.trim_end,
+            clip.clip.duration,
+            true,
+            clip.speed
+          );
+          if (clamped.trim_start !== clip.trim_start) {
+            store.updateClip(clip.uid, { trim_start: clamped.trim_start });
+            const updatedSeg = store.layout.segments.find((s) => s.uid === clip.uid);
+            if (updatedSeg) {
+              store.reelTime = updatedSeg.startTime;
+            }
+          }
         } else {
-          const nextOut = Math.min(clip.clip.duration, Math.max(clip.trim_start + MIN_CLIP_DURATION, resolved.primaryClipTime));
-          store.updateClip(clip.uid, { trim_end: Math.round(nextOut * 100) / 100 });
+          const snapped = snapEndToDuration(clipSourceTime, clip.clip.duration);
+          const clamped = clampTrimEdit(
+            clip.trim_start,
+            snapped,
+            clip.clip.duration,
+            false,
+            clip.speed
+          );
+          if (clamped.trim_end !== clip.trim_end) {
+            store.updateClip(clip.uid, { trim_end: clamped.trim_end });
+            const updatedSeg = store.layout.segments.find((s) => s.uid === clip.uid);
+            if (updatedSeg) {
+              store.reelTime = updatedSeg.endTime;
+            }
+          }
         }
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
         if (store.selection) {

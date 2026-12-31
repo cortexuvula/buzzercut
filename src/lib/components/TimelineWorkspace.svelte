@@ -1,8 +1,11 @@
 <script lang="ts">
   import type { EditorStore } from '$lib/stores/editorStore.svelte';
   import {
+    clampSpeed,
     formatTimecode,
     MIN_CLIP_DURATION,
+    MIN_OVERLAY_DURATION,
+    snapEndToDuration,
     snapTime,
   } from '$lib/editor/timelineMath';
   import type {
@@ -30,12 +33,35 @@
 
   const BASE_PX_PER_SEC = 72;
   const pxPerSec = $derived(BASE_PX_PER_SEC * store.zoom);
-  const timelineDuration = $derived(Math.max(10, store.totalDuration + 4));
-  const trackWidthPx = $derived(Math.max(640, Math.ceil(timelineDuration * pxPerSec)));
+  const maxAudioEnd = $derived(
+    store.audioClips.reduce(
+      (max, a) => Math.max(max, a.timeline_offset + Math.max(0, a.trim_end - a.trim_start)),
+      0
+    )
+  );
+  const maxOverlayEnd = $derived(
+    store.overlays.reduce((max, ov) => Math.max(max, ov.end_time), 0)
+  );
+  const timelineDuration = $derived(
+    Math.max(10, store.totalDuration + 4, maxAudioEnd + 2, maxOverlayEnd + 2)
+  );
+  let dragMinTrackWidthPx = $state<number | null>(null);
+  const naturalTrackWidthPx = $derived(Math.max(640, Math.ceil(timelineDuration * pxPerSec)));
+  const trackWidthPx = $derived(
+    dragMinTrackWidthPx !== null
+      ? Math.max(naturalTrackWidthPx, dragMinTrackWidthPx)
+      : naturalTrackWidthPx
+  );
 
   let tracksScrollEl = $state<HTMLDivElement | undefined>(undefined);
   let draggedClipIndex = $state<number | null>(null);
   let dragOverClipIndex = $state<number | null>(null);
+  let activeTrimDrag = $state(false);
+  let activePointerCleanup: (() => void) | null = null;
+
+  $effect(() => () => {
+    activePointerCleanup?.();
+  });
 
   const TRANSITION_LABELS: Record<TransitionKind, string> = {
     cut: 'Cut',
@@ -64,23 +90,39 @@
     return ticks;
   });
 
-  function snapCandidates(excludedOverlayId?: string, excludePlayhead = false): number[] {
-    const pts = [0, store.totalDuration];
-    if (!excludePlayhead) pts.push(store.reelTime);
+  interface SnapOptions {
+    excludedOverlayId?: string;
+    excludedAudioUid?: string;
+    excludeV1FromIndex?: number;
+    excludePlayhead?: boolean;
+  }
+
+  function snapCandidates(opts: SnapOptions = {}): number[] {
+    const pts = [0];
+    if (opts.excludeV1FromIndex === undefined) {
+      pts.push(store.totalDuration);
+    }
+    if (!opts.excludePlayhead) pts.push(store.reelTime);
     for (const seg of store.layout.segments) {
+      if (opts.excludeV1FromIndex !== undefined && seg.index >= opts.excludeV1FromIndex) continue;
       pts.push(seg.startTime, seg.endTime);
     }
     for (const ov of store.overlays) {
-      if (ov.id === excludedOverlayId) continue;
+      if (ov.id === opts.excludedOverlayId) continue;
       pts.push(ov.start_time, ov.end_time);
+    }
+    for (const a of store.audioClips) {
+      if (a.uid === opts.excludedAudioUid) continue;
+      const dur = Math.max(0, a.trim_end - a.trim_start);
+      pts.push(a.timeline_offset, a.timeline_offset + dur);
     }
     return pts;
   }
 
-  function maybeSnap(t: number, excludedOverlayId?: string, excludePlayhead = false): number {
+  function maybeSnap(t: number, opts: SnapOptions = {}): number {
     if (!store.snapEnabled) return Math.max(0, t);
     const threshold = 10 / pxPerSec;
-    return snapTime(t, snapCandidates(excludedOverlayId, excludePlayhead), threshold);
+    return snapTime(t, snapCandidates(opts), threshold);
   }
 
   function timeFromClientX(clientX: number, container: HTMLElement): number {
@@ -89,69 +131,168 @@
     return Math.max(0, Math.min(timelineDuration, x / pxPerSec));
   }
 
-  function startScrubbing(e: PointerEvent) {
-    if (disabled) return;
-    const target = e.currentTarget as HTMLElement;
-    target.setPointerCapture(e.pointerId);
-    store.isPlaying = false;
-    store.reelTime = Math.min(store.totalDuration, maybeSnap(timeFromClientX(e.clientX, target), undefined, true));
+  function attachPointerDrag(
+    el: HTMLElement,
+    pointerId: number,
+    onMove: (ev: PointerEvent) => void,
+    onCleanup: () => void
+  ) {
+    let finished = false;
+    try {
+      el.setPointerCapture(pointerId);
+    } catch {
+      // Ignore if pointer capture cannot be acquired (e.g. synthetic events)
+    }
+    store.setPointerDragging(true);
 
-    const onMove = (ev: PointerEvent) => {
-      store.reelTime = Math.min(
-        store.totalDuration,
-        maybeSnap(timeFromClientX(ev.clientX, target), undefined, true)
-      );
+    const cleanup = () => {
+      if (finished) return;
+      finished = true;
+      el.removeEventListener('pointermove', handleMove);
+      el.removeEventListener('pointerup', handleEnd);
+      el.removeEventListener('pointercancel', handleEnd);
+      el.removeEventListener('lostpointercapture', handleEnd);
+      if (el.hasPointerCapture?.(pointerId)) {
+        try {
+          el.releasePointerCapture(pointerId);
+        } catch {
+          // Ignore if already released
+        }
+      }
+      if (activePointerCleanup === cleanup) {
+        activePointerCleanup = null;
+      }
+      dragMinTrackWidthPx = null;
+      onCleanup();
+      store.setPointerDragging(false);
     };
-    const onUp = () => {
-      target.removeEventListener('pointermove', onMove);
-      target.removeEventListener('pointerup', onUp);
-      target.removeEventListener('pointercancel', onUp);
+
+    const handleMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      if (disabled) {
+        cleanup();
+        return;
+      }
+      onMove(ev);
     };
-    target.addEventListener('pointermove', onMove);
-    target.addEventListener('pointerup', onUp);
-    target.addEventListener('pointercancel', onUp);
+
+    const handleEnd = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      cleanup();
+    };
+
+    activePointerCleanup = cleanup;
+    el.addEventListener('pointermove', handleMove);
+    el.addEventListener('pointerup', handleEnd);
+    el.addEventListener('pointercancel', handleEnd);
+    el.addEventListener('lostpointercapture', handleEnd);
+  }
+
+  function startScrubbing(e: PointerEvent) {
+    if (disabled || e.button !== 0 || activePointerCleanup) return;
+    e.preventDefault();
+    const target = e.currentTarget as HTMLElement;
+    store.isPlaying = false;
+    store.reelTime = Math.min(
+      store.totalDuration,
+      maybeSnap(timeFromClientX(e.clientX, target), { excludePlayhead: true })
+    );
+
+    attachPointerDrag(
+      target,
+      e.pointerId,
+      (ev) => {
+        store.reelTime = Math.min(
+          store.totalDuration,
+          maybeSnap(timeFromClientX(ev.clientX, target), { excludePlayhead: true })
+        );
+      },
+      () => {}
+    );
   }
 
   // --- Edge-trim drag for V1 clips ---
   function startClipTrim(item: NleTimelineItem, edge: 'left' | 'right', e: PointerEvent) {
-    if (disabled || item.clip.missing) return;
+    if (disabled || item.clip.missing || e.button !== 0 || activePointerCleanup) return;
+    e.preventDefault();
     e.stopPropagation();
     const handle = e.currentTarget as HTMLElement;
-    handle.setPointerCapture(e.pointerId);
+    activeTrimDrag = true;
+    dragMinTrackWidthPx = trackWidthPx;
+    store.isPlaying = false;
     store.selection = { kind: 'clip', uid: item.uid };
     store.beginTransaction();
 
     const startX = e.clientX;
+    const startScrollLeft = tracksScrollEl?.scrollLeft ?? 0;
     const initStart = item.trim_start;
     const initEnd = item.trim_end;
-    const speed = item.speed;
+    const speed = clampSpeed(item.speed);
+    const minSourceDur = Math.min(item.clip.duration, MIN_CLIP_DURATION * Math.max(1, speed));
+    const clipIdx = store.clips.findIndex((c) => c.uid === item.uid);
+    const initSeg = clipIdx >= 0 ? store.layout.segments[clipIdx] : undefined;
+    const initSegStart = initSeg?.startTime ?? 0;
+    const initSegEnd =
+      initSeg?.endTime ?? initSegStart + Math.max(0, initEnd - initStart) / speed;
+    const anchorTime = edge === 'left' ? initSegStart : initSegEnd;
 
-    const onMove = (ev: PointerEvent) => {
-      const deltaTimeline = (ev.clientX - startX) / pxPerSec;
-      const deltaSource = deltaTimeline * speed;
-      if (edge === 'left') {
-        const nextStart = Math.max(
-          0,
-          Math.min(initEnd - MIN_CLIP_DURATION, initStart + deltaSource)
-        );
-        store.updateClip(item.uid, { trim_start: Math.round(nextStart * 100) / 100 }, true);
-      } else {
-        const nextEnd = Math.min(
-          item.clip.duration,
-          Math.max(initStart + MIN_CLIP_DURATION, initEnd + deltaSource)
-        );
-        store.updateClip(item.uid, { trim_end: Math.round(nextEnd * 100) / 100 }, true);
+    store.setTrimPreview({
+      uid: item.uid,
+      sourceTime: edge === 'left' ? initStart : initEnd,
+    });
+
+    attachPointerDrag(
+      handle,
+      e.pointerId,
+      (ev) => {
+        const currentScrollLeft = tracksScrollEl?.scrollLeft ?? 0;
+        const deltaPx = ev.clientX - startX + (currentScrollLeft - startScrollLeft);
+        const deltaTimeline = deltaPx / pxPerSec;
+        const rawTarget = anchorTime + deltaTimeline;
+        const snapThreshold = 10 / pxPerSec;
+        let effectiveDeltaTimeline = deltaTimeline;
+        if (store.snapEnabled && rawTarget >= -snapThreshold) {
+          const snapped = maybeSnap(rawTarget, {
+            excludeV1FromIndex: clipIdx >= 0 ? clipIdx : undefined,
+          });
+          if (Math.abs(snapped - rawTarget) <= snapThreshold + 1e-9) {
+            effectiveDeltaTimeline = snapped - anchorTime;
+          }
+        }
+        const deltaSource = effectiveDeltaTimeline * speed;
+
+        if (edge === 'left') {
+          const nextStart = Math.max(
+            0,
+            Math.min(initEnd - minSourceDur, initStart + deltaSource)
+          );
+          store.updateClip(item.uid, { trim_start: Math.round(nextStart * 100) / 100 }, true);
+        } else {
+          const nextEnd = Math.min(
+            item.clip.duration,
+            Math.max(initStart + minSourceDur, initEnd + deltaSource)
+          );
+          store.updateClip(
+            item.uid,
+            { trim_end: snapEndToDuration(nextEnd, item.clip.duration) },
+            true
+          );
+        }
+
+        const updated = store.clips.find((c) => c.uid === item.uid);
+        if (updated) {
+          store.setTrimPreview({
+            uid: item.uid,
+            sourceTime: edge === 'left' ? updated.trim_start : updated.trim_end,
+          });
+        }
+      },
+      () => {
+        activeTrimDrag = false;
+        store.setTrimPreview(null);
+        store.commitTransaction();
       }
-    };
-    const onUp = () => {
-      store.commitTransaction();
-      handle.removeEventListener('pointermove', onMove);
-      handle.removeEventListener('pointerup', onUp);
-      handle.removeEventListener('pointercancel', onUp);
-    };
-    handle.addEventListener('pointermove', onMove);
-    handle.addEventListener('pointerup', onUp);
-    handle.addEventListener('pointercancel', onUp);
+    );
   }
 
   // --- Overlay bar move / resize ---
@@ -160,47 +301,60 @@
     mode: 'move' | 'left' | 'right',
     e: PointerEvent
   ) {
-    if (disabled) return;
+    if (disabled || e.button !== 0 || activePointerCleanup) return;
+    e.preventDefault();
     e.stopPropagation();
     const el = e.currentTarget as HTMLElement;
-    el.setPointerCapture(e.pointerId);
+    dragMinTrackWidthPx = trackWidthPx;
     store.selection = { kind: 'overlay', id: ov.id };
     store.beginTransaction();
 
     const startX = e.clientX;
+    const startScrollLeft = tracksScrollEl?.scrollLeft ?? 0;
     const initStart = ov.start_time;
     const initEnd = ov.end_time;
-    const dur = Math.max(0.2, initEnd - initStart);
+    const dur = Math.max(MIN_OVERLAY_DURATION, initEnd - initStart);
 
-    const onMove = (ev: PointerEvent) => {
-      const delta = (ev.clientX - startX) / pxPerSec;
-      if (mode === 'move') {
-        const nextStart = maybeSnap(Math.max(0, initStart + delta), ov.id);
-        store.updateOverlay(
-          ov.id,
-          {
-            start_time: Math.round(nextStart * 100) / 100,
-            end_time: Math.round((nextStart + dur) * 100) / 100,
-          },
-          true
-        );
-      } else if (mode === 'left') {
-        const nextStart = Math.max(0, Math.min(initEnd - 0.2, maybeSnap(initStart + delta, ov.id)));
-        store.updateOverlay(ov.id, { start_time: Math.round(nextStart * 100) / 100 }, true);
-      } else {
-        const nextEnd = Math.max(initStart + 0.2, maybeSnap(initEnd + delta, ov.id));
-        store.updateOverlay(ov.id, { end_time: Math.round(nextEnd * 100) / 100 }, true);
+    attachPointerDrag(
+      el,
+      e.pointerId,
+      (ev) => {
+        const currentScrollLeft = tracksScrollEl?.scrollLeft ?? 0;
+        const deltaPx = ev.clientX - startX + (currentScrollLeft - startScrollLeft);
+        const delta = deltaPx / pxPerSec;
+        if (mode === 'move') {
+          const nextStart = maybeSnap(Math.max(0, initStart + delta), {
+            excludedOverlayId: ov.id,
+          });
+          store.updateOverlay(
+            ov.id,
+            {
+              start_time: Math.round(nextStart * 100) / 100,
+              end_time: Math.round((nextStart + dur) * 100) / 100,
+            },
+            true
+          );
+        } else if (mode === 'left') {
+          const nextStart = Math.max(
+            0,
+            Math.min(
+              initEnd - MIN_OVERLAY_DURATION,
+              maybeSnap(initStart + delta, { excludedOverlayId: ov.id })
+            )
+          );
+          store.updateOverlay(ov.id, { start_time: Math.round(nextStart * 100) / 100 }, true);
+        } else {
+          const nextEnd = Math.max(
+            initStart + MIN_OVERLAY_DURATION,
+            maybeSnap(initEnd + delta, { excludedOverlayId: ov.id })
+          );
+          store.updateOverlay(ov.id, { end_time: Math.round(nextEnd * 100) / 100 }, true);
+        }
+      },
+      () => {
+        store.commitTransaction();
       }
-    };
-    const onUp = () => {
-      store.commitTransaction();
-      el.removeEventListener('pointermove', onMove);
-      el.removeEventListener('pointerup', onUp);
-      el.removeEventListener('pointercancel', onUp);
-    };
-    el.addEventListener('pointermove', onMove);
-    el.addEventListener('pointerup', onUp);
-    el.addEventListener('pointercancel', onUp);
+    );
   }
 
   // --- Audio bar move / trim ---
@@ -209,55 +363,90 @@
     mode: 'move' | 'left' | 'right',
     e: PointerEvent
   ) {
-    if (disabled || audio.audio.missing) return;
+    if (disabled || audio.audio.missing || e.button !== 0 || activePointerCleanup) return;
+    e.preventDefault();
     e.stopPropagation();
     const el = e.currentTarget as HTMLElement;
-    el.setPointerCapture(e.pointerId);
+    dragMinTrackWidthPx = trackWidthPx;
     store.selection = { kind: 'audio', uid: audio.uid };
     store.beginTransaction();
 
     const startX = e.clientX;
+    const startScrollLeft = tracksScrollEl?.scrollLeft ?? 0;
     const initOffset = audio.timeline_offset;
     const initStart = audio.trim_start;
     const initEnd = audio.trim_end;
+    const minDur = Math.min(MIN_CLIP_DURATION, Math.max(0, audio.audio.duration));
 
-    const onMove = (ev: PointerEvent) => {
-      const delta = (ev.clientX - startX) / pxPerSec;
-      if (mode === 'move') {
-        const nextOffset = maybeSnap(Math.max(0, initOffset + delta));
-        store.updateAudioClip(
-          audio.uid,
-          { timeline_offset: Math.round(nextOffset * 100) / 100 },
-          true
-        );
-      } else if (mode === 'left') {
-        const nextStart = Math.max(0, Math.min(initEnd - MIN_CLIP_DURATION, initStart + delta));
-        const shift = nextStart - initStart;
-        store.updateAudioClip(
-          audio.uid,
-          {
-            trim_start: Math.round(nextStart * 100) / 100,
-            timeline_offset: Math.max(0, Math.round((initOffset + shift) * 100) / 100),
-          },
-          true
-        );
-      } else {
-        const nextEnd = Math.min(
-          audio.audio.duration,
-          Math.max(initStart + MIN_CLIP_DURATION, initEnd + delta)
-        );
-        store.updateAudioClip(audio.uid, { trim_end: Math.round(nextEnd * 100) / 100 }, true);
+    attachPointerDrag(
+      el,
+      e.pointerId,
+      (ev) => {
+        const currentScrollLeft = tracksScrollEl?.scrollLeft ?? 0;
+        const deltaPx = ev.clientX - startX + (currentScrollLeft - startScrollLeft);
+        const delta = deltaPx / pxPerSec;
+        if (mode === 'move') {
+          const nextOffset = maybeSnap(Math.max(0, initOffset + delta), {
+            excludedAudioUid: audio.uid,
+          });
+          store.updateAudioClip(
+            audio.uid,
+            { timeline_offset: Math.round(nextOffset * 100) / 100 },
+            true
+          );
+        } else if (mode === 'left') {
+          const minShift = -Math.min(initStart, initOffset);
+          const maxShift = Math.max(minShift, initEnd - minDur - initStart);
+          const rawTargetLeft = initOffset + delta;
+          const snapThreshold = 10 / pxPerSec;
+          const snappedLeft = maybeSnap(rawTargetLeft, { excludedAudioUid: audio.uid });
+          const didSnap =
+            store.snapEnabled &&
+            Math.abs(snappedLeft - rawTargetLeft) > 1e-9 &&
+            Math.abs(snappedLeft - rawTargetLeft) <= snapThreshold + 1e-9;
+          const rawShift = (didSnap ? snappedLeft : rawTargetLeft) - initOffset;
+
+          let shift: number;
+          if (rawShift <= minShift + 1e-9) {
+            shift = minShift;
+          } else if (rawShift >= maxShift - 1e-9) {
+            shift = maxShift;
+          } else if (didSnap) {
+            shift = rawShift;
+          } else {
+            shift = Math.max(minShift, Math.min(maxShift, Math.round(rawShift * 100) / 100));
+          }
+
+          const nextStart = Math.max(0, Math.round((initStart + shift) * 1e6) / 1e6);
+          const nextOffset = Math.max(0, Math.round((initOffset + shift) * 1e6) / 1e6);
+          store.updateAudioClip(
+            audio.uid,
+            {
+              trim_start: nextStart,
+              timeline_offset: nextOffset,
+            },
+            true
+          );
+        } else {
+          const initVisualEnd = initOffset + Math.max(0, initEnd - initStart);
+          const rawTargetEnd = initVisualEnd + delta;
+          const snappedVisualEnd = maybeSnap(rawTargetEnd, { excludedAudioUid: audio.uid });
+          const effectiveDelta = snappedVisualEnd - initVisualEnd;
+          const nextEnd = Math.min(
+            audio.audio.duration,
+            Math.max(initStart + minDur, initEnd + effectiveDelta)
+          );
+          store.updateAudioClip(
+            audio.uid,
+            { trim_end: snapEndToDuration(nextEnd, audio.audio.duration) },
+            true
+          );
+        }
+      },
+      () => {
+        store.commitTransaction();
       }
-    };
-    const onUp = () => {
-      store.commitTransaction();
-      el.removeEventListener('pointermove', onMove);
-      el.removeEventListener('pointerup', onUp);
-      el.removeEventListener('pointercancel', onUp);
-    };
-    el.addEventListener('pointermove', onMove);
-    el.addEventListener('pointerup', onUp);
-    el.addEventListener('pointercancel', onUp);
+    );
   }
 
   // --- Waveform SVG path helper ---
@@ -287,7 +476,14 @@
 
   // --- Drag-to-reorder on V1 ---
   function handleClipDragStart(idx: number, e: DragEvent) {
-    if (disabled) return;
+    if (
+      disabled ||
+      activeTrimDrag ||
+      (e.target instanceof HTMLElement && e.target.closest('.trim-handle'))
+    ) {
+      e.preventDefault();
+      return;
+    }
     draggedClipIndex = idx;
     if (e.dataTransfer) {
       e.dataTransfer.effectAllowed = 'move';
@@ -556,7 +752,7 @@
               class:missing={item.clip.missing}
               class:drag-over={dragOverClipIndex === idx && draggedClipIndex !== idx}
               style="left: {leftPx}px; width: {widthPx}px;"
-              draggable={!disabled}
+              draggable={!disabled && !activeTrimDrag}
               ondragstart={(e) => handleClipDragStart(idx, e)}
               ondragover={(e) => handleClipDragOver(idx, e)}
               ondrop={(e) => handleClipDrop(idx, e)}
@@ -589,6 +785,11 @@
                 class="trim-handle left"
                 role="presentation"
                 title="Drag to trim clip start"
+                draggable="false"
+                ondragstart={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                }}
                 onpointerdown={(e) => startClipTrim(item, 'left', e)}
               ></div>
 
@@ -614,6 +815,11 @@
                 class="trim-handle right"
                 role="presentation"
                 title="Drag to trim clip end"
+                draggable="false"
+                ondragstart={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                }}
                 onpointerdown={(e) => startClipTrim(item, 'right', e)}
               ></div>
             </div>
@@ -918,6 +1124,7 @@
     background: var(--bg-secondary);
     cursor: ew-resize;
     user-select: none;
+    touch-action: none;
   }
 
   .ruler-tick {
@@ -1004,6 +1211,7 @@
     border-color: rgba(234, 179, 8, 0.75);
     padding: 0 0.5rem;
     cursor: grab;
+    touch-action: none;
   }
 
   .video-block {
@@ -1017,6 +1225,7 @@
     background: rgba(34, 197, 94, 0.2);
     border-color: rgba(34, 197, 94, 0.7);
     cursor: grab;
+    touch-action: none;
   }
 
   .audio-block.alt {
@@ -1100,10 +1309,11 @@
     position: absolute;
     top: 0;
     bottom: 0;
-    width: 7px;
+    width: min(7px, 25%);
     cursor: ew-resize;
     z-index: 4;
     background: transparent;
+    touch-action: none;
   }
 
   .trim-handle.left { left: 0; }
