@@ -1,9 +1,11 @@
 import { api } from '$lib/api';
 import {
+  clampSpeed,
   clipEffectiveDuration,
   clampTrimEdit,
   computeSplitPoint,
   computeTimelineLayout,
+  MIN_OVERLAY_DURATION,
   resolveTimelineFps,
   type TimelineLayout,
 } from '$lib/editor/timelineMath';
@@ -53,6 +55,82 @@ function cloneSnapshot(snap: UndoSnapshot): UndoSnapshot {
   // Entries read back from the reactive history arrays are Svelte proxies.
   // structuredClone rejects those proxies unless they are snapshotted first.
   return structuredClone($state.snapshot(snap));
+}
+
+function clipItemChanged(prev: NleTimelineItem, next: NleTimelineItem): boolean {
+  if (
+    prev.trim_start !== next.trim_start ||
+    prev.trim_end !== next.trim_end ||
+    prev.speed !== next.speed ||
+    prev.volume !== next.volume ||
+    prev.muted !== next.muted ||
+    prev.audio_fade_in !== next.audio_fade_in ||
+    prev.audio_fade_out !== next.audio_fade_out ||
+    prev.rotation !== next.rotation ||
+    prev.flip_h !== next.flip_h ||
+    prev.flip_v !== next.flip_v
+  ) {
+    return true;
+  }
+  if ((prev.crop === null) !== (next.crop === null)) return true;
+  if (
+    prev.crop &&
+    next.crop &&
+    (prev.crop.x !== next.crop.x ||
+      prev.crop.y !== next.crop.y ||
+      prev.crop.width !== next.crop.width ||
+      prev.crop.height !== next.crop.height)
+  ) {
+    return true;
+  }
+  return (
+    prev.color.brightness !== next.color.brightness ||
+    prev.color.contrast !== next.color.contrast ||
+    prev.color.saturation !== next.color.saturation ||
+    prev.color.gamma !== next.color.gamma
+  );
+}
+
+function audioItemChanged(prev: AudioTrackItem, next: AudioTrackItem): boolean {
+  return (
+    prev.track_index !== next.track_index ||
+    prev.timeline_offset !== next.timeline_offset ||
+    prev.trim_start !== next.trim_start ||
+    prev.trim_end !== next.trim_end ||
+    prev.volume !== next.volume ||
+    prev.muted !== next.muted ||
+    prev.fade_in !== next.fade_in ||
+    prev.fade_out !== next.fade_out ||
+    prev.duck_under_video !== next.duck_under_video
+  );
+}
+
+function overlayItemChanged(prev: EditorOverlayItem, next: EditorOverlayItem): boolean {
+  return (
+    prev.kind !== next.kind ||
+    prev.start_time !== next.start_time ||
+    prev.end_time !== next.end_time ||
+    prev.x !== next.x ||
+    prev.y !== next.y ||
+    prev.width !== next.width ||
+    prev.height !== next.height ||
+    prev.opacity !== next.opacity ||
+    prev.text !== next.text ||
+    prev.subtitle !== next.subtitle ||
+    prev.font_family !== next.font_family ||
+    prev.font_size !== next.font_size ||
+    prev.color !== next.color ||
+    prev.background_color !== next.background_color ||
+    prev.accent_color !== next.accent_color ||
+    prev.text_align !== next.text_align ||
+    prev.home_team !== next.home_team ||
+    prev.away_team !== next.away_team ||
+    prev.home_score !== next.home_score ||
+    prev.away_score !== next.away_score ||
+    prev.period_label !== next.period_label ||
+    prev.image_path !== next.image_path ||
+    prev.image_asset !== next.image_asset
+  );
 }
 
 export function createDefaultTimelineItem(clip: PreparedEditorClip): NleTimelineItem {
@@ -237,6 +315,8 @@ export class EditorStore {
   zoom = $state<number>(1);
   snapEnabled = $state<boolean>(true);
   selection = $state<EditorSelection>(null);
+  isPointerDragging = $state<boolean>(false);
+  activeTrimPreview = $state<{ uid: string; sourceTime: number } | null>(null);
 
   thumbnails = $state<Record<string, ClipThumbnailStrip>>({});
   waveforms = $state<Record<string, AudioWaveformData>>({});
@@ -245,6 +325,7 @@ export class EditorStore {
   redoStack = $state<UndoSnapshot[]>([]);
 
   private transactionBase: UndoSnapshot | null = null;
+  private transactionDirty = false;
   private saveReady = false;
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingProject: EditorProject | null = null;
@@ -334,11 +415,63 @@ export class EditorStore {
       this.customExport = copy.customExport;
     }
     this.syncTransitionLength();
+    this.reconcileSelection();
     this.clampPlayhead();
     this.scheduleSave();
   }
 
+  private reconcileSelection() {
+    const sel = this.selection;
+    if (!sel) return;
+    switch (sel.kind) {
+      case 'clip':
+        if (!this.clips.some((c) => c.uid === sel.uid)) {
+          this.selection = null;
+        }
+        break;
+      case 'audio':
+        if (!this.audioClips.some((a) => a.uid === sel.uid)) {
+          this.selection = null;
+        }
+        break;
+      case 'overlay':
+        if (!this.overlays.some((o) => o.id === sel.id)) {
+          this.selection = null;
+        }
+        break;
+      case 'transition':
+        if (sel.index < 0 || sel.index >= Math.max(0, this.clips.length - 1)) {
+          this.selection = null;
+        }
+        break;
+    }
+  }
+
+  setPointerDragging(dragging: boolean) {
+    this.isPointerDragging = dragging;
+  }
+
+  setTrimPreview(preview: { uid: string; sourceTime: number } | null) {
+    this.activeTrimPreview = preview;
+  }
+
+  private resetTransientState() {
+    this.transactionBase = null;
+    this.transactionDirty = false;
+    this.isPointerDragging = false;
+    this.activeTrimPreview = null;
+  }
+
   private pushUndo(base?: UndoSnapshot) {
+    if (!base && this.transactionBase) {
+      const pendingBase = this.transactionBase;
+      const pendingDirty = this.transactionDirty;
+      this.transactionBase = null;
+      this.transactionDirty = false;
+      if (pendingDirty) {
+        this.pushUndo(pendingBase);
+      }
+    }
     const snapshot = base ?? this.captureSnapshot();
     const next = [...this.undoStack, snapshot];
     this.undoStack = next.length > MAX_UNDO_HISTORY ? next.slice(next.length - MAX_UNDO_HISTORY) : next;
@@ -349,21 +482,28 @@ export class EditorStore {
   beginTransaction() {
     if (!this.transactionBase) {
       this.transactionBase = this.captureSnapshot();
+      this.transactionDirty = false;
     }
   }
 
   /** Commit a coalesced continuous-edit transaction as a single undo step (`GE8`). */
   commitTransaction() {
     if (this.transactionBase) {
-      this.pushUndo(this.transactionBase);
+      const base = this.transactionBase;
+      const dirty = this.transactionDirty;
       this.transactionBase = null;
-      this.scheduleSave();
+      this.transactionDirty = false;
+      if (dirty) {
+        this.pushUndo(base);
+        this.scheduleSave();
+      }
     }
   }
 
   undo() {
     if (this.undoStack.length === 0) return;
     this.transactionBase = null;
+    this.transactionDirty = false;
     const current = this.captureSnapshot();
     const prev = this.undoStack[this.undoStack.length - 1];
     this.undoStack = this.undoStack.slice(0, -1);
@@ -374,6 +514,7 @@ export class EditorStore {
   redo() {
     if (this.redoStack.length === 0) return;
     this.transactionBase = null;
+    this.transactionDirty = false;
     const current = this.captureSnapshot();
     const next = this.redoStack[this.redoStack.length - 1];
     this.redoStack = this.redoStack.slice(0, -1);
@@ -461,6 +602,14 @@ export class EditorStore {
   }
 
   flushSave(): Promise<void> {
+    if (this.transactionBase) {
+      if (this.transactionDirty) {
+        this.commitTransaction();
+      } else {
+        this.transactionBase = null;
+        this.transactionDirty = false;
+      }
+    }
     if (this.saveTimer) clearTimeout(this.saveTimer);
     this.saveTimer = null;
     const payload = this.pendingProject;
@@ -539,6 +688,7 @@ export class EditorStore {
 
     this.undoStack = [];
     this.redoStack = [];
+    this.resetTransientState();
     this.reelTime = 0;
     this.saveReady = true;
     this.scheduleSave();
@@ -611,6 +761,7 @@ export class EditorStore {
     this.reelTime = 0;
     this.undoStack = [];
     this.redoStack = [];
+    this.resetTransientState();
     this.fetchMissingMediaAnalysis();
   }
 
@@ -778,25 +929,53 @@ export class EditorStore {
     patch: Partial<Omit<NleTimelineItem, 'uid' | 'clip'>>,
     coalesce = false
   ) {
-    if (coalesce) this.beginTransaction();
-    else this.pushUndo();
-    this.clips = this.clips.map((c) => {
-      if (c.uid !== uid) return c;
-      const next = { ...c, ...patch };
-      if (patch.trim_start !== undefined || patch.trim_end !== undefined) {
-        Object.assign(next, clampTrimEdit(next.trim_start, next.trim_end, c.clip.duration,
-          patch.trim_start !== undefined && patch.trim_end === undefined));
-      }
-      return next;
-    });
+    const existing = this.clips.find((c) => c.uid === uid);
+    if (!existing) return;
+
+    const next: NleTimelineItem = { ...existing, ...patch };
+    if (patch.speed !== undefined) {
+      next.speed = clampSpeed(next.speed);
+    }
+    if (
+      patch.trim_start !== undefined ||
+      patch.trim_end !== undefined ||
+      patch.speed !== undefined
+    ) {
+      Object.assign(
+        next,
+        clampTrimEdit(
+          next.trim_start,
+          next.trim_end,
+          existing.clip.duration,
+          patch.trim_start !== undefined && patch.trim_end === undefined,
+          next.speed
+        )
+      );
+    }
+
+    if (!clipItemChanged(existing, next)) return;
+
+    if (coalesce) {
+      this.beginTransaction();
+      this.transactionDirty = true;
+    } else {
+      this.pushUndo();
+    }
+    this.clips = this.clips.map((c) => (c.uid === uid ? next : c));
     this.clampPlayhead();
     if (!coalesce) this.scheduleSave();
   }
 
   setTransition(boundaryIndex: number, transition: BoundaryTransition, coalesce = false) {
     if (boundaryIndex < 0 || boundaryIndex >= this.transitions.length) return;
-    if (coalesce) this.beginTransaction();
-    else this.pushUndo();
+    const existing = this.transitions[boundaryIndex];
+    if (existing.kind === transition.kind && existing.duration === transition.duration) return;
+    if (coalesce) {
+      this.beginTransaction();
+      this.transactionDirty = true;
+    } else {
+      this.pushUndo();
+    }
     this.transitions = this.transitions.map((t, i) =>
       i === boundaryIndex ? { ...transition } : t
     );
@@ -832,21 +1011,41 @@ export class EditorStore {
     patch: Partial<Omit<AudioTrackItem, 'uid' | 'audio'>>,
     coalesce = false
   ) {
-    if (coalesce) this.beginTransaction();
-    else this.pushUndo();
-    this.audioClips = this.audioClips.map((a) => {
-      if (a.uid !== uid) return a;
-      const next = { ...a, ...patch };
-      if (patch.trim_start !== undefined || patch.trim_end !== undefined) {
-        Object.assign(next, clampTrimEdit(next.trim_start, next.trim_end, a.audio.duration,
-          patch.trim_start !== undefined && patch.trim_end === undefined));
-      }
-      return next;
-    });
+    const existing = this.audioClips.find((a) => a.uid === uid);
+    if (!existing) return;
+
+    const next: AudioTrackItem = { ...existing, ...patch };
+    if (patch.timeline_offset !== undefined) {
+      next.timeline_offset = Number.isFinite(next.timeline_offset)
+        ? Math.max(0, next.timeline_offset)
+        : existing.timeline_offset;
+    }
+    if (patch.trim_start !== undefined || patch.trim_end !== undefined) {
+      Object.assign(
+        next,
+        clampTrimEdit(
+          next.trim_start,
+          next.trim_end,
+          existing.audio.duration,
+          patch.trim_start !== undefined && patch.trim_end === undefined
+        )
+      );
+    }
+
+    if (!audioItemChanged(existing, next)) return;
+
+    if (coalesce) {
+      this.beginTransaction();
+      this.transactionDirty = true;
+    } else {
+      this.pushUndo();
+    }
+    this.audioClips = this.audioClips.map((a) => (a.uid === uid ? next : a));
     if (!coalesce) this.scheduleSave();
   }
 
   removeAudioClip(uid: string) {
+    if (!this.audioClips.some((a) => a.uid === uid)) return;
     this.pushUndo();
     this.audioClips = this.audioClips.filter((a) => a.uid !== uid);
     if (this.selection?.kind === 'audio' && this.selection.uid === uid) {
@@ -870,13 +1069,39 @@ export class EditorStore {
     patch: Partial<Omit<EditorOverlayItem, 'id'>>,
     coalesce = false
   ) {
-    if (coalesce) this.beginTransaction();
-    else this.pushUndo();
-    this.overlays = this.overlays.map((o) => (o.id === id ? { ...o, ...patch } : o));
+    const existing = this.overlays.find((o) => o.id === id);
+    if (!existing) return;
+
+    const next: EditorOverlayItem = { ...existing, ...patch };
+    if (patch.start_time !== undefined || patch.end_time !== undefined) {
+      const editingStart = patch.start_time !== undefined && patch.end_time === undefined;
+      const rawStart = Number.isFinite(next.start_time) ? next.start_time : existing.start_time;
+      const rawEnd = Number.isFinite(next.end_time) ? next.end_time : existing.end_time;
+      if (editingStart) {
+        const safeEnd = Math.max(MIN_OVERLAY_DURATION, rawEnd);
+        next.start_time = Math.max(0, Math.min(safeEnd - MIN_OVERLAY_DURATION, rawStart));
+        next.end_time = safeEnd;
+      } else {
+        const safeStart = Math.max(0, rawStart);
+        next.start_time = safeStart;
+        next.end_time = Math.max(safeStart + MIN_OVERLAY_DURATION, rawEnd);
+      }
+    }
+
+    if (!overlayItemChanged(existing, next)) return;
+
+    if (coalesce) {
+      this.beginTransaction();
+      this.transactionDirty = true;
+    } else {
+      this.pushUndo();
+    }
+    this.overlays = this.overlays.map((o) => (o.id === id ? next : o));
     if (!coalesce) this.scheduleSave();
   }
 
   removeOverlay(id: string) {
+    if (!this.overlays.some((o) => o.id === id)) return;
     this.pushUndo();
     this.overlays = this.overlays.filter((o) => o.id !== id);
     if (this.selection?.kind === 'overlay' && this.selection.id === id) {
@@ -962,6 +1187,7 @@ export class EditorStore {
     this.reelTime = 0;
     this.undoStack = [];
     this.redoStack = [];
+    this.resetTransientState();
     this.saveReady = true;
     this.pendingProject = this.buildProjectPayload();
     await this.flushSave();

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import type { EditorStore } from '$lib/stores/editorStore.svelte';
   import {
     DEFAULT_COLOR_ADJUSTMENTS,
@@ -6,7 +7,13 @@
     type NormalizedCrop,
     type TransitionKind,
   } from '$lib/types';
-  import { MIN_CLIP_DURATION } from '$lib/editor/timelineMath';
+  import {
+    clampSpeed,
+    clampTrimEdit,
+    MIN_CLIP_DURATION,
+    MIN_OVERLAY_DURATION,
+    snapEndToDuration,
+  } from '$lib/editor/timelineMath';
 
   interface Props {
     store: EditorStore;
@@ -38,6 +45,23 @@
   ];
 
   let clipTab = $state<'general' | 'transform' | 'color'>('general');
+
+  onDestroy(() => {
+    store.commitTransaction();
+  });
+
+  function switchClipTab(tab: 'general' | 'transform' | 'color') {
+    store.commitTransaction();
+    clipTab = tab;
+  }
+
+  function finiteOr(raw: number, fallback: number): number {
+    return Number.isFinite(raw) ? raw : fallback;
+  }
+
+  function commitSliderTransaction() {
+    store.commitTransaction();
+  }
 
   function updateCropField(
     uid: string,
@@ -86,7 +110,7 @@
           aria-selected={clipTab === 'general'}
           class="tab-btn"
           class:active={clipTab === 'general'}
-          onclick={() => { clipTab = 'general'; }}
+          onclick={() => switchClipTab('general')}
         >Timing & Audio</button>
         <button
           type="button"
@@ -94,7 +118,7 @@
           aria-selected={clipTab === 'transform'}
           class="tab-btn"
           class:active={clipTab === 'transform'}
-          onclick={() => { clipTab = 'transform'; }}
+          onclick={() => switchClipTab('transform')}
         >Transform</button>
         <button
           type="button"
@@ -102,7 +126,7 @@
           aria-selected={clipTab === 'color'}
           class="tab-btn"
           class:active={clipTab === 'color'}
-          onclick={() => { clipTab = 'color'; }}
+          onclick={() => switchClipTab('color')}
         >Color</button>
       </div>
     </div>
@@ -115,6 +139,10 @@
         </button>
       </div>
     {:else if clipTab === 'general'}
+      {@const minSourceDur = Math.min(
+        clip.clip.duration,
+        MIN_CLIP_DURATION * Math.max(1, clampSpeed(clip.speed))
+      )}
       <div class="insp-body">
         <div class="field-group">
           <div class="field-label-row">
@@ -132,12 +160,21 @@
               <input
                 type="number"
                 min="0"
-                max={Math.max(0, clip.trim_end - MIN_CLIP_DURATION)}
+                max={Math.max(0, clip.trim_end - minSourceDur)}
                 step="0.05"
                 value={clip.trim_start}
                 onchange={(e) => {
-                  const val = Math.max(0, Math.min(clip.trim_end - MIN_CLIP_DURATION, e.currentTarget.valueAsNumber || 0));
-                  store.updateClip(clip.uid, { trim_start: Math.round(val * 100) / 100 });
+                  const raw = finiteOr(e.currentTarget.valueAsNumber, 0);
+                  const rounded = Math.round(Math.max(0, raw) * 100) / 100;
+                  const clamped = clampTrimEdit(
+                    rounded,
+                    clip.trim_end,
+                    clip.clip.duration,
+                    true,
+                    clip.speed
+                  );
+                  store.updateClip(clip.uid, { trim_start: clamped.trim_start });
+                  e.currentTarget.value = String(clamped.trim_start);
                 }}
                 {disabled}
               />
@@ -146,13 +183,22 @@
               <span>Out (s)</span>
               <input
                 type="number"
-                min={Math.min(clip.clip.duration, clip.trim_start + MIN_CLIP_DURATION)}
+                min={Math.min(clip.clip.duration, clip.trim_start + minSourceDur)}
                 max={clip.clip.duration}
                 step="0.05"
                 value={clip.trim_end}
                 onchange={(e) => {
-                  const val = Math.min(clip.clip.duration, Math.max(clip.trim_start + MIN_CLIP_DURATION, e.currentTarget.valueAsNumber || clip.clip.duration));
-                  store.updateClip(clip.uid, { trim_end: Math.round(val * 100) / 100 });
+                  const raw = finiteOr(e.currentTarget.valueAsNumber, clip.clip.duration);
+                  const snapped = snapEndToDuration(raw, clip.clip.duration);
+                  const clamped = clampTrimEdit(
+                    clip.trim_start,
+                    snapped,
+                    clip.clip.duration,
+                    false,
+                    clip.speed
+                  );
+                  store.updateClip(clip.uid, { trim_end: clamped.trim_end });
+                  e.currentTarget.value = String(clamped.trim_end);
                 }}
                 {disabled}
               />
@@ -182,9 +228,11 @@
             max="4"
             step="0.05"
             value={clip.speed}
-            onpointerdown={() => store.beginTransaction()}
             oninput={(e) => store.updateClip(clip.uid, { speed: e.currentTarget.valueAsNumber }, true)}
-            onchange={() => store.commitTransaction()}
+            onchange={commitSliderTransaction}
+            onpointerup={commitSliderTransaction}
+            onpointercancel={commitSliderTransaction}
+            onblur={commitSliderTransaction}
             {disabled}
           />
         </div>
@@ -210,9 +258,11 @@
               max="2"
               step="0.05"
               value={clip.volume}
-              onpointerdown={() => store.beginTransaction()}
               oninput={(e) => store.updateClip(clip.uid, { volume: e.currentTarget.valueAsNumber }, true)}
-              onchange={() => store.commitTransaction()}
+              onchange={commitSliderTransaction}
+              onpointerup={commitSliderTransaction}
+              onpointercancel={commitSliderTransaction}
+              onblur={commitSliderTransaction}
               disabled={disabled || clip.muted}
             />
           </label>
@@ -225,7 +275,11 @@
                 max="10"
                 step="0.1"
                 value={clip.audio_fade_in}
-                onchange={(e) => store.updateClip(clip.uid, { audio_fade_in: Math.max(0, e.currentTarget.valueAsNumber || 0) })}
+                onchange={(e) => {
+                  const val = Math.max(0, finiteOr(e.currentTarget.valueAsNumber, 0));
+                  store.updateClip(clip.uid, { audio_fade_in: val });
+                  e.currentTarget.value = String(val);
+                }}
                 disabled={disabled || clip.muted}
               />
             </label>
@@ -237,7 +291,11 @@
                 max="10"
                 step="0.1"
                 value={clip.audio_fade_out}
-                onchange={(e) => store.updateClip(clip.uid, { audio_fade_out: Math.max(0, e.currentTarget.valueAsNumber || 0) })}
+                onchange={(e) => {
+                  const val = Math.max(0, finiteOr(e.currentTarget.valueAsNumber, 0));
+                  store.updateClip(clip.uid, { audio_fade_out: val });
+                  e.currentTarget.value = String(val);
+                }}
                 disabled={disabled || clip.muted}
               />
             </label>
@@ -286,9 +344,11 @@
             <span>X ({Math.round(crop.x * 100)}%)</span>
             <input
               type="range" min="0" max="0.9" step="0.01" value={crop.x}
-              onpointerdown={() => store.beginTransaction()}
               oninput={(e) => updateCropField(clip.uid, clip.crop, 'x', e.currentTarget.valueAsNumber)}
-              onchange={() => store.commitTransaction()}
+              onchange={commitSliderTransaction}
+              onpointerup={commitSliderTransaction}
+              onpointercancel={commitSliderTransaction}
+              onblur={commitSliderTransaction}
               {disabled}
             />
           </label>
@@ -296,9 +356,11 @@
             <span>Y ({Math.round(crop.y * 100)}%)</span>
             <input
               type="range" min="0" max="0.9" step="0.01" value={crop.y}
-              onpointerdown={() => store.beginTransaction()}
               oninput={(e) => updateCropField(clip.uid, clip.crop, 'y', e.currentTarget.valueAsNumber)}
-              onchange={() => store.commitTransaction()}
+              onchange={commitSliderTransaction}
+              onpointerup={commitSliderTransaction}
+              onpointercancel={commitSliderTransaction}
+              onblur={commitSliderTransaction}
               {disabled}
             />
           </label>
@@ -306,9 +368,11 @@
             <span>Width ({Math.round(crop.width * 100)}%)</span>
             <input
               type="range" min="0.05" max={Math.max(0.05, 1 - crop.x)} step="0.01" value={crop.width}
-              onpointerdown={() => store.beginTransaction()}
               oninput={(e) => updateCropField(clip.uid, clip.crop, 'width', e.currentTarget.valueAsNumber)}
-              onchange={() => store.commitTransaction()}
+              onchange={commitSliderTransaction}
+              onpointerup={commitSliderTransaction}
+              onpointercancel={commitSliderTransaction}
+              onblur={commitSliderTransaction}
               {disabled}
             />
           </label>
@@ -316,9 +380,11 @@
             <span>Height ({Math.round(crop.height * 100)}%)</span>
             <input
               type="range" min="0.05" max={Math.max(0.05, 1 - crop.y)} step="0.01" value={crop.height}
-              onpointerdown={() => store.beginTransaction()}
               oninput={(e) => updateCropField(clip.uid, clip.crop, 'height', e.currentTarget.valueAsNumber)}
-              onchange={() => store.commitTransaction()}
+              onchange={commitSliderTransaction}
+              onpointerup={commitSliderTransaction}
+              onpointercancel={commitSliderTransaction}
+              onblur={commitSliderTransaction}
               {disabled}
             />
           </label>
@@ -347,9 +413,11 @@
             <span>Brightness ({clip.color.brightness.toFixed(2)})</span>
             <input
               type="range" min="-0.5" max="0.5" step="0.01" value={clip.color.brightness}
-              onpointerdown={() => store.beginTransaction()}
               oninput={(e) => updateColorField(clip.uid, clip.color, 'brightness', e.currentTarget.valueAsNumber)}
-              onchange={() => store.commitTransaction()}
+              onchange={commitSliderTransaction}
+              onpointerup={commitSliderTransaction}
+              onpointercancel={commitSliderTransaction}
+              onblur={commitSliderTransaction}
               {disabled}
             />
           </label>
@@ -357,9 +425,11 @@
             <span>Contrast ({clip.color.contrast.toFixed(2)})</span>
             <input
               type="range" min="0.2" max="2.5" step="0.02" value={clip.color.contrast}
-              onpointerdown={() => store.beginTransaction()}
               oninput={(e) => updateColorField(clip.uid, clip.color, 'contrast', e.currentTarget.valueAsNumber)}
-              onchange={() => store.commitTransaction()}
+              onchange={commitSliderTransaction}
+              onpointerup={commitSliderTransaction}
+              onpointercancel={commitSliderTransaction}
+              onblur={commitSliderTransaction}
               {disabled}
             />
           </label>
@@ -367,9 +437,11 @@
             <span>Saturation ({clip.color.saturation.toFixed(2)})</span>
             <input
               type="range" min="0" max="2.5" step="0.02" value={clip.color.saturation}
-              onpointerdown={() => store.beginTransaction()}
               oninput={(e) => updateColorField(clip.uid, clip.color, 'saturation', e.currentTarget.valueAsNumber)}
-              onchange={() => store.commitTransaction()}
+              onchange={commitSliderTransaction}
+              onpointerup={commitSliderTransaction}
+              onpointercancel={commitSliderTransaction}
+              onblur={commitSliderTransaction}
               {disabled}
             />
           </label>
@@ -377,9 +449,11 @@
             <span>Gamma ({clip.color.gamma.toFixed(2)})</span>
             <input
               type="range" min="0.2" max="3.0" step="0.02" value={clip.color.gamma}
-              onpointerdown={() => store.beginTransaction()}
               oninput={(e) => updateColorField(clip.uid, clip.color, 'gamma', e.currentTarget.valueAsNumber)}
-              onchange={() => store.commitTransaction()}
+              onchange={commitSliderTransaction}
+              onpointerup={commitSliderTransaction}
+              onpointercancel={commitSliderTransaction}
+              onblur={commitSliderTransaction}
               {disabled}
             />
           </label>
@@ -427,7 +501,6 @@
               max="3"
               step="0.05"
               value={tr.duration}
-              onpointerdown={() => store.beginTransaction()}
               oninput={(e) =>
                 store.setTransition(
                   tIdx,
@@ -435,7 +508,10 @@
                   true
                 )
               }
-              onchange={() => store.commitTransaction()}
+              onchange={commitSliderTransaction}
+              onpointerup={commitSliderTransaction}
+              onpointercancel={commitSliderTransaction}
+              onblur={commitSliderTransaction}
               {disabled}
             />
           </label>
@@ -491,7 +567,11 @@
               <span>Start At (s)</span>
               <input
                 type="number" min="0" step="0.1" value={audio.timeline_offset}
-                onchange={(e) => store.updateAudioClip(audio.uid, { timeline_offset: Math.max(0, e.currentTarget.valueAsNumber || 0) })}
+                onchange={(e) => {
+                  const val = Math.max(0, finiteOr(e.currentTarget.valueAsNumber, 0));
+                  store.updateAudioClip(audio.uid, { timeline_offset: val });
+                  e.currentTarget.value = String(val);
+                }}
                 {disabled}
               />
             </label>
@@ -499,7 +579,11 @@
               <span>Volume (%)</span>
               <input
                 type="number" min="0" max="200" step="5" value={Math.round(audio.volume * 100)}
-                onchange={(e) => store.updateAudioClip(audio.uid, { volume: Math.max(0, Math.min(2, (e.currentTarget.valueAsNumber || 0) / 100)) })}
+                onchange={(e) => {
+                  const pct = Math.max(0, Math.min(200, finiteOr(e.currentTarget.valueAsNumber, 0)));
+                  store.updateAudioClip(audio.uid, { volume: pct / 100 });
+                  e.currentTarget.value = String(Math.round(pct));
+                }}
                 disabled={disabled || audio.muted}
               />
             </label>
@@ -508,16 +592,27 @@
             <label class="num-field">
               <span>Trim In (s)</span>
               <input
-                type="number" min="0" max={Math.max(0, audio.trim_end - 0.1)} step="0.1" value={audio.trim_start}
-                onchange={(e) => store.updateAudioClip(audio.uid, { trim_start: Math.max(0, Math.min(audio.trim_end - 0.1, e.currentTarget.valueAsNumber || 0)) })}
+                type="number" min="0" max={Math.max(0, audio.trim_end - MIN_CLIP_DURATION)} step="0.1" value={audio.trim_start}
+                onchange={(e) => {
+                  const raw = finiteOr(e.currentTarget.valueAsNumber, 0);
+                  const clamped = clampTrimEdit(raw, audio.trim_end, audio.audio.duration, true);
+                  store.updateAudioClip(audio.uid, { trim_start: clamped.trim_start });
+                  e.currentTarget.value = String(clamped.trim_start);
+                }}
                 {disabled}
               />
             </label>
             <label class="num-field">
               <span>Trim Out (s)</span>
               <input
-                type="number" min={Math.min(audio.audio.duration, audio.trim_start + 0.1)} max={audio.audio.duration} step="0.1" value={audio.trim_end}
-                onchange={(e) => store.updateAudioClip(audio.uid, { trim_end: Math.min(audio.audio.duration, Math.max(audio.trim_start + 0.1, e.currentTarget.valueAsNumber || audio.audio.duration)) })}
+                type="number" min={Math.min(audio.audio.duration, audio.trim_start + MIN_CLIP_DURATION)} max={audio.audio.duration} step="0.1" value={audio.trim_end}
+                onchange={(e) => {
+                  const raw = finiteOr(e.currentTarget.valueAsNumber, audio.audio.duration);
+                  const snapped = snapEndToDuration(raw, audio.audio.duration);
+                  const clamped = clampTrimEdit(audio.trim_start, snapped, audio.audio.duration, false);
+                  store.updateAudioClip(audio.uid, { trim_end: clamped.trim_end });
+                  e.currentTarget.value = String(clamped.trim_end);
+                }}
                 {disabled}
               />
             </label>
@@ -527,7 +622,11 @@
               <span>Fade In (s)</span>
               <input
                 type="number" min="0" max="15" step="0.1" value={audio.fade_in}
-                onchange={(e) => store.updateAudioClip(audio.uid, { fade_in: Math.max(0, e.currentTarget.valueAsNumber || 0) })}
+                onchange={(e) => {
+                  const val = Math.max(0, finiteOr(e.currentTarget.valueAsNumber, 0));
+                  store.updateAudioClip(audio.uid, { fade_in: val });
+                  e.currentTarget.value = String(val);
+                }}
                 {disabled}
               />
             </label>
@@ -535,7 +634,11 @@
               <span>Fade Out (s)</span>
               <input
                 type="number" min="0" max="15" step="0.1" value={audio.fade_out}
-                onchange={(e) => store.updateAudioClip(audio.uid, { fade_out: Math.max(0, e.currentTarget.valueAsNumber || 0) })}
+                onchange={(e) => {
+                  const val = Math.max(0, finiteOr(e.currentTarget.valueAsNumber, 0));
+                  store.updateAudioClip(audio.uid, { fade_out: val });
+                  e.currentTarget.value = String(val);
+                }}
                 {disabled}
               />
             </label>
@@ -604,7 +707,11 @@
               <span>Font Size</span>
               <input
                 type="number" min="12" max="120" value={ov.font_size}
-                onchange={(e) => store.updateOverlay(ov.id, { font_size: Math.max(12, Math.min(120, e.currentTarget.valueAsNumber || 32)) })}
+                onchange={(e) => {
+                  const val = Math.max(12, Math.min(120, finiteOr(e.currentTarget.valueAsNumber, 32)));
+                  store.updateOverlay(ov.id, { font_size: val });
+                  e.currentTarget.value = String(val);
+                }}
                 {disabled}
               />
             </label>
@@ -686,15 +793,25 @@
             <span>Start (s)</span>
             <input
               type="number" min="0" step="0.1" value={ov.start_time}
-              onchange={(e) => store.updateOverlay(ov.id, { start_time: Math.max(0, Math.min(ov.end_time - 0.1, e.currentTarget.valueAsNumber || 0)) })}
+              onchange={(e) => {
+                const raw = finiteOr(e.currentTarget.valueAsNumber, 0);
+                const val = Math.max(0, Math.min(ov.end_time - MIN_OVERLAY_DURATION, raw));
+                store.updateOverlay(ov.id, { start_time: val });
+                e.currentTarget.value = String(val);
+              }}
               {disabled}
             />
           </label>
           <label class="num-field">
             <span>End (s)</span>
             <input
-              type="number" min={ov.start_time + 0.1} step="0.1" value={ov.end_time}
-              onchange={(e) => store.updateOverlay(ov.id, { end_time: Math.max(ov.start_time + 0.1, e.currentTarget.valueAsNumber || ov.end_time) })}
+              type="number" min={ov.start_time + MIN_OVERLAY_DURATION} step="0.1" value={ov.end_time}
+              onchange={(e) => {
+                const raw = finiteOr(e.currentTarget.valueAsNumber, ov.end_time);
+                const val = Math.max(ov.start_time + MIN_OVERLAY_DURATION, raw);
+                store.updateOverlay(ov.id, { end_time: val });
+                e.currentTarget.value = String(val);
+              }}
               {disabled}
             />
           </label>
@@ -703,9 +820,11 @@
           <span>Opacity ({Math.round(ov.opacity * 100)}%)</span>
           <input
             type="range" min="0.05" max="1" step="0.05" value={ov.opacity}
-            onpointerdown={() => store.beginTransaction()}
             oninput={(e) => store.updateOverlay(ov.id, { opacity: e.currentTarget.valueAsNumber }, true)}
-            onchange={() => store.commitTransaction()}
+            onchange={commitSliderTransaction}
+            onpointerup={commitSliderTransaction}
+            onpointercancel={commitSliderTransaction}
+            onblur={commitSliderTransaction}
             {disabled}
           />
         </label>

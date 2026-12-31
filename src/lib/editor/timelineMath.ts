@@ -5,6 +5,7 @@ import type {
 } from '$lib/types';
 
 export const MIN_CLIP_DURATION = 0.1;
+export const MIN_OVERLAY_DURATION = 0.1;
 export const MIN_CLIP_SPEED = 0.25;
 export const MAX_CLIP_SPEED = 4.0;
 
@@ -254,16 +255,37 @@ export function computeSplitPoint(
   );
 }
 
-/** Clamp already-rounded UI trim edits against the original, unrounded bounds. */
+/**
+ * Round a trim end timestamp to 0.01s, or snap to exact `duration` when within 5ms
+ * of the end so full-length clips keep exact `probe.duration` parity.
+ */
+export function snapEndToDuration(value: number, duration: number): number {
+  if (!Number.isFinite(duration) || duration <= 0) return 0;
+  if (!Number.isFinite(value)) return duration;
+  if (value >= duration - 0.005) return duration;
+  return Math.max(0, Math.min(duration, Math.round(value * 100) / 100));
+}
+
+/**
+ * Clamp trim edits against the original, unrounded bounds, enforcing a speed-adjusted
+ * minimum source duration (`MIN_CLIP_DURATION * max(1, speed)`) clamped to `duration`.
+ */
 export function clampTrimEdit(
   start: number,
   end: number,
   duration: number,
-  editingStart: boolean
+  editingStart: boolean,
+  speed = 1
 ): { trim_start: number; trim_end: number } {
-  const minimum = Math.min(MIN_CLIP_DURATION, duration);
-  const safeEnd = Math.max(minimum, Math.min(duration, end));
-  const safeStart = Math.max(0, Math.min(duration - minimum, start));
+  if (!Number.isFinite(duration) || duration <= 0) {
+    return { trim_start: 0, trim_end: 0 };
+  }
+  const minSource = MIN_CLIP_DURATION * Math.max(1, clampSpeed(speed));
+  const minimum = Math.min(minSource, duration);
+  const rawEnd = Number.isFinite(end) ? end : duration;
+  const rawStart = Number.isFinite(start) ? start : 0;
+  const safeEnd = Math.max(minimum, Math.min(duration, rawEnd));
+  const safeStart = Math.max(0, Math.min(duration - minimum, rawStart));
   return editingStart
     ? { trim_start: Math.min(safeStart, safeEnd - minimum), trim_end: safeEnd }
     : { trim_start: safeStart, trim_end: Math.max(safeEnd, safeStart + minimum) };

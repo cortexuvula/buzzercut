@@ -1494,7 +1494,7 @@ pub fn can_use_nle_stream_copy_fast_path(
 
     for clip in clips {
         // Any non-trivial trim requires re-encoding for frame-accurate cuts.
-        if clip.trim_start > 0.0 || clip.trim_end < clip.probe.duration {
+        if clip.trim_start > 1e-3 || clip.trim_end + 1e-3 < clip.probe.duration {
             return false;
         }
         if clip.probe.width != first.probe.width
