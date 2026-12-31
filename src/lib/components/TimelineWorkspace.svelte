@@ -699,9 +699,9 @@
               role="button"
               tabindex="0"
               onpointerdown={(e) => startOverlayDrag(ov, 'move', e)}
-              onclick={() => { store.selection = { kind: 'overlay', id: ov.id }; }}
+              onclick={() => { if (!disabled) store.selection = { kind: 'overlay', id: ov.id }; }}
               onkeydown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
+                if (!disabled && (e.key === 'Enter' || e.key === ' ')) {
                   store.selection = { kind: 'overlay', id: ov.id };
                 }
               }}
@@ -760,10 +760,10 @@
               role="button"
               tabindex="0"
               onclick={() => {
-                store.selection = { kind: 'clip', uid: item.uid };
+                if (!disabled) store.selection = { kind: 'clip', uid: item.uid };
               }}
               onkeydown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
+                if (!disabled && (e.key === 'Enter' || e.key === ' ')) {
                   store.selection = { kind: 'clip', uid: item.uid };
                 }
               }}
@@ -839,8 +839,9 @@
               style="left: {centerPx}px;"
               onclick={(e) => {
                 e.stopPropagation();
-                store.selection = { kind: 'transition', index: tr.boundaryIndex };
+                if (!disabled) store.selection = { kind: 'transition', index: tr.boundaryIndex };
               }}
+              {disabled}
               title="Edit transition between clip {tr.outgoingIndex + 1} and {tr.incomingIndex + 1}"
             >
               {tr.kind === 'cut' ? 'Cut' : `${TRANSITION_LABELS[tr.kind]} ${tr.duration.toFixed(1)}s`}
@@ -867,9 +868,9 @@
               role="button"
               tabindex="0"
               onpointerdown={(e) => startAudioDrag(a, 'move', e)}
-              onclick={() => { store.selection = { kind: 'audio', uid: a.uid }; }}
+              onclick={() => { if (!disabled) store.selection = { kind: 'audio', uid: a.uid }; }}
               onkeydown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
+                if (!disabled && (e.key === 'Enter' || e.key === ' ')) {
                   store.selection = { kind: 'audio', uid: a.uid };
                 }
               }}
@@ -913,9 +914,9 @@
               role="button"
               tabindex="0"
               onpointerdown={(e) => startAudioDrag(a, 'move', e)}
-              onclick={() => { store.selection = { kind: 'audio', uid: a.uid }; }}
+              onclick={() => { if (!disabled) store.selection = { kind: 'audio', uid: a.uid }; }}
               onkeydown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
+                if (!disabled && (e.key === 'Enter' || e.key === ' ')) {
                   store.selection = { kind: 'audio', uid: a.uid };
                 }
               }}

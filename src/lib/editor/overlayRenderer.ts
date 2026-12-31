@@ -51,6 +51,26 @@ function drawRoundedRect(
   ctx.closePath();
 }
 
+let scratchCanvas: HTMLCanvasElement | null = null;
+
+function getScratchContext(
+  width: number,
+  height: number
+): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } | null {
+  if (typeof document === 'undefined') return null;
+  if (!scratchCanvas) {
+    scratchCanvas = document.createElement('canvas');
+  }
+  if (scratchCanvas.width !== width || scratchCanvas.height !== height) {
+    scratchCanvas.width = width;
+    scratchCanvas.height = height;
+  }
+  const ctx = scratchCanvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.clearRect(0, 0, width, height);
+  return { canvas: scratchCanvas, ctx };
+}
+
 /**
  * Render a single overlay onto a 2D canvas context. Used identically for both
  * live stage preview and export-resolution PNG rasterization (`3A`, `GE5`).
@@ -66,18 +86,41 @@ export function renderOverlayToContext(
   }
 ) {
   const applyOpacity = options?.applyOpacity ?? true;
+  const clampedOpacity = Math.max(0, Math.min(1, overlay.opacity));
+
+  // For multi-layer graphic overlays (`text`, `lower_third`, `scoreboard`) with
+  // `opacity < 1`, render at full opacity onto an isolated scratch canvas first
+  // and composite once with `globalAlpha`, matching FFmpeg's uniform
+  // `colorchannelmixer=aa={opacity}` without intra-overlay double-blending.
+  if (applyOpacity && clampedOpacity < 1 - 1e-4 && overlay.kind !== 'image') {
+    const scratch = getScratchContext(canvasWidth, canvasHeight);
+    if (scratch) {
+      renderOverlayToContext(scratch.ctx, overlay, canvasWidth, canvasHeight, {
+        ...options,
+        applyOpacity: false,
+      });
+      ctx.save();
+      ctx.globalAlpha = clampedOpacity;
+      ctx.drawImage(scratch.canvas, 0, 0);
+      ctx.restore();
+      return;
+    }
+  }
+
   const x = overlay.x * canvasWidth;
   const y = overlay.y * canvasHeight;
   const w = Math.max(8, overlay.width * canvasWidth);
   const h = Math.max(8, overlay.height * canvasHeight);
-  const scaleFactor = canvasHeight / 720;
+  // Scale typography and chrome against the smaller of 1280px width / 720px height
+  // so 16:9 stays identical while narrow 9:16, 1:1, and 4:5 canvases never oversize text.
+  const scaleFactor = Math.min(canvasWidth / 1280, canvasHeight / 720);
   const fontFamily =
     overlay.font_family?.trim() ||
     'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
 
   ctx.save();
   if (applyOpacity) {
-    ctx.globalAlpha = Math.max(0, Math.min(1, overlay.opacity));
+    ctx.globalAlpha = clampedOpacity;
   }
 
   if (overlay.kind === 'image') {
@@ -89,25 +132,30 @@ export function renderOverlayToContext(
       drawRoundedRect(ctx, x, y, w, h, 6 * scaleFactor);
       ctx.fill();
       ctx.fillStyle = '#ffffff';
-      ctx.font = `700 ${Math.max(12, Math.round(16 * scaleFactor))}px ${fontFamily}`;
+      ctx.font = `700 ${Math.max(10, Math.round(16 * scaleFactor))}px ${fontFamily}`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText('Missing Image', x + w / 2, y + h / 2);
+      ctx.fillText('Missing Image', x + w / 2, y + h / 2, Math.max(16, w - 8));
     }
     ctx.restore();
     return;
   }
 
   if (overlay.kind === 'text') {
-    const padX = Math.max(8, 16 * scaleFactor);
-    const padY = Math.max(6, 10 * scaleFactor);
+    const padX = Math.max(6, 16 * scaleFactor);
+    const padY = Math.max(4, 10 * scaleFactor);
+    const radius = 8 * scaleFactor;
     if (overlay.background_color && overlay.background_color !== 'transparent') {
       ctx.fillStyle = overlay.background_color;
-      drawRoundedRect(ctx, x, y, w, h, 8 * scaleFactor);
+      drawRoundedRect(ctx, x, y, w, h, radius);
       ctx.fill();
     }
 
-    const fontSize = Math.max(12, Math.round((overlay.font_size || 42) * scaleFactor));
+    // Clip text inside the overlay box so multi-line or oversized text never spills out.
+    drawRoundedRect(ctx, x, y, w, h, radius);
+    ctx.clip();
+
+    const fontSize = Math.max(10, Math.round((overlay.font_size || 42) * scaleFactor));
     ctx.font = `800 ${fontSize}px ${fontFamily}`;
     ctx.fillStyle = overlay.color || '#ffffff';
     ctx.shadowColor = 'rgba(0, 0, 0, 0.72)';
@@ -121,36 +169,43 @@ export function renderOverlayToContext(
     ctx.textAlign = align;
     ctx.textBaseline = 'middle';
 
-    const lines = wrapLines(ctx, overlay.text || 'Highlight Title', Math.max(20, w - padX * 2));
+    const maxTextW = Math.max(16, w - padX * 2);
+    const lines = wrapLines(ctx, overlay.text || 'Highlight Title', maxTextW);
     const lineHeight = fontSize * 1.2;
     const totalTextH = lines.length * lineHeight;
-    const startY = y + h / 2 - totalTextH / 2 + lineHeight / 2;
+    const centeredStartY = y + h / 2 - totalTextH / 2 + lineHeight / 2;
+    const paddedTopY = y + padY + lineHeight / 2;
+    const startY = totalTextH > Math.max(0, h - padY * 2) ? paddedTopY : centeredStartY;
     const anchorX =
       align === 'left' ? x + padX : align === 'right' ? x + w - padX : x + w / 2;
 
     for (let i = 0; i < lines.length; i++) {
-      ctx.fillText(lines[i], anchorX, startY + i * lineHeight, Math.max(20, w - padX * 2));
+      ctx.fillText(lines[i], anchorX, startY + i * lineHeight, maxTextW);
     }
     ctx.restore();
     return;
   }
 
   if (overlay.kind === 'lower_third') {
-    const accentW = Math.max(5, 8 * scaleFactor);
+    const accentW = Math.max(4, 8 * scaleFactor);
     const radius = 8 * scaleFactor;
 
     ctx.fillStyle = overlay.background_color || 'rgba(14, 12, 10, 0.86)';
     drawRoundedRect(ctx, x, y, w, h, radius);
     ctx.fill();
 
+    // Clip accent bar and typography cleanly to the rounded box.
+    drawRoundedRect(ctx, x, y, w, h, radius);
+    ctx.clip();
+
     ctx.fillStyle = overlay.accent_color || '#ff6b1a';
     drawRoundedRect(ctx, x, y, accentW, h, radius / 2);
     ctx.fill();
 
-    const titleSize = Math.max(12, Math.round((overlay.font_size || 30) * scaleFactor));
-    const subSize = Math.max(10, Math.round(titleSize * 0.62));
-    const textX = x + accentW + 14 * scaleFactor;
-    const maxW = Math.max(20, w - accentW - 26 * scaleFactor);
+    const titleSize = Math.max(10, Math.round((overlay.font_size || 30) * scaleFactor));
+    const subSize = Math.max(8, Math.round(titleSize * 0.62));
+    const textX = x + accentW + Math.max(6, 14 * scaleFactor);
+    const maxW = Math.max(16, w - accentW - Math.max(12, 26 * scaleFactor));
 
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
@@ -179,65 +234,95 @@ export function renderOverlayToContext(
     drawRoundedRect(ctx, x, y, w, h, radius);
     ctx.fill();
 
-    ctx.strokeStyle = accent;
-    ctx.lineWidth = Math.max(1.5, 2 * scaleFactor);
+    ctx.save();
     drawRoundedRect(ctx, x, y, w, h, radius);
-    ctx.stroke();
+    ctx.clip();
 
-    const baseSize = Math.max(11, Math.round((overlay.font_size || 24) * scaleFactor));
+    const baseSize = Math.max(9, Math.round((overlay.font_size || 24) * scaleFactor));
     const teamFont = `800 ${baseSize}px ${fontFamily}`;
     const scoreFont = `900 ${Math.round(baseSize * 1.15)}px ${fontFamily}`;
-    const periodFont = `700 ${Math.max(10, Math.round(baseSize * 0.72))}px ${fontFamily}`;
+    const periodFont = `700 ${Math.max(8, Math.round(baseSize * 0.72))}px ${fontFamily}`;
 
     const midY = y + h / 2;
     const hasPeriod = Boolean(overlay.period_label?.trim());
     const periodW = hasPeriod ? w * 0.22 : 0;
     const matchW = w - periodW;
     const halfMatch = matchW / 2;
+    const pad = Math.max(4, 10 * scaleFactor);
+    const gap = Math.max(4, 6 * scaleFactor);
+    const innerHalf = Math.max(16, halfMatch - pad * 2 - gap);
+    const scoreMaxW = Math.max(10, innerHalf * 0.38);
 
     ctx.textBaseline = 'middle';
 
-    // Home team & score
+    // Home score width reservation -> team label never collides with score
+    const homeScore = overlay.home_score || '0';
+    ctx.font = scoreFont;
+    const homeScoreW = Math.min(scoreMaxW, ctx.measureText(homeScore).width);
+    const homeTeamMaxW = Math.max(10, innerHalf - homeScoreW);
+
     ctx.fillStyle = fg;
     ctx.font = teamFont;
     ctx.textAlign = 'left';
-    ctx.fillText(overlay.home_team || 'HOME', x + 12 * scaleFactor, midY, halfMatch * 0.62);
+    ctx.fillText(overlay.home_team || 'HOME', x + pad, midY, homeTeamMaxW);
 
     ctx.fillStyle = accent;
     ctx.font = scoreFont;
     ctx.textAlign = 'right';
-    ctx.fillText(overlay.home_score || '0', x + halfMatch - 10 * scaleFactor, midY);
+    ctx.fillText(homeScore, x + halfMatch - pad, midY, scoreMaxW);
 
-    // Divider
+    // Scale-aware divider
+    const dividerW = Math.max(1, 2 * scaleFactor);
     ctx.fillStyle = 'rgba(255, 255, 255, 0.22)';
-    ctx.fillRect(x + halfMatch - 1, y + h * 0.2, 2, h * 0.6);
+    ctx.fillRect(x + halfMatch - dividerW / 2, y + h * 0.2, dividerW, h * 0.6);
 
     // Away team & score
+    const awayScore = overlay.away_score || '0';
+    ctx.font = scoreFont;
+    const awayScoreW = Math.min(scoreMaxW, ctx.measureText(awayScore).width);
+    const awayTeamMaxW = Math.max(10, innerHalf - awayScoreW);
+
     ctx.fillStyle = fg;
     ctx.font = teamFont;
     ctx.textAlign = 'left';
-    ctx.fillText(
-      overlay.away_team || 'AWAY',
-      x + halfMatch + 10 * scaleFactor,
-      midY,
-      halfMatch * 0.62
-    );
+    ctx.fillText(overlay.away_team || 'AWAY', x + halfMatch + pad, midY, awayTeamMaxW);
 
     ctx.fillStyle = accent;
     ctx.font = scoreFont;
     ctx.textAlign = 'right';
-    ctx.fillText(overlay.away_score || '0', x + matchW - 10 * scaleFactor, midY);
+    ctx.fillText(awayScore, x + matchW - pad, midY, scoreMaxW);
 
     // Period / clock badge
     if (hasPeriod) {
+      const badgeInset = Math.max(2, 3 * scaleFactor);
+      const badgeW = Math.max(8, periodW - badgeInset);
       ctx.fillStyle = accent;
-      drawRoundedRect(ctx, x + matchW, y + 3 * scaleFactor, periodW - 3 * scaleFactor, h - 6 * scaleFactor, 5 * scaleFactor);
+      drawRoundedRect(
+        ctx,
+        x + matchW,
+        y + badgeInset,
+        badgeW,
+        Math.max(4, h - badgeInset * 2),
+        5 * scaleFactor
+      );
       ctx.fill();
       ctx.fillStyle = '#120b06';
       ctx.font = periodFont;
       ctx.textAlign = 'center';
-      ctx.fillText(overlay.period_label, x + matchW + (periodW - 3 * scaleFactor) / 2, midY, periodW - 8 * scaleFactor);
+      ctx.fillText(
+        overlay.period_label,
+        x + matchW + badgeW / 2,
+        midY,
+        Math.max(8, badgeW - Math.max(4, 6 * scaleFactor))
+      );
     }
+
+    ctx.restore();
+
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = Math.max(1.5, 2 * scaleFactor);
+    drawRoundedRect(ctx, x, y, w, h, radius);
+    ctx.stroke();
 
     ctx.restore();
   }

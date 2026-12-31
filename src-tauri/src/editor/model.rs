@@ -1168,11 +1168,17 @@ pub fn validate_crop(crop: NormalizedCrop) -> AppResult<NormalizedCrop> {
             "Crop rectangle must stay within [0.0, 1.0] bounds".to_string(),
         ));
     }
+    let x = crop.x.clamp(0.0, 1.0 - MIN_CROP_SIZE);
+    let y = crop.y.clamp(0.0, 1.0 - MIN_CROP_SIZE);
     Ok(NormalizedCrop {
-        x: crop.x.clamp(0.0, 1.0 - MIN_CROP_SIZE),
-        y: crop.y.clamp(0.0, 1.0 - MIN_CROP_SIZE),
-        width: crop.width.clamp(MIN_CROP_SIZE, 1.0 - crop.x.max(0.0)),
-        height: crop.height.clamp(MIN_CROP_SIZE, 1.0 - crop.y.max(0.0)),
+        x,
+        y,
+        width: crop
+            .width
+            .clamp(MIN_CROP_SIZE, (1.0 - x).max(MIN_CROP_SIZE)),
+        height: crop
+            .height
+            .clamp(MIN_CROP_SIZE, (1.0 - y).max(MIN_CROP_SIZE)),
     })
 }
 
@@ -1566,5 +1572,46 @@ pub fn platform_duration_warnings(preset_id: ExportPresetId, total_duration: f64
             }
         }
         ExportPresetId::DesktopOriginal | ExportPresetId::YouTube1080p => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_crop_near_edge_float_rounding_does_not_panic() {
+        // Near-edge float rounding within the 1e-6 tolerance must clamp cleanly instead of
+        // panicking in `f64::clamp` (`min > max`) when `crop.x > 1.0 - MIN_CROP_SIZE`.
+        let right_edge = validate_crop(NormalizedCrop {
+            x: 0.9500005,
+            y: 0.0,
+            width: MIN_CROP_SIZE,
+            height: 1.0,
+        })
+        .expect("right-edge float overshoot within 1e-6 should succeed");
+        assert!((right_edge.x - 0.95).abs() < 1e-12);
+        assert!((right_edge.width - MIN_CROP_SIZE).abs() < 1e-12);
+        assert!(right_edge.x + right_edge.width <= 1.0 + 1e-12);
+
+        let bottom_edge = validate_crop(NormalizedCrop {
+            x: 0.0,
+            y: 0.9500009,
+            width: 1.0,
+            height: MIN_CROP_SIZE,
+        })
+        .expect("bottom-edge float overshoot within 1e-6 should succeed");
+        assert!((bottom_edge.y - 0.95).abs() < 1e-12);
+        assert!((bottom_edge.height - MIN_CROP_SIZE).abs() < 1e-12);
+        assert!(bottom_edge.y + bottom_edge.height <= 1.0 + 1e-12);
+
+        // Overshoot beyond 1e-6 must still be rejected.
+        assert!(validate_crop(NormalizedCrop {
+            x: 0.9501,
+            y: 0.0,
+            width: MIN_CROP_SIZE,
+            height: 1.0,
+        })
+        .is_err());
     }
 }

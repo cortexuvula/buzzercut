@@ -674,7 +674,13 @@
     padding: 0.75rem 1.5rem;
     width: max-content;
     max-width: calc(100vw - 2rem);
+    max-height: min(30vh, 9rem);
     box-sizing: border-box;
+    overflow: hidden;
+    display: -webkit-box;
+    line-clamp: 4;
+    -webkit-line-clamp: 4;
+    -webkit-box-orient: vertical;
     overflow-wrap: anywhere;
     pointer-events: none;
     border-radius: 6px;

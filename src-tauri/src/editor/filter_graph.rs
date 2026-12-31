@@ -31,22 +31,55 @@ pub struct NleFilterGraphPlan {
     pub active_overlay_indices: Vec<usize>,
 }
 
-/// Build chained FFmpeg `atempo` filters within `[0.5, 2.0]` for any speed in `[0.25, 4.0]` (`GE1`).
+/// Build chained FFmpeg `atempo` filters strictly within `[0.5, 2.0]` for any speed in `[0.25, 4.0]` (`GE1`).
 pub(crate) fn build_atempo_chain(speed: f64) -> Vec<String> {
     let mut filters = Vec::new();
     let mut remaining = speed;
-    while remaining > 2.0 + 1e-6 {
+    while remaining > 2.0 {
         filters.push("atempo=2.0".to_string());
         remaining /= 2.0;
     }
-    while remaining < 0.5 - 1e-6 {
+    while remaining < 0.5 {
         filters.push("atempo=0.5".to_string());
         remaining /= 0.5;
     }
-    if (remaining - 1.0).abs() > 1e-4 {
-        filters.push(format!("atempo={remaining:.6}"));
+    let clamped = remaining.clamp(0.5, 2.0);
+    if (clamped - 1.0).abs() > 1e-4 {
+        filters.push(format!("atempo={clamped:.6}"));
     }
     filters
+}
+
+/// Detect 10-bit+ or floating-point pixel formats (e.g. HDR10/HLG/Dolby Vision `yuv420p10le`,
+/// `p010le`, `yuv422p12le`, `gbrp10le`, `gbrpf32le`) without misclassifying 8-bit `nv12`/`nv21`/`nv16`.
+pub(crate) fn is_high_bit_depth_pix_fmt(pix_fmt: Option<&str>) -> bool {
+    let Some(fmt) = pix_fmt else {
+        return false;
+    };
+    let f = fmt.to_ascii_lowercase();
+    f.contains("p10")
+        || f.contains("p010")
+        || f.contains("p210")
+        || f.contains("p410")
+        || f.contains("p12")
+        || f.contains("p012")
+        || f.contains("p212")
+        || f.contains("p412")
+        || f.contains("p14")
+        || f.contains("p16")
+        || f.contains("p016")
+        || f.contains("p216")
+        || f.contains("p416")
+        || f.contains("gray10")
+        || f.contains("gray12")
+        || f.contains("gray14")
+        || f.contains("gray16")
+        || f.contains("rgb48")
+        || f.contains("bgr48")
+        || f.contains("rgba64")
+        || f.contains("bgra64")
+        || f.contains("f16")
+        || f.contains("f32")
 }
 
 /// Clamp `fade_in` and `fade_out` so their combined duration never exceeds `seg_dur`.
@@ -137,9 +170,15 @@ pub fn build_filter_complex(
 
     for (i, clip) in clips.iter().enumerate() {
         let qt = &quantized_trims[i];
+        let (clip_norm_w, clip_norm_h) = resolve_target_dimensions_with_sar(
+            ExportPresetId::DesktopOriginal,
+            clip.probe.width,
+            clip.probe.height,
+            clip.probe.sample_aspect_ratio,
+        )?;
 
         let base_v = format!(
-            "[{i}:V:0]fps={target_fps:.3}:start_time=0:round=up,trim=start_frame={first_frame:.0}:end_frame={end_frame:.0},setpts=PTS-STARTPTS,settb=AVTB",
+            "[{i}:V:0]scale={clip_norm_w}:{clip_norm_h}:flags=lanczos:eval=frame,setsar=1,fps={target_fps:.3}:start_time=0:round=up,tpad=stop_mode=clone:stop=-1,trim=start_frame={first_frame:.0}:end_frame={end_frame:.0},settb=AVTB,setpts=round(N/({target_fps:.3}*TB))",
             first_frame = qt.first_frame,
             end_frame = qt.end_frame,
         );
@@ -177,14 +216,14 @@ pub fn build_filter_complex(
         if has_any_audio {
             if clip.probe.has_audio {
                 chains.push(format!(
-                    "[{i}:a:0]atrim=start={start:.6}:end={end:.6},asetpts=PTS-{start:.6}/TB,aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo,apad=whole_dur={seg_dur:.6},atrim=duration={seg_dur:.6}[a{i}]",
+                    "[{i}:a:0]atrim=start={start:.6}:end={end:.6},asetpts=PTS-{start:.6}/TB,aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo,apad=whole_dur={seg_dur:.6},atrim=duration={seg_dur:.6},asettb=1/48000,asetpts=N/SR/TB[a{i}]",
                     start = qt.actual_start,
                     end = qt.actual_end,
                     seg_dur = qt.actual_dur,
                 ));
             } else {
                 chains.push(format!(
-                    "anullsrc=r=48000:cl=stereo,atrim=0:{seg_dur:.6},asetpts=PTS-STARTPTS,aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}]",
+                    "anullsrc=r=48000:cl=stereo,atrim=0:{seg_dur:.6},aformat=sample_fmts=fltp:channel_layouts=stereo,asettb=1/48000,asetpts=N/SR/TB[a{i}]",
                     seg_dur = qt.actual_dur,
                 ));
             }
@@ -294,7 +333,7 @@ pub fn build_filter_complex(
 /// - `GE1`: per-clip speed (`0.25x`–`4x`), chained `atempo`, post-speed quantized durations, and per-boundary `xfade`
 /// - `GE3`: canonical Rotate/Flip → Clamped Even Crop → Framing → `eq` Color transform order
 /// - `GE4`: per-video-clip mute/volume/fades, multi-track external audio (`atrim` + `asetpts=PTS-STARTPTS` + `aresample` + `aformat` + `volume` + `afade` + `adelay` + `apad` + `atrim`), pinned `sidechaincompress=threshold=0.063:ratio=4:attack=20:release=250` ducking, `amix=normalize=0` + `alimiter`, and optional `loudnorm`, while preserving video-only output when no audio exists
-/// - `GE5`: looped finite still-image overlays (`overlay=x:y:shortest=0:eof_action=pass:format=auto:enable='between(t,s,e)'`) + final `format=yuv420p`
+/// - `GE5`: looped finite still-image overlays (`overlay=x:y:shortest=0:eof_action=repeat:format=auto:enable='between(t,s,e)'`) + final `format=yuv420p`
 /// - `GE9`: custom resolution and FPS validation
 pub fn build_nle_filter_complex(
     clips: &[ResolvedNleClip],
@@ -421,7 +460,12 @@ pub fn build_nle_filter_complex(
         compute_effective_boundary_transitions(&quantized_durations, &validated_transitions)
             .into_iter()
             .map(|(kind, duration)| {
-                let duration = (duration * target_fps).round() / target_fps;
+                let frames = (duration * target_fps).floor();
+                let duration = if frames >= 1.0 {
+                    frames / target_fps
+                } else {
+                    0.0
+                };
                 (
                     if duration > 0.0 {
                         kind
@@ -485,21 +529,36 @@ pub fn build_nle_filter_complex(
         let vc = &validated_clips[i];
         let qt = &quantized_trims[i];
 
-        // 0. Trim + Speed + Frame-grid quantization (`GE1`).
-        // `tpad=stop_mode=clone:stop_duration=0.2` guards against 1-frame rounding shortfall
-        // so `trim=start_frame=0:end_frame={frame_count}` always emits exact quantized frames.
+        // Lock each clip to its probed square-pixel display dimensions FIRST
+        // (paired with `-reinit_filter:v 0` on the input) so mid-stream adaptive resolution
+        // or parameter changes (e.g. Facebook/DASH MP4s) never trigger filtergraph
+        // reconfiguration or crash downstream `fps`/`tpad`/`transpose`/`crop`/`pad`/`overlay`/`xfade`.
+        let (clip_norm_w, clip_norm_h) = resolve_target_dimensions_with_sar(
+            ExportPresetId::DesktopOriginal,
+            clip.probe.width,
+            clip.probe.height,
+            clip.probe.sample_aspect_ratio,
+        )?;
+
+        // 0. Input-size lock + PTS-anchored trim/speed + Frame-grid quantization (`GE1`).
+        // Anchor PTS to `trim_start` BEFORE `fps` (instead of `trim` before `fps`) so sparse VFR
+        // clips trimmed inside a held-frame gap still emit the active frame instead of 0 frames,
+        // and delayed video streams remain A/V-synced with `asetpts=PTS-{trim_start}/TB`.
+        // `tpad=stop_mode=clone:stop=-1` clones the last frame indefinitely so
+        // `trim=start_frame=0:end_frame={frame_count}` always emits exact quantized frames
+        // even when a source video stream is shorter than its container/audio duration.
         let mut pre_filters: Vec<String> = vec![
-            format!("trim=start={:.6}:end={:.6}", qt.trim_start, qt.trim_end),
+            format!("scale={clip_norm_w}:{clip_norm_h}:flags=lanczos:eval=frame,setsar=1"),
             if (vc.speed - 1.0).abs() > 1e-4 {
-                format!("setpts=(PTS-STARTPTS)/{:.6}", vc.speed)
+                format!("setpts=(PTS-{:.6}/TB)/{:.6}", qt.trim_start, vc.speed)
             } else {
-                "setpts=PTS-STARTPTS".to_string()
+                format!("setpts=PTS-{:.6}/TB", qt.trim_start)
             },
             format!("fps={target_fps:.3}:start_time=0:round=up"),
-            "tpad=stop_mode=clone:stop_duration=0.2".to_string(),
+            "tpad=stop_mode=clone:stop=-1".to_string(),
             format!("trim=start_frame=0:end_frame={:.0}", qt.frame_count),
-            "setpts=PTS-STARTPTS".to_string(),
             "settb=AVTB".to_string(),
+            format!("setpts=round(N/({target_fps:.3}*TB))"),
         ];
 
         // 1. Canonical Transform Step 1: Rotate (`transpose`) & Flip (`hflip`/`vflip`) (`GE3`).
@@ -533,10 +592,23 @@ pub fn build_nle_filter_complex(
         let base_v = format!("[{i}:V:0]{}", pre_filters.join(","));
 
         // 4. Canonical Transform Step 4: Color (`eq`) suffix applied after Framing (`GE3`).
-        // Operate in full-range BT.709 YUV (`yuvj444p`) before converting back to TV-range
-        // BT.709 `yuv420p` so black stays at Y=0 (not limited-range Y=16) and matches the
-        // preview's 4-stage BT.709 YUV SVG equalizer filter on black, gray, and colors.
-        let color_suffix = if !vc.color.is_identity() {
+        // For 8-bit SDR sources, operate in full-range BT.709 YUV (`yuvj444p`) before converting
+        // back to TV-range BT.709 `yuv420p` so black stays at Y=0 (not limited-range Y=16) and
+        // matches the preview's 4-stage BT.709 YUV SVG equalizer filter.
+        // For 10-bit+/HDR sources, avoid forcing `out_color_matrix=bt709` or stamping
+        // `setparams=color_primaries=bt709:color_trc=bt709` without tone-mapping so PQ/HLG/BT.2020
+        // color metadata is preserved instead of washed out.
+        let is_high_bit_depth = is_high_bit_depth_pix_fmt(clip.probe.pix_fmt.as_deref());
+        let color_suffix = if is_high_bit_depth {
+            if !vc.color.is_identity() {
+                format!(
+                    ",scale=out_range=full,format=yuvj444p,eq=brightness={:.4}:contrast={:.4}:saturation={:.4}:gamma={:.4},scale=in_range=full:out_range=tv",
+                    vc.color.brightness, vc.color.contrast, vc.color.saturation, vc.color.gamma
+                )
+            } else {
+                ",scale=out_range=tv".to_string()
+            }
+        } else if !vc.color.is_identity() {
             format!(
                 ",scale=out_color_matrix=bt709:out_range=full,format=yuvj444p,eq=brightness={:.4}:contrast={:.4}:saturation={:.4}:gamma={:.4},scale=in_color_matrix=bt709:in_range=full:out_color_matrix=bt709:out_range=tv",
                 vc.color.brightness, vc.color.contrast, vc.color.saturation, vc.color.gamma
@@ -544,7 +616,11 @@ pub fn build_nle_filter_complex(
         } else {
             ",scale=out_color_matrix=bt709:out_range=tv".to_string()
         };
-        let bt709_tv_tail = "setsar=1,settb=AVTB,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
+        let bt709_tv_tail = if is_high_bit_depth {
+            "setsar=1,settb=AVTB,format=yuv420p"
+        } else {
+            "setsar=1,settb=AVTB,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
+        };
 
         // 3. Canonical Transform Step 3: Framing (`BlurFill`/`CenterCrop`/`Letterbox`) to even target dims.
         match framing_mode {
@@ -592,7 +668,8 @@ pub fn build_nle_filter_complex(
                 a_filters.push("aformat=sample_fmts=fltp:channel_layouts=stereo".to_string());
                 a_filters.push(format!("apad=whole_dur={:.6}", qt.actual_dur));
                 a_filters.push(format!("atrim=duration={:.6}", qt.actual_dur));
-                a_filters.push("asetpts=PTS-STARTPTS".to_string());
+                a_filters.push("asettb=1/48000".to_string());
+                a_filters.push("asetpts=N/SR/TB".to_string());
 
                 if (vc.volume - 1.0).abs() > 1e-4 {
                     a_filters.push(format!("volume={:.4}", vc.volume));
@@ -610,7 +687,7 @@ pub fn build_nle_filter_complex(
                 chains.push(format!("[{i}:a:0]{}[a{i}]", a_filters.join(",")));
             } else {
                 chains.push(format!(
-                    "anullsrc=r=48000:cl=stereo,atrim=0:{seg_dur:.6},asetpts=PTS-STARTPTS,aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}]",
+                    "anullsrc=r=48000:cl=stereo,atrim=0:{seg_dur:.6},aformat=sample_fmts=fltp:channel_layouts=stereo,asettb=1/48000,asetpts=N/SR/TB[a{i}]",
                     seg_dur = qt.actual_dur,
                 ));
             }
@@ -642,13 +719,17 @@ pub fn build_nle_filter_complex(
         let total = compute_total_duration(&quantized_durations, &effective_transitions);
         if has_any_output_audio {
             chains.push(format!(
-                "{concat_inputs}concat=n={}:v=1:a=1[vmain][amain]",
+                "{concat_inputs}concat=n={}:v=1:a=1[vmain_raw][amain_raw]",
                 clips.len()
             ));
+            chains.push(format!(
+                "[vmain_raw]settb=AVTB,setpts=round(N/({target_fps:.3}*TB))[vmain]"
+            ));
+            chains.push("[amain_raw]asettb=1/48000,asetpts=N/SR/TB[amain]".to_string());
             ("vmain".to_string(), Some("amain".to_string()), total)
         } else {
             chains.push(format!(
-                "{concat_inputs}concat=n={}:v=1:a=0[vmain]",
+                "{concat_inputs}concat=n={}:v=1:a=0,settb=AVTB,setpts=round(N/({target_fps:.3}*TB))[vmain]",
                 clips.len()
             ));
             ("vmain".to_string(), None, total)
@@ -675,18 +756,22 @@ pub fn build_nle_filter_complex(
             if let Some(xfade_name) = kind.xfade_name().filter(|_| fade > 0.0) {
                 let offset = ((timeline_dur - fade) * target_fps).round().max(0.0) / target_fps;
                 chains.push(format!(
-                    "[{cur_v}][v{i}]xfade=transition={xfade_name}:duration={fade:.6}:offset={offset:.6}[{next_v}]"
+                    "[{cur_v}][v{i}]xfade=transition={xfade_name}:duration={fade:.6}:offset={offset:.6},settb=AVTB,setpts=round(N/({target_fps:.3}*TB))[{next_v}]"
                 ));
                 if has_any_output_audio {
                     chains.push(format!(
-                        "[{cur_a}][a{i}]acrossfade=d={fade:.6}:c1=tri:c2=tri[{next_a}]"
+                        "[{cur_a}][a{i}]acrossfade=d={fade:.6}:c1=tri:c2=tri,asettb=1/48000,asetpts=N/SR/TB[{next_a}]"
                     ));
                 }
                 timeline_dur = offset + quantized_durations[i];
             } else {
-                chains.push(format!("[{cur_v}][v{i}]concat=n=2:v=1:a=0[{next_v}]"));
+                chains.push(format!(
+                    "[{cur_v}][v{i}]concat=n=2:v=1:a=0,settb=AVTB,setpts=round(N/({target_fps:.3}*TB))[{next_v}]"
+                ));
                 if has_any_output_audio {
-                    chains.push(format!("[{cur_a}][a{i}]concat=n=2:v=0:a=1[{next_a}]"));
+                    chains.push(format!(
+                        "[{cur_a}][a{i}]concat=n=2:v=0:a=1,asettb=1/48000,asetpts=N/SR/TB[{next_a}]"
+                    ));
                 }
                 timeline_dur += quantized_durations[i];
             }
@@ -798,10 +883,12 @@ pub fn build_nle_filter_complex(
     }
 
     // Optional EBU R128 loudness normalization capped to `total_duration` (`GE4`, `GE9`).
+    // Sanitize non-finite samples emitted by single-pass `loudnorm` on digital silence (`-inf`
+    // LUFS) before resampling so AAC encoding never fails with `Input contains (near) NaN/+-Inf`.
     if custom_export.is_some_and(|c| c.loudnorm) {
         if let Some(a_lbl) = cur_a_label.take() {
             chains.push(format!(
-                "[{a_lbl}]loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000:async=1,atrim=duration={total_duration:.6},asetpts=PTS-STARTPTS[anorm]"
+                "[{a_lbl}]loudnorm=I=-16:TP=-1.5:LRA=11,aeval='if(between(val(ch),-1000,1000),val(ch),0)':c=same,aresample=48000:async=1,atrim=duration={total_duration:.6},asetpts=PTS-STARTPTS[anorm]"
             ));
             cur_a_label = Some("anorm".to_string());
         }
@@ -831,15 +918,22 @@ pub fn build_nle_filter_complex(
                 ov.opacity
             ));
             chains.push(format!(
-                "[{cur_v_label}][{ov_label}]overlay=x={ox}:y={oy}:shortest=0:eof_action=pass:format=auto:enable='between(t,{s:.6},{e:.6})'[{next_v}]"
+                "[{cur_v_label}][{ov_label}]overlay=x={ox}:y={oy}:shortest=0:eof_action=repeat:format=auto:enable='between(t,{s:.6},{e:.6})'[{next_v}]"
             ));
             cur_v_label = next_v;
             next_input_idx += 1;
         }
 
-        chains.push(format!(
-            "[{cur_v_label}]format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv[vfinal]"
-        ));
+        let has_high_bit_depth_clip = clips
+            .iter()
+            .any(|c| is_high_bit_depth_pix_fmt(c.probe.pix_fmt.as_deref()));
+        if has_high_bit_depth_clip {
+            chains.push(format!("[{cur_v_label}]format=yuv420p[vfinal]"));
+        } else {
+            chains.push(format!(
+                "[{cur_v_label}]format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv[vfinal]"
+            ));
+        }
         cur_v_label = "vfinal".to_string();
     }
 
@@ -857,4 +951,246 @@ pub fn build_nle_filter_complex(
         active_audio_indices,
         active_overlay_indices,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use crate::editor::model::{
+        BoundaryTransition, ColorAdjustments, CustomExportSettings, ExportPresetId, FramingMode,
+        MediaProbeInfo, ResolvedNleClip, ResolvedTimelineClip, TransitionKind,
+    };
+
+    use super::*;
+
+    fn make_nle_clip(duration: f64, fps: f64, has_audio: bool, pix_fmt: &str) -> ResolvedNleClip {
+        ResolvedNleClip {
+            source_path: PathBuf::from("/tmp/clip.mp4"),
+            trim_start: 0.0,
+            trim_end: duration,
+            probe: MediaProbeInfo {
+                duration,
+                width: 1920,
+                height: 1080,
+                fps,
+                has_audio,
+                video_codec: Some("h264".to_string()),
+                audio_codec: has_audio.then(|| "aac".to_string()),
+                pix_fmt: Some(pix_fmt.to_string()),
+                sample_aspect_ratio: None,
+                stream_copy_signature: None,
+            },
+            speed: 1.0,
+            volume: 1.0,
+            muted: false,
+            audio_fade_in: 0.0,
+            audio_fade_out: 0.0,
+            rotation: 0,
+            flip_h: false,
+            flip_v: false,
+            crop: None,
+            color: ColorAdjustments::default(),
+        }
+    }
+
+    #[test]
+    fn test_build_atempo_chain_strictly_within_0_5_to_2_0() {
+        let test_speeds = [
+            0.25, 0.333333, 0.4999994, 0.4999999, 0.5, 0.5000001, 0.75, 1.0, 1.5, 1.9999999, 2.0,
+            2.0000006, 2.5, 3.999999, 4.0,
+        ];
+        for speed in test_speeds {
+            let chain = build_atempo_chain(speed);
+            let mut product = 1.0_f64;
+            for stage in &chain {
+                let raw = stage.strip_prefix("atempo=").expect("atempo prefix");
+                let val: f64 = raw.parse().expect("numeric tempo");
+                assert!(
+                    (0.5..=2.0).contains(&val),
+                    "speed={speed} emitted out-of-range stage {stage}"
+                );
+                product *= val;
+            }
+            assert!(
+                (product - speed).abs() < 2e-4,
+                "speed={speed} product={product} chain={chain:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_nle_transition_quantization_floors_within_clamp() {
+        // 3 clips of 2.0s at 1fps with 0.8s requested fade (40% clamp):
+        // `.floor()` must NOT round 0.8s up to 1.0s (50%); `< 1 frame` falls back to Cut (0.0).
+        let clips = vec![
+            make_nle_clip(2.0, 30.0, false, "yuv420p"),
+            make_nle_clip(2.0, 30.0, false, "yuv420p"),
+            make_nle_clip(2.0, 30.0, false, "yuv420p"),
+        ];
+        let transitions = vec![
+            BoundaryTransition {
+                kind: TransitionKind::Fade,
+                duration: 0.8,
+            },
+            BoundaryTransition {
+                kind: TransitionKind::Fade,
+                duration: 0.8,
+            },
+        ];
+        let custom_1fps = CustomExportSettings {
+            fps: Some(1.0),
+            ..CustomExportSettings::default()
+        };
+        let plan_1fps = build_nle_filter_complex(
+            &clips,
+            &transitions,
+            &[],
+            &[],
+            ExportPresetId::YouTube1080p,
+            FramingMode::Letterbox,
+            Some(&custom_1fps),
+        )
+        .unwrap();
+        assert_eq!(plan_1fps.plan.effective_transitions, vec![0.0, 0.0]);
+
+        // At 2fps, 0.8s * 2 = 1.6 -> floor = 1 frame = 0.5s (<= 0.8s requested & <= 40% clamp).
+        let custom_2fps = CustomExportSettings {
+            fps: Some(2.0),
+            ..CustomExportSettings::default()
+        };
+        let plan_2fps = build_nle_filter_complex(
+            &clips,
+            &transitions,
+            &[],
+            &[],
+            ExportPresetId::YouTube1080p,
+            FramingMode::Letterbox,
+            Some(&custom_2fps),
+        )
+        .unwrap();
+        assert_eq!(plan_2fps.plan.effective_transitions, vec![0.5, 0.5]);
+    }
+
+    #[test]
+    fn test_nle_vfr_pre_filters_overlay_repeat_loudnorm_sanitizer_and_hdr_metadata() {
+        let mut sdr_clip = make_nle_clip(4.0, 30.0, true, "yuv420p");
+        sdr_clip.trim_start = 1.0;
+        sdr_clip.trim_end = 3.0;
+        sdr_clip.speed = 2.0;
+
+        let overlays = vec![StagedOverlayInput {
+            start_time: 0.0,
+            end_time: 1.0,
+            opacity: 1.0,
+            rect: Some((0.1, 0.1, 0.2, 0.2)),
+        }];
+        let custom = CustomExportSettings {
+            loudnorm: true,
+            ..CustomExportSettings::default()
+        };
+
+        let sdr_plan = build_nle_filter_complex(
+            &[sdr_clip],
+            &[],
+            &[],
+            &overlays,
+            ExportPresetId::YouTube1080p,
+            FramingMode::Letterbox,
+            Some(&custom),
+        )
+        .unwrap();
+
+        // #6: scale:eval=frame + PTS anchored to trim_start BEFORE fps (no pre-fps `trim=start=...`)
+        assert!(sdr_plan.plan.script.contains(
+            "scale=1920:1080:flags=lanczos:eval=frame,setsar=1,setpts=(PTS-1.000000/TB)/2.000000,fps=30.000:start_time=0:round=up,tpad=stop_mode=clone:stop=-1,trim=start_frame=0:end_frame=30"
+        ));
+        assert!(!sdr_plan.plan.script.contains("[0:V:0]trim=start="));
+        // #5: loudnorm NaN/Inf sanitizer present for audible bus
+        assert!(sdr_plan
+            .plan
+            .script
+            .contains("loudnorm=I=-16:TP=-1.5:LRA=11,aeval='if(between(val(ch),-1000,1000),val(ch),0)':c=same"));
+        // #8: overlay uses eof_action=repeat
+        assert!(sdr_plan.plan.script.contains("eof_action=repeat"));
+        assert!(!sdr_plan.plan.script.contains("eof_action=pass"));
+        // 8-bit SDR keeps BT.709 tagging
+        assert!(sdr_plan
+            .plan
+            .script
+            .contains("setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"));
+
+        // #5: all-muted clip with loudnorm=true omits audio/loudnorm completely
+        let mut muted_clip = make_nle_clip(2.0, 30.0, true, "yuv420p");
+        muted_clip.muted = true;
+        let muted_plan = build_nle_filter_complex(
+            &[muted_clip],
+            &[],
+            &[],
+            &[],
+            ExportPresetId::YouTube1080p,
+            FramingMode::Letterbox,
+            Some(&custom),
+        )
+        .unwrap();
+        assert!(muted_plan.plan.audio_out_label.is_none());
+        assert!(!muted_plan.plan.script.contains("loudnorm"));
+
+        // #22: 10-bit HDR pix_fmt must NOT be clobbered with setparams=bt709
+        assert!(is_high_bit_depth_pix_fmt(Some("yuv420p10le")));
+        assert!(is_high_bit_depth_pix_fmt(Some("p010le")));
+        assert!(!is_high_bit_depth_pix_fmt(Some("yuv420p")));
+        assert!(!is_high_bit_depth_pix_fmt(Some("nv12")));
+
+        let hdr_clip = make_nle_clip(2.0, 30.0, false, "yuv420p10le");
+        let hdr_plan = build_nle_filter_complex(
+            &[hdr_clip],
+            &[],
+            &[],
+            &overlays,
+            ExportPresetId::YouTube1080p,
+            FramingMode::Letterbox,
+            None,
+        )
+        .unwrap();
+        assert!(!hdr_plan
+            .plan
+            .script
+            .contains("setparams=color_primaries=bt709"));
+        assert!(!hdr_plan.plan.script.contains("out_color_matrix=bt709"));
+    }
+
+    #[test]
+    fn test_legacy_build_filter_complex_parity_guards() {
+        let clip = ResolvedTimelineClip {
+            source_path: PathBuf::from("/tmp/clip.mp4"),
+            trim_start: 0.5,
+            trim_end: 2.0,
+            probe: MediaProbeInfo {
+                duration: 3.0,
+                width: 1280,
+                height: 720,
+                fps: 30.0,
+                has_audio: true,
+                video_codec: Some("h264".to_string()),
+                audio_codec: Some("aac".to_string()),
+                pix_fmt: Some("yuv420p".to_string()),
+                sample_aspect_ratio: None,
+                stream_copy_signature: None,
+            },
+        };
+        let plan = build_filter_complex(
+            &[clip],
+            ExportPresetId::YouTube1080p,
+            FramingMode::Letterbox,
+            0.0,
+        )
+        .unwrap();
+        assert!(plan
+            .script
+            .contains("scale=1280:720:flags=lanczos:eval=frame,setsar=1"));
+        assert!(plan.script.contains("tpad=stop_mode=clone:stop=-1"));
+        assert!(plan.script.contains("setpts=round(N/(30.000*TB))"));
+        assert!(plan.script.contains("asettb=1/48000,asetpts=N/SR/TB"));
+    }
 }

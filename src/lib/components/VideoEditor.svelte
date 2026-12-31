@@ -48,10 +48,23 @@
   let exportProgress = $state(0);
   let exportError = $state<string | null>(null);
   let lastExportResult = $state<ExportResult | null>(null);
+  let cancelRequested = $state(false);
   let isChoosingOutput = $state(false);
   let isLeaving = $state(false);
   let exportTask: Promise<void> | null = null;
   let assetsReleased = false;
+  let lastProjectId: string | null = null;
+
+  $effect(() => {
+    const pid = store.projectId;
+    if (lastProjectId !== null && pid !== lastProjectId) {
+      lastExportResult = null;
+      exportError = null;
+      exportProgress = 0;
+      initializationError = null;
+    }
+    lastProjectId = pid;
+  });
 
   function stripVerbatimPrefix(path: string): string {
     if (path.startsWith('\\\\?\\UNC\\') || path.startsWith('\\\\?\\unc\\')) {
@@ -103,11 +116,19 @@
     registerListener<number>('export-started', () => {
       exportProgress = 0;
       exportError = null;
+      if (cancelRequested) {
+        api.cancelExport().catch((err) => {
+          console.error('Deferred export cancel failed:', err);
+        });
+      }
     });
 
     registerListener<number>('export-progress', (pct) => {
       if (Number.isFinite(pct)) {
         exportProgress = Math.max(0, Math.min(100, pct));
+      }
+      if (cancelRequested) {
+        api.cancelExport().catch(() => {});
       }
     });
 
@@ -120,6 +141,29 @@
     registerListener<void>('export-cancelled', () => {
       exportProgress = 0;
     });
+
+    // Flush any pending debounced project save when the desktop window is closing.
+    listen<void>('app-closing', () => {
+      if (!mounted) return;
+      store.flushSave().catch((err) => {
+        console.error('Failed to flush project save on close:', err);
+      });
+    })
+      .then((unlisten) => {
+        if (!mounted) {
+          unlisten();
+        } else {
+          unlisteners.push(unlisten);
+        }
+      })
+      .catch((err) => {
+        console.error('Failed to listen for app-closing:', err);
+      });
+
+    const handlePageHide = () => {
+      store.flushSave().catch(() => {});
+    };
+    window.addEventListener('pagehide', handlePageHide);
 
     (async () => {
       try {
@@ -259,6 +303,7 @@
     return () => {
       mounted = false;
       window.removeEventListener('keydown', handleKeydown);
+      window.removeEventListener('pagehide', handlePageHide);
       store.flushSave().catch((err) => console.error('Failed to auto-save project on exit:', err));
       if (!assetsReleased && !isExporting) {
         api.releaseEditorAssets().catch((err) => {
@@ -342,6 +387,42 @@
       : `${baseDir}${sep}${suggestedFile}`;
   }
 
+  const KNOWN_CONTAINER_EXTENSIONS = new Set([
+    'mp4',
+    'm4v',
+    'webm',
+    'mkv',
+    'mov',
+    'avi',
+    'ts',
+    'ogg',
+    'ogv',
+  ]);
+
+  function ensureExportExtension(path: string, ext: 'mp4' | 'webm'): string {
+    const lastSep = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+    const dir = lastSep >= 0 ? path.slice(0, lastSep + 1) : '';
+    const fileName = lastSep >= 0 ? path.slice(lastSep + 1) : path;
+    const dotIdx = fileName.lastIndexOf('.');
+    if (dotIdx > 0) {
+      const currentExt = fileName.slice(dotIdx + 1).toLowerCase();
+      if (currentExt === ext) return path;
+      if (KNOWN_CONTAINER_EXTENSIONS.has(currentExt)) {
+        return `${dir}${fileName.slice(0, dotIdx)}.${ext}`;
+      }
+    }
+    return `${path}.${ext}`;
+  }
+
+  function summarizeExportError(msg: string): string {
+    const compact = msg
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)[0] ?? msg.trim();
+    const maxLen = 180;
+    return compact.length > maxLen ? `${compact.slice(0, maxLen - 1)}…` : compact;
+  }
+
   function handleStartExport() {
     if (exportTask || isLeaving || store.clips.length === 0 || store.hasMissingAssets) return;
     exportTask = runExport().finally(() => {
@@ -352,6 +433,7 @@
   async function runExport() {
     exportError = null;
     lastExportResult = null;
+    cancelRequested = false;
     store.isPlaying = false;
 
     const ext: 'mp4' | 'webm' =
@@ -359,7 +441,7 @@
 
     isChoosingOutput = true;
     try {
-      const targetPath = await save({
+      const chosenPath = await save({
         title: 'Export Highlight Video',
         defaultPath: computeDefaultSavePath(ext),
         filters: [
@@ -368,14 +450,27 @@
             : { name: 'MP4 Video', extensions: ['mp4'] },
         ],
       });
-      if (!targetPath || store.clips.length === 0 || store.hasMissingAssets) return;
+      if (!chosenPath || store.clips.length === 0 || store.hasMissingAssets) return;
 
+      const targetPath = ensureExportExtension(chosenPath, ext);
       isChoosingOutput = false;
       isExporting = true;
       exportProgress = 0;
 
+      if (cancelRequested) {
+        exportProgress = 0;
+        onToast('Export cancelled', 'success');
+        return;
+      }
+
       const dims = store.getEstimatedExportDimensions();
       const overlaySpecs = await buildExportOverlaySpecs(store.overlays, dims.width, dims.height);
+
+      if (cancelRequested) {
+        exportProgress = 0;
+        onToast('Export cancelled', 'success');
+        return;
+      }
 
       const result = await api.exportNleVideo({
         clips: store.clips.map((item) => ({
@@ -423,20 +518,34 @@
         onToast('Export cancelled', 'success');
       } else {
         exportError = msg;
-        onToast('Export failed: ' + msg, 'error');
+        onToast('Export failed: ' + summarizeExportError(msg), 'error');
       }
     } finally {
+      cancelRequested = false;
       isChoosingOutput = false;
       isExporting = false;
     }
   }
 
-  async function handleCancelExport() {
-    try {
-      await api.cancelExport();
-    } catch (e) {
-      console.error('Failed to cancel export:', e);
+  async function requestCancelExport() {
+    if (!isExporting) return;
+    cancelRequested = true;
+    // Retry briefly in case `exportNleVideo` is still crossing IPC / entering Phase 1
+    // so early cancel clicks are never silently dropped.
+    for (let attempt = 0; attempt < 25; attempt++) {
+      if (!isExporting) return;
+      try {
+        const cancelled = await api.cancelExport();
+        if (cancelled) return;
+      } catch (e) {
+        console.error('Failed to cancel export:', e);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 80));
     }
+  }
+
+  async function handleCancelExport() {
+    await requestCancelExport();
   }
 
   async function handleBackClick() {
@@ -450,7 +559,7 @@
           { title: 'Export In Progress', kind: 'warning' }
         );
         if (!proceed) return;
-        await api.cancelExport();
+        await requestCancelExport();
         await exportTask;
       }
       await store.flushSave();
@@ -482,7 +591,7 @@
         type="button"
         class="project-btn"
         onclick={() => { projectsOpen = true; }}
-        disabled={isInitializing || Boolean(initializationError) || isExporting || isChoosingOutput || isLeaving}
+        disabled={isInitializing || isExporting || isChoosingOutput || isLeaving}
         title="Switch, rename, duplicate, or create projects"
       >
         {store.projectName} ▾
@@ -530,7 +639,7 @@
     <div class="editor-body" inert={addClipsOpen || projectsOpen || isLeaving || isChoosingOutput}>
       <div class="workspace-col">
         <div class="preview-slot">
-          <EditorPreview {store} />
+          <EditorPreview {store} disabled={isExporting || isChoosingOutput || isLeaving} />
         </div>
         <TimelineWorkspace
           {store}
@@ -561,6 +670,7 @@
             hasMissingClips={store.hasMissingAssets}
             clipCount={store.clips.length}
             {isExporting}
+            isCancelling={cancelRequested}
             {exportProgress}
             {lastExportResult}
             {exportError}

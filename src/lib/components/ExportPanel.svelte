@@ -18,6 +18,7 @@
     hasMissingClips: boolean;
     clipCount: number;
     isExporting: boolean;
+    isCancelling?: boolean;
     exportProgress: number;
     lastExportResult: ExportResult | null;
     exportError: string | null;
@@ -39,6 +40,7 @@
     hasMissingClips,
     clipCount,
     isExporting,
+    isCancelling = false,
     exportProgress,
     lastExportResult,
     exportError,
@@ -220,6 +222,7 @@
                   width: w,
                   height: w === null ? null : (customExport.height ?? 1080),
                 });
+                e.currentTarget.value = w === null ? '' : String(w);
               }}
               disabled={isExporting}
             />
@@ -239,6 +242,7 @@
                   height: h,
                   width: h === null ? null : (customExport.width ?? 1920),
                 });
+                e.currentTarget.value = h === null ? '' : String(h);
               }}
               disabled={isExporting}
             />
@@ -256,10 +260,10 @@
               placeholder="Auto"
               value={customExport.fps ?? ''}
               onchange={(e) => {
-                const fps = parseOptionalInt(e.currentTarget.value);
-                onUpdateCustomExport({
-                  fps: fps === null ? null : Math.max(1, Math.min(120, fps)),
-                });
+                const rawFps = parseOptionalInt(e.currentTarget.value);
+                const fps = rawFps === null ? null : Math.max(1, Math.min(120, rawFps));
+                onUpdateCustomExport({ fps });
+                e.currentTarget.value = fps === null ? '' : String(fps);
               }}
               disabled={isExporting}
             />
@@ -275,11 +279,16 @@
               value={customExport.crf ?? ''}
               onchange={(e) => {
                 const trimmed = e.currentTarget.value.trim();
-                const crf = trimmed === '' ? null : Math.max(0, Math.min(51, Math.round(Number(trimmed))));
+                const parsed = trimmed === '' ? null : Number(trimmed);
+                const crf =
+                  parsed !== null && Number.isFinite(parsed)
+                    ? Math.max(0, Math.min(51, Math.round(parsed)))
+                    : null;
                 onUpdateCustomExport({
-                  crf: crf !== null && Number.isFinite(crf) ? crf : null,
+                  crf,
                   video_bitrate_kbps: crf !== null ? null : customExport.video_bitrate_kbps,
                 });
+                e.currentTarget.value = crf === null ? '' : String(crf);
               }}
               disabled={isExporting}
             />
@@ -296,10 +305,10 @@
             placeholder="Optional (e.g. 8000)"
             value={customExport.video_bitrate_kbps ?? ''}
             onchange={(e) => {
-              const br = parseOptionalInt(e.currentTarget.value);
-              onUpdateCustomExport({
-                video_bitrate_kbps: br === null ? null : Math.max(200, Math.min(100000, br)),
-              });
+              const rawBr = parseOptionalInt(e.currentTarget.value);
+              const br = rawBr === null ? null : Math.max(200, Math.min(100000, rawBr));
+              onUpdateCustomExport({ video_bitrate_kbps: br });
+              e.currentTarget.value = br === null ? '' : String(br);
             }}
             disabled={isExporting}
           />
@@ -345,8 +354,8 @@
       <div class="progress-track">
         <div class="progress-fill" style="width: {Math.max(0, Math.min(100, exportProgress))}%"></div>
       </div>
-      <button type="button" class="cancel-btn" onclick={onCancelExport}>
-        Cancel Export
+      <button type="button" class="cancel-btn" onclick={onCancelExport} disabled={isCancelling}>
+        {isCancelling ? 'Cancelling...' : 'Cancel Export'}
       </button>
     </div>
   {:else}
@@ -576,6 +585,8 @@
     font-size: 0.76rem;
     line-height: 1.35;
     word-break: break-word;
+    max-height: 10rem;
+    overflow-y: auto;
   }
 
   .progress-box {

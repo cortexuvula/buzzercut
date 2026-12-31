@@ -18,6 +18,7 @@
 
   interface Props {
     store?: EditorStore;
+    disabled?: boolean;
     // Legacy v1 props retained for compile-safe staging before U8 rewires VideoEditor.svelte
     items?: TimelineItem[];
     selectedIndex?: number;
@@ -28,7 +29,7 @@
     onPlayheadChange?: (clipTime: number) => void;
   }
 
-  let { store }: Props = $props();
+  let { store, disabled = false }: Props = $props();
 
   // Pinned compressor constants matching FFmpeg `sidechaincompress=threshold=0.063:ratio=4:attack=20:release=250` (`2A` / `GE4`)
   const DUCK_THRESHOLD = 0.063;
@@ -458,8 +459,16 @@
   function drawOverlaysCanvas() {
     if (!store || !overlayCanvas) return;
     const dims = store.getEstimatedExportDimensions();
-    const w = Math.max(320, Math.min(1280, dims.width));
-    const h = Math.max(180, Math.round(w / stageAspectRatio));
+    const targetW = Math.max(16, Math.round(dims.width));
+    const targetH = Math.max(16, Math.round(dims.height));
+    // Match exact export pixel resolution up to 1920px longest edge (and scale
+    // proportionally for >2K canvases) so wrapping, font clamps, and aspect ratio
+    // stay parity-locked with exported PNGs.
+    const maxPreviewEdge = 1920;
+    const maxDim = Math.max(targetW, targetH);
+    const previewScale = maxDim > maxPreviewEdge ? maxPreviewEdge / maxDim : 1;
+    const w = Math.max(16, Math.round(targetW * previewScale));
+    const h = Math.max(16, Math.round(targetH * previewScale));
     if (overlayCanvas.width !== w || overlayCanvas.height !== h) {
       overlayCanvas.width = w;
       overlayCanvas.height = h;
@@ -796,7 +805,7 @@
   });
 
   function togglePlay() {
-    if (!store || store.clips.length === 0) return;
+    if (disabled || !store || store.clips.length === 0) return;
     ensureAudioGraph();
     if (store.isPlaying) {
       store.isPlaying = false;
@@ -811,7 +820,7 @@
   }
 
   function stepClip(dir: 1 | -1) {
-    if (!store || store.layout.segments.length === 0) return;
+    if (disabled || !store || store.layout.segments.length === 0) return;
     const curIdx = resolved.primarySegment?.index ?? 0;
     const target = store.layout.segments[curIdx + dir];
     if (target) {
@@ -822,9 +831,15 @@
 
   let activeStageDragCleanup: (() => void) | null = null;
 
+  $effect(() => {
+    if (disabled) {
+      activeStageDragCleanup?.();
+    }
+  });
+
   // Interactive drag / resize for selected overlay on the stage
   function startStageOverlayDrag(mode: 'move' | 'resize', e: PointerEvent) {
-    if (!store || !store.selectedOverlay || !stageFrameEl || e.button !== 0 || store.isPointerDragging) return;
+    if (disabled || !store || !store.selectedOverlay || !stageFrameEl || e.button !== 0 || store.isPointerDragging) return;
     e.preventDefault();
     e.stopPropagation();
     const ov = store.selectedOverlay;
@@ -1066,7 +1081,7 @@
         <canvas bind:this={overlayCanvas} class="overlay-canvas"></canvas>
 
         <!-- Interactive Drag/Resize Handle for Selected Active Overlay -->
-        {#if !trimPreviewState && store.selectedOverlay && store.reelTime >= store.selectedOverlay.start_time && store.reelTime <= store.selectedOverlay.end_time}
+        {#if !disabled && !trimPreviewState && store.selectedOverlay && store.reelTime >= store.selectedOverlay.start_time && store.reelTime <= store.selectedOverlay.end_time}
           {@const ov = store.selectedOverlay}
           <div
             class="overlay-box-handle"
@@ -1096,7 +1111,7 @@
         type="button"
         class="transport-btn"
         onclick={() => stepClip(-1)}
-        disabled={!store || (resolved.primarySegment?.index ?? 0) <= 0}
+        disabled={disabled || !store || (resolved.primarySegment?.index ?? 0) <= 0}
         aria-label="Previous clip"
         title="Previous clip"
       >⏮</button>
@@ -1104,7 +1119,7 @@
         type="button"
         class="transport-btn primary"
         onclick={togglePlay}
-        disabled={!store || store.clips.length === 0 || Boolean(outgoingClip?.clip.missing)}
+        disabled={disabled || !store || store.clips.length === 0 || Boolean(outgoingClip?.clip.missing)}
         aria-label={store?.isPlaying ? 'Pause' : 'Play'}
       >
         {store?.isPlaying ? 'Pause' : 'Play'}
@@ -1113,7 +1128,7 @@
         type="button"
         class="transport-btn"
         onclick={() => stepClip(1)}
-        disabled={!store || (resolved.primarySegment?.index ?? 0) >= store.clips.length - 1}
+        disabled={disabled || !store || (resolved.primarySegment?.index ?? 0) >= store.clips.length - 1}
         aria-label="Next clip"
         title="Next clip"
       >⏭</button>
@@ -1131,11 +1146,11 @@
         step="0.02"
         value={store?.reelTime ?? 0}
         oninput={(e) => {
-          if (!store) return;
+          if (disabled || !store) return;
           store.isPlaying = false;
           store.reelTime = e.currentTarget.valueAsNumber;
         }}
-        disabled={!store || store.totalDuration <= 0}
+        disabled={disabled || !store || store.totalDuration <= 0}
         aria-label="Global reel playhead"
       />
       <div class="time-readout">
