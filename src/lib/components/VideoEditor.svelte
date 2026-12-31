@@ -937,13 +937,15 @@
     gap: 0.55rem;
     min-width: 0;
     min-height: 0;
-    overflow: hidden;
+    overflow-y: auto;
+    overflow-x: hidden;
   }
 
   .preview-slot {
-    flex: 1;
-    min-height: 0;
-    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    flex: 1 0 auto;
+    min-width: 0;
   }
 
   .side-col {
@@ -966,6 +968,11 @@
     .editor-body {
       grid-template-columns: minmax(0, 1fr);
       overflow-y: auto;
+    }
+
+    .workspace-col,
+    .side-col {
+      overflow: visible;
     }
   }
 </style>

@@ -590,6 +590,7 @@
   .main-layout.editor-mode {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: minmax(0, 1fr);
+    overflow: hidden;
   }
 
   .clips-section .placeholder {

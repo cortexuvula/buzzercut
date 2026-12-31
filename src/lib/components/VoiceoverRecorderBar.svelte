@@ -215,7 +215,7 @@
 
   function record() {
     if (busy || disabled || refreshing || !listenersReady || devices.length === 0) return;
-    onUnlockAudio?.();
+    if (!store.voiceoverMuteTimeline) onUnlockAudio?.();
     const token = ++generation;
     activeRecordingId = crypto.getRandomValues(new Uint32Array(4)).join('-');
     error = null;
@@ -358,9 +358,9 @@
     </div>
     <div class="recorder-row options-row">
       <label><input type="checkbox" bind:checked={countdownEnabled} disabled={busy || disabled} /> 3s countdown</label>
-      <label><input type="checkbox" checked={!store.voiceoverMuteTimeline} onchange={(event) => { const hear = event.currentTarget.checked; if (hear) onUnlockAudio?.(); store.voiceoverMuteTimeline = !hear; }} disabled={disabled} /> Hear timeline audio</label>
+      <label><input type="checkbox" checked={!store.voiceoverMuteTimeline} onchange={(event) => { const hear = event.currentTarget.checked; store.voiceoverMuteTimeline = !hear; if (hear) onUnlockAudio?.(); }} disabled={disabled} /> Hear timeline audio</label>
       <span class="session-status" role="status" title={deviceName}>
-        {#if recording}<span class="rec-label">REC</span> Recording to A2
+        {#if recording}<span class="rec-label">REC</span> Recording to A2{#if silent}<span class="signal-hint-inline"> · No signal detected — check microphone</span>{/if}
         {:else if store.voiceoverState === 'countdown'}Starting in {countdown}…
         {:else if store.voiceoverState === 'starting'}Connecting microphone…
         {:else if store.voiceoverState === 'saving'}{discarding ? 'Discarding…' : 'Saving take…'}
@@ -377,14 +377,14 @@
         {/if}
       </div>
     </div>
-    {#if listenerError || error}<p class="error-banner" role="alert">{listenerError ?? error}</p>
-    {:else if silent}<p class="signal-hint" role="status">No signal detected — check microphone</p>{/if}
+    {#if listenerError || error}<p class="error-banner" role="alert">{listenerError ?? error}</p>{/if}
   </section>
 {/if}
 
 <style>
   .recorder-bar {
     flex-shrink: 0;
+    box-sizing: border-box;
     padding: 0.5rem 0.65rem;
     background: var(--bg-secondary);
     border: 1px solid var(--border);
@@ -394,8 +394,6 @@
     flex-direction: column;
     gap: 0.4rem;
     min-width: 0;
-    max-height: 35vh;
-    overflow-y: auto;
   }
   .recorder-bar.recording { border-left-color: var(--danger-text); }
   .recorder-row { display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap; }
@@ -431,9 +429,8 @@
   .session-status { font-size: 0.73rem; color: var(--text-secondary); }
   .rec-label { color: var(--danger-text); font-weight: 800; margin-right: 0.3rem; }
   .recorder-actions { display: flex; gap: 0.4rem; margin-left: auto; }
-  .error-banner, .signal-hint { margin: 0; font-size: 0.74rem; line-height: 1.4; }
-  .error-banner { color: var(--danger-text); background: var(--danger); padding: 0.4rem 0.5rem; border-radius: 4px; }
-  .signal-hint { color: var(--text-secondary); }
+  .error-banner { margin: 0; font-size: 0.74rem; line-height: 1.4; color: var(--danger-text); background: var(--danger); padding: 0.4rem 0.5rem; border-radius: 4px; overflow-wrap: anywhere; }
+  .signal-hint-inline { color: var(--text-secondary); }
   .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
   @keyframes pulse { 50% { opacity: 0.3; } }
   @media (prefers-reduced-motion: reduce) { .recording .rec-dot { animation: none; } .meter-fill { transition: none; } }

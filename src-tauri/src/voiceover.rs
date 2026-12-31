@@ -8,7 +8,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, Sample, SampleFormat, SizedSample, StreamConfig, SupportedStreamConfig};
+use cpal::{
+    BufferSize, Sample, SampleFormat, SizedSample, StreamConfig, SupportedBufferSize,
+    SupportedStreamConfig,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::editor::exporter::{unique_sibling_temp_path, TempFileGuard};
@@ -186,6 +189,37 @@ impl WavPcmMonoWriter {
     }
 }
 
+/// Convert any CPAL PCM sample type to normalized `f32` in `[-1.0, 1.0]`.
+trait PcmSampleToF32: Sample {
+    fn to_normalized_f32(self) -> f32;
+}
+
+macro_rules! impl_pcm_sample_to_f32_via_dasp {
+    ($($t:ty),+ $(,)?) => {
+        $(
+            impl PcmSampleToF32 for $t {
+                #[inline]
+                fn to_normalized_f32(self) -> f32 {
+                    f32::from_sample(self)
+                }
+            }
+        )+
+    };
+}
+
+impl_pcm_sample_to_f32_via_dasp!(f32, f64, i8, i16, i32, i64, u8, u16, cpal::U24, u32, u64);
+
+impl PcmSampleToF32 for cpal::I24 {
+    #[inline]
+    fn to_normalized_f32(self) -> f32 {
+        // Sign-extend from bit 23 so un-sign-extended 24-in-32 ALSA/PulseAudio
+        // passthrough (upper byte 0x00 on negative samples) decodes accurately
+        // instead of clipping to +1.0.
+        let signed = (self.inner() << 8) >> 8;
+        (signed as f32) / 8_388_608.0
+    }
+}
+
 /// Non-blocking PCM sink passed to capture backends.
 ///
 /// Audio callbacks must never block or perform disk I/O. Frames are downmixed
@@ -225,8 +259,7 @@ impl VoiceoverPcmSink {
     /// without an intermediate `Vec<f32>` allocation on the audio callback thread.
     fn push_interleaved_samples<T>(&self, interleaved: &[T])
     where
-        T: Sample,
-        f32: FromSample<T>,
+        T: PcmSampleToF32,
     {
         if interleaved.is_empty()
             || self.aborted.load(Ordering::Acquire)
@@ -244,7 +277,7 @@ impl VoiceoverPcmSink {
         for frame in interleaved.chunks_exact(ch) {
             let mut sum = 0.0_f32;
             for &raw in frame {
-                let s = f32::from_sample(raw);
+                let s = raw.to_normalized_f32();
                 sum += if s.is_finite() { s } else { 0.0 };
             }
             let avg = (sum * inv_ch).clamp(-1.0, 1.0);
@@ -894,9 +927,10 @@ where
         let format_rank: u8 = match fmt {
             SampleFormat::F32 => 0,
             SampleFormat::I16 => 1,
-            SampleFormat::I24 | SampleFormat::I32 => 2,
-            SampleFormat::F64 => 3,
-            _ => 4,
+            SampleFormat::I32 => 2,
+            SampleFormat::I24 => 3,
+            SampleFormat::F64 => 4,
+            _ => 5,
         };
         let target_rate = if range.min_sample_rate() <= 48_000 && range.max_sample_rate() >= 48_000
         {
@@ -921,7 +955,7 @@ where
             _ => 2,
         };
         let rank = InputConfigRank {
-            low_bit_depth: u8::from(format_rank > 3),
+            low_bit_depth: u8::from(format_rank > 4),
             low_sample_rate: u8::from(rate_tier == 3),
             format_rank,
             rate_tier,
@@ -948,11 +982,58 @@ fn should_fallback_to_supported_configs(err: &cpal::Error) -> bool {
     )
 }
 
+/// When a device's default input format is `I24` (where 24-in-32 passthrough can vary across
+/// drivers), prefer an `F32` or `I16` configuration from `supported_input_configs()` if available,
+/// falling back to `default_cfg` if only `I24` or lower-quality formats are supported.
+fn prefer_f32_or_i16_over_i24_default<I>(
+    default_cfg: SupportedStreamConfig,
+    ranges: I,
+) -> SupportedStreamConfig
+where
+    I: IntoIterator<Item = cpal::SupportedStreamConfigRange>,
+{
+    if default_cfg.sample_format() != SampleFormat::I24 {
+        return default_cfg;
+    }
+    if let Some(best) = select_best_pcm_input_config(ranges) {
+        if matches!(best.sample_format(), SampleFormat::F32 | SampleFormat::I16) {
+            return best;
+        }
+    }
+    default_cfg
+}
+
+/// Target capture fragment size (~45 ms) for Linux PulseAudio / `pipewire-pulse`.
+///
+/// CPAL 0.18 maps `BufferSize::Default` on PulseAudio to `fragment_size = u32::MAX`
+/// (which defaults to ~2s in PulseAudio / `pipewire-pulse`, stalling startup and causing
+/// multi-second bursts), while `BufferSize::Fixed(frames)` sets both `fragment_size` and
+/// `max_length` to `frames` with `adjust_latency = true`. Clamping to `[1024, 4096]` frames
+/// keeps callbacks smooth (~22 Hz) while staying >= PipeWire's default 1024-frame quantum
+/// and avoiding single-fragment overruns.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn pulseaudio_capture_buffer_size(sample_rate: u32, supported: SupportedBufferSize) -> BufferSize {
+    match supported {
+        SupportedBufferSize::Range { min, max } if min <= max && max > 0 => {
+            let target = ((u64::from(sample_rate) * 45) / 1000).clamp(1024, 4096) as u32;
+            let clamped = target.clamp(min.max(1), max);
+            BufferSize::Fixed(clamped)
+        }
+        _ => BufferSize::Default,
+    }
+}
+
 /// Negotiate a supported PCM input stream config: try `default_input_config()` first,
 /// then fall back to `supported_input_configs()` preferring F32/I16 at 48 kHz / 44.1 kHz.
 fn negotiate_pcm_input_config(device: &cpal::Device) -> AppResult<SupportedStreamConfig> {
     let unsupported_default_fmt = match retry_on_device_busy(|| device.default_input_config()) {
         Ok(default_cfg) => {
+            if default_cfg.sample_format() == SampleFormat::I24 {
+                if let Ok(ranges) = retry_on_device_busy(|| device.supported_input_configs()) {
+                    return Ok(prefer_f32_or_i16_over_i24_default(default_cfg, ranges));
+                }
+                return Ok(default_cfg);
+            }
             if is_supported_pcm_format(default_cfg.sample_format()) {
                 return Ok(default_cfg);
             }
@@ -991,8 +1072,7 @@ fn build_pcm_stream<T>(
     sink: VoiceoverPcmSink,
 ) -> AppResult<cpal::Stream>
 where
-    T: SizedSample + Sample,
-    f32: FromSample<T>,
+    T: SizedSample + PcmSampleToF32,
 {
     retry_on_device_busy(|| {
         let data_sink = sink.clone();
@@ -1109,7 +1189,23 @@ impl AudioCaptureBackend for CpalCaptureBackend {
 
                     let supported = negotiate_pcm_input_config(&device)?;
                     let sample_format = supported.sample_format();
-                    let stream_config: StreamConfig = supported.into();
+                    let stream_config: StreamConfig = {
+                        #[cfg(target_os = "linux")]
+                        {
+                            let mut cfg: StreamConfig = supported.into();
+                            if host.id() == cpal::HostId::PulseAudio {
+                                cfg.buffer_size = pulseaudio_capture_buffer_size(
+                                    cfg.sample_rate,
+                                    *supported.buffer_size(),
+                                );
+                            }
+                            cfg
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            supported.into()
+                        }
+                    };
                     let sample_rate = stream_config.sample_rate;
                     let channels = usize::from(stream_config.channels);
 
@@ -1787,5 +1883,174 @@ mod tests {
             levels[1]
         );
         assert_eq!(levels[1].peak, 0.0);
+    }
+
+    #[test]
+    fn test_pulseaudio_capture_buffer_size_targets_45ms_and_clamps_range() {
+        let wide = SupportedBufferSize::Range {
+            min: 1,
+            max: 524_288,
+        };
+        assert_eq!(
+            pulseaudio_capture_buffer_size(48_000, wide),
+            BufferSize::Fixed(2_160)
+        );
+        assert_eq!(
+            pulseaudio_capture_buffer_size(44_100, wide),
+            BufferSize::Fixed(1_984)
+        );
+        // 16 kHz * 45ms = 720, clamped up to 1024 to avoid shrinking PipeWire quantum.
+        assert_eq!(
+            pulseaudio_capture_buffer_size(16_000, wide),
+            BufferSize::Fixed(1_024)
+        );
+        // High sample rates cap at 4096 frames.
+        assert_eq!(
+            pulseaudio_capture_buffer_size(192_000, wide),
+            BufferSize::Fixed(4_096)
+        );
+        // Clamped to device range upper and lower bounds.
+        assert_eq!(
+            pulseaudio_capture_buffer_size(48_000, SupportedBufferSize::Range { min: 1, max: 512 }),
+            BufferSize::Fixed(512)
+        );
+        assert_eq!(
+            pulseaudio_capture_buffer_size(
+                48_000,
+                SupportedBufferSize::Range {
+                    min: 4_096,
+                    max: 8_192,
+                }
+            ),
+            BufferSize::Fixed(4_096)
+        );
+        // Non-Range and invalid ranges fall back to Default.
+        assert_eq!(
+            pulseaudio_capture_buffer_size(48_000, SupportedBufferSize::Unknown),
+            BufferSize::Default
+        );
+        assert_eq!(
+            pulseaudio_capture_buffer_size(48_000, SupportedBufferSize::Range { min: 0, max: 0 }),
+            BufferSize::Default
+        );
+        assert_eq!(
+            pulseaudio_capture_buffer_size(
+                48_000,
+                SupportedBufferSize::Range {
+                    min: 2_048,
+                    max: 1_024,
+                }
+            ),
+            BufferSize::Default
+        );
+    }
+
+    #[test]
+    fn test_i24_sign_extension_decodes_unsign_extended_negative_samples() {
+        let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<i16>>(4);
+        let aborted = Arc::new(AtomicBool::new(false));
+        let cancel_writer = Arc::new(AtomicBool::new(false));
+        let fatal_error = Arc::new(Mutex::new(None));
+        let (event_tx, _event_rx) = tokio::sync::mpsc::channel(4);
+        let sink = VoiceoverPcmSink::new(pcm_tx, 1, aborted, cancel_writer, fatal_error, event_tx);
+
+        // Un-sign-extended 24-in-32 values (upper byte 0x00 even when bit 23 is set):
+        // - 0x00C0_0000 => -4_194_304 (-0.5)
+        // - 0x0080_0000 => -8_388_608 (-1.0)
+        // - 0x00FF_FFFF => -1 (~0.0)
+        // - 0x0040_0000 => +4_194_304 (+0.5)
+        // - 0xFFC0_0000 => already sign-extended -4_194_304 (-0.5)
+        let samples = [
+            cpal::I24::new_unchecked(0x00C0_0000),
+            cpal::I24::new_unchecked(0x0080_0000),
+            cpal::I24::new_unchecked(0x00FF_FFFF),
+            cpal::I24::new_unchecked(0x0040_0000),
+            cpal::I24::new_unchecked(-4_194_304),
+        ];
+        sink.push_interleaved_samples(&samples);
+
+        let mono = pcm_rx.try_recv().unwrap();
+        assert_eq!(mono.len(), 5);
+        assert!(
+            (mono[0] - (-16_384)).abs() <= 1,
+            "Expected -0.5 (~-16384), got {}",
+            mono[0]
+        );
+        assert_eq!(mono[1], i16::MIN, "Expected -1.0 (i16::MIN)");
+        assert_eq!(mono[2], 0, "Expected -1 LSB (~0)");
+        assert!(
+            (mono[3] - 16_384).abs() <= 1,
+            "Expected +0.5 (~+16384), got {}",
+            mono[3]
+        );
+        assert!(
+            (mono[4] - (-16_384)).abs() <= 1,
+            "Expected sign-extended -0.5 (~-16384), got {}",
+            mono[4]
+        );
+    }
+
+    #[test]
+    fn test_prefer_f32_or_i16_over_i24_default() {
+        use cpal::SupportedStreamConfigRange;
+
+        let default_i24 =
+            SupportedStreamConfig::new(1, 48_000, SupportedBufferSize::Unknown, SampleFormat::I24);
+        let picked = prefer_f32_or_i16_over_i24_default(
+            default_i24,
+            [
+                SupportedStreamConfigRange::new(
+                    1,
+                    48_000,
+                    48_000,
+                    SupportedBufferSize::Unknown,
+                    SampleFormat::I24,
+                ),
+                SupportedStreamConfigRange::new(
+                    1,
+                    48_000,
+                    48_000,
+                    SupportedBufferSize::Unknown,
+                    SampleFormat::I16,
+                ),
+                SupportedStreamConfigRange::new(
+                    1,
+                    48_000,
+                    48_000,
+                    SupportedBufferSize::Unknown,
+                    SampleFormat::F32,
+                ),
+            ],
+        );
+        assert_eq!(picked.sample_format(), SampleFormat::F32);
+        assert_eq!(picked.sample_rate(), 48_000);
+
+        // Falls back to I24 default when only I24 (or low-rate) formats are offered.
+        let kept_i24 = prefer_f32_or_i16_over_i24_default(
+            default_i24,
+            [SupportedStreamConfigRange::new(
+                1,
+                48_000,
+                48_000,
+                SupportedBufferSize::Unknown,
+                SampleFormat::I24,
+            )],
+        );
+        assert_eq!(kept_i24.sample_format(), SampleFormat::I24);
+
+        // Non-I24 defaults are returned unchanged.
+        let default_i16 =
+            SupportedStreamConfig::new(2, 44_100, SupportedBufferSize::Unknown, SampleFormat::I16);
+        let kept_i16 = prefer_f32_or_i16_over_i24_default(
+            default_i16,
+            [SupportedStreamConfigRange::new(
+                1,
+                48_000,
+                48_000,
+                SupportedBufferSize::Unknown,
+                SampleFormat::F32,
+            )],
+        );
+        assert_eq!(kept_i16, default_i16);
     }
 }

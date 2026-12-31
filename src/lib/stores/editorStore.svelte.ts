@@ -354,6 +354,8 @@ export class EditorStore {
   private saveChain: Promise<void> = Promise.resolve();
   private inFlightThumbs = new Set<string>();
   private inFlightWaves = new Set<string>();
+  private lastVoiceoverReportedElapsed = -1;
+  private lastSyncedClockOriginMs: number | null = null;
 
   readonly layout: TimelineLayout = $derived(
     computeTimelineLayout(this.clips, this.transitions, this.getEstimatedExportFps())
@@ -363,6 +365,8 @@ export class EditorStore {
 
   getVoiceoverCaptureElapsed(nowMs: number): number {
     if (this.voiceoverState !== 'recording' || this.voiceoverClockOriginMs === null) {
+      this.lastVoiceoverReportedElapsed = -1;
+      this.lastSyncedClockOriginMs = null;
       return this.voiceoverElapsed;
     }
     const elapsed = Math.max(0, (nowMs - this.voiceoverClockOriginMs) / 1000);
@@ -371,13 +375,36 @@ export class EditorStore {
   }
 
   syncVoiceoverElapsed(elapsedSecs: number, nowMs: number) {
-    if (this.voiceoverState !== 'recording' || !Number.isFinite(elapsedSecs) || elapsedSecs < 0) return;
+    if (
+      this.voiceoverState !== 'recording' ||
+      this.voiceoverClockOriginMs === null ||
+      !Number.isFinite(elapsedSecs) ||
+      elapsedSecs < 0
+    ) {
+      return;
+    }
+    // Reset tracker whenever a new take establishes a fresh voiceoverClockOriginMs.
+    if (this.voiceoverClockOriginMs !== this.lastSyncedClockOriginMs) {
+      this.lastVoiceoverReportedElapsed = -1;
+      this.lastSyncedClockOriginMs = this.voiceoverClockOriginMs;
+    }
     const projected = this.getVoiceoverCaptureElapsed(nowMs);
-    // Slew the local clock smoothly toward PCM sample time in both directions
-    // without jittering the playhead on bursty IPC events. Capture time must never move backwards.
-    const correction = Math.max(-0.01, Math.min(0.01, (elapsedSecs - projected) * 0.2));
+    // Ignore stale timeout-flush events whose PCM elapsed time has not advanced,
+    // so bursty capture callbacks never drag the local playhead clock backwards.
+    if (elapsedSecs <= this.lastVoiceoverReportedElapsed + 1e-6) {
+      return;
+    }
+    this.lastVoiceoverReportedElapsed = elapsedSecs;
+
+    const delta = elapsedSecs - projected;
+    if (Math.abs(delta) < 0.015) return;
+    // Slew gently toward PCM sample time; keep backward slews tiny (<1/4 frame)
+    // so monotonic playhead motion never stalls or jumps backwards.
+    const correction = Math.max(-0.004, Math.min(0.015, delta * 0.15));
     const corrected = Math.max(0, projected + correction);
-    this.voiceoverClockOriginMs = nowMs - corrected * 1000;
+    const nextOriginMs = nowMs - corrected * 1000;
+    this.voiceoverClockOriginMs = nextOriginMs;
+    this.lastSyncedClockOriginMs = nextOriginMs;
     this.voiceoverElapsed = Math.max(this.voiceoverElapsed, corrected);
   }
 
