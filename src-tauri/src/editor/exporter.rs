@@ -1103,13 +1103,15 @@ impl Exporter {
             "-show_frames",
             "-read_intervals",
             "%+#1",
-            "-i",
-            path_str,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        ]);
+        if let Some(demuxer) = detect_image_format(path).ffprobe_demuxer() {
+            cmd.args(["-f", demuxer]);
+        }
+        cmd.args(["-i", path_str])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
 
         #[cfg(windows)]
         cmd.creation_flags(0x08000000);
@@ -2352,6 +2354,18 @@ impl DetectedImageFormat {
             Self::Bmp => Some("bmp"),
             Self::Tiff => Some("tiff"),
             Self::Gif | Self::Unknown => None,
+        }
+    }
+
+    fn ffprobe_demuxer(self) -> Option<&'static str> {
+        match self {
+            Self::Gif => Some("gif"),
+            Self::Png => Some("png_pipe"),
+            Self::Jpeg => Some("jpeg_pipe"),
+            Self::Webp => Some("webp_pipe"),
+            Self::Bmp => Some("bmp_pipe"),
+            Self::Tiff => Some("tiff_pipe"),
+            Self::Unknown => None,
         }
     }
 }
