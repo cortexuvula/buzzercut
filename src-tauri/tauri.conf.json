@@ -1,6 +1,6 @@
 {
   "productName": "BuzzerCut",
-  "version": "0.10.2",
+  "version": "0.10.3",
   "identifier": "me.buzzercut.app",
   "build": {
     "frontendDist": "../dist",
