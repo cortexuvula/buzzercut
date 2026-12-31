@@ -341,7 +341,8 @@ fn mime_type_for_path(video_path: &Path) -> &'static str {
         Some("ts") => "video/mp2t",
         Some("mp3") => "audio/mpeg",
         Some("wav") => "audio/wav",
-        Some("m4a") | Some("aac") => "audio/mp4",
+        Some("m4a") => "audio/mp4",
+        Some("aac") => "audio/aac",
         Some("flac") => "audio/flac",
         Some("oga") => "audio/ogg",
         Some("opus") => "audio/opus",
@@ -1392,6 +1393,33 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_audio_assets_keep_raw_aac_and_mp4_mime_types_distinct() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut server = VideoServer::new();
+        for (name, mime) in [("RAW.AAC", "audio/aac"), ("track.m4a", "audio/mp4")] {
+            let path = temp_dir.path().join(name);
+            std::fs::write(&path, b"audio bytes").unwrap();
+            let (_, url) = server.register_asset(path).unwrap();
+            let port = server.port;
+            let (_, request_path) = url
+                .strip_prefix("http://")
+                .unwrap()
+                .split_once('/')
+                .unwrap();
+            let response = send_request_full(
+                port,
+                &format!("GET /{request_path} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+            );
+            assert!(response.status.contains("200"));
+            assert_eq!(
+                response.headers.get("content-type").map(String::as_str),
+                Some(mime)
+            );
+            assert_eq!(response.body, b"audio bytes");
         }
     }
 }

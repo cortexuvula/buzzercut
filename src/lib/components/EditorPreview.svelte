@@ -6,6 +6,7 @@
     resolveReelTime,
     type ResolvedReelState,
   } from '$lib/editor/timelineMath';
+  import { transitionPreviewStyles } from '$lib/editor/transitionPreview';
   import { renderOverlayToContext } from '$lib/editor/overlayRenderer';
   import type {
     ColorAdjustments,
@@ -13,7 +14,6 @@
     FramingMode,
     NleTimelineItem,
     TimelineItem,
-    TransitionKind,
   } from '$lib/types';
 
   interface Props {
@@ -121,7 +121,11 @@
     const x = Math.min(rw - cw, Math.floor(rw * crop.x));
     const y = Math.min(rh - ch, Math.floor(rh * crop.y));
     const target = store?.getEstimatedExportDimensions() ?? { width: 1920, height: 1080 };
-    const dar = cw / ch;
+    const sar = item.clip.sample_aspect_ratio;
+    const pixelAspect = sar && sar[0] > 0 && sar[1] > 0
+      ? quarterTurn ? sar[1] / sar[0] : sar[0] / sar[1]
+      : 1;
+    const dar = cw / ch * pixelAspect;
     const wider = dar >= target.width / target.height;
     const fw = cover
       ? wider ? 2 * Math.ceil(target.height * dar / 2) : target.width
@@ -152,57 +156,11 @@
     return item && !isColorIdentity(item.color) ? `filter: url(#${filterId});` : '';
   }
 
-  function transitionDeckStyles(
-    kind: TransitionKind | null,
-    p: number
-  ): { outStyle: string; inStyle: string } {
-    if (!kind || kind === 'cut') {
-      return { outStyle: 'opacity: 1;', inStyle: 'opacity: 0; pointer-events: none;' };
-    }
-    switch (kind) {
-      case 'fade':
-        return {
-          outStyle: 'opacity: 1;',
-          inStyle: `opacity: ${p.toFixed(4)};`,
-        };
-      case 'fade_black':
-      case 'fade_white':
-        return {
-          outStyle: `opacity: ${Math.max(0, 1 - 2 * p).toFixed(4)};`,
-          inStyle: `opacity: ${Math.max(0, 2 * p - 1).toFixed(4)};`,
-        };
-      case 'wipe_left':
-        return {
-          outStyle: 'opacity: 1;',
-          inStyle: `opacity: 1; clip-path: inset(0 0 0 ${((1 - p) * 100).toFixed(2)}%);`,
-        };
-      case 'wipe_right':
-        return {
-          outStyle: 'opacity: 1;',
-          inStyle: `opacity: 1; clip-path: inset(0 ${((1 - p) * 100).toFixed(2)}% 0 0);`,
-        };
-      case 'slide_left':
-        return {
-          outStyle: `opacity: 1; transform: translateX(${(-p * 100).toFixed(2)}%);`,
-          inStyle: `opacity: 1; transform: translateX(${((1 - p) * 100).toFixed(2)}%);`,
-        };
-      case 'slide_right':
-        return {
-          outStyle: `opacity: 1; transform: translateX(${(p * 100).toFixed(2)}%);`,
-          inStyle: `opacity: 1; transform: translateX(${(-(1 - p) * 100).toFixed(2)}%);`,
-        };
-      case 'zoom_in':
-        return {
-          outStyle: `opacity: ${(1 - p).toFixed(4)}; transform: scale(${(1 + p * 0.25).toFixed(4)});`,
-          inStyle: `opacity: ${p.toFixed(4)}; transform: scale(${(0.8 + p * 0.2).toFixed(4)});`,
-        };
-    }
-  }
-
   const deckTransitionStyles = $derived.by(() => {
     const active = resolved.activeTransition;
-    if (!active) return transitionDeckStyles(null, 0);
-    return transitionDeckStyles(active.transition.kind, active.progress);
+    const dims = store?.getEstimatedExportDimensions() ?? { width: 1920, height: 1080 };
+    return transitionPreviewStyles(active?.transition.kind ?? null, active?.progress ?? 0,
+      dims.width, dims.height);
   });
 
   function ensureAudioGraph() {
@@ -745,6 +703,13 @@
           values="1 0 1.574800 0 -0.787400  1 -0.187324 -0.468124 0 0.327724  1 1.855600 0 0 -0.927800  0 0 0 1 0"
         />
       </filter>
+      <filter id="xfade-range" color-interpolation-filters="sRGB" x="0%" y="0%" width="100%" height="100%">
+        <feComponentTransfer>
+          <feFuncR type="linear" slope="1" intercept={deckTransitionStyles.backgroundOffset} />
+          <feFuncG type="linear" slope="1" intercept={deckTransitionStyles.backgroundOffset} />
+          <feFuncB type="linear" slope="1" intercept={deckTransitionStyles.backgroundOffset} />
+        </feComponentTransfer>
+      </filter>
     </defs>
   </svg>
 
@@ -779,57 +744,63 @@
           <p class="empty-hint">{outgoingClip.clip.file_name} was moved or deleted from disk.</p>
         </div>
       {:else}
-        <!-- Physical decks exchange roles at boundaries, retaining decoded incoming media. -->
-        <div class="deck-layer" class:incoming={primaryDeckIsB} style="{primaryDeckIsB ? deckTransitionStyles.inStyle : deckTransitionStyles.outStyle} {colorStyle(deckAClip, 'clip-eq-deckA')}">
-          {#if store.framingMode === 'blur_fill' && deckASrc}
-            <div class="blurred-layer" style={blurStyle}>
-              <div class="crop-frame" style={cropFrameStyle(deckAClip, true)}>
-                <video bind:this={bgA} src={deckASrc} crossorigin="anonymous" muted playsinline tabindex="-1" aria-hidden="true" class="video-fg" style={clipVideoStyle(deckAClip, true)}><track kind="captions" /></video>
-              </div>
-            </div>
-          {/if}
-          <div class="crop-frame" style={cropFrameStyle(deckAClip, coverForeground)}>
-            <video
-              bind:this={deckA}
-              src={deckASrc || undefined}
-              crossorigin="anonymous"
-              playsinline
-              preload="auto"
-              class="video-fg"
-              style={clipVideoStyle(deckAClip, coverForeground)}
-              onerror={() => { if (!primaryDeckIsB && deckASrc) playbackError = 'Unable to decode clip preview.'; }}
-              onloadedmetadata={() => { playbackError = null; }}
-            >
-              <track kind="captions" />
-            </video>
-          </div>
-        </div>
-
-        <div class="deck-layer" class:incoming={!primaryDeckIsB} style="{primaryDeckIsB ? deckTransitionStyles.outStyle : deckTransitionStyles.inStyle} {colorStyle(deckBClip, 'clip-eq-deckB')}">
-          {#if deckBSrc}
-            {#if store.framingMode === 'blur_fill'}
-              <div class="blurred-layer" style={blurStyle}>
-                <div class="crop-frame" style={cropFrameStyle(deckBClip, true)}>
-                  <video bind:this={bgB} src={deckBSrc} crossorigin="anonymous" muted playsinline tabindex="-1" aria-hidden="true" class="video-fg" style={clipVideoStyle(deckBClip, true)}><track kind="captions" /></video>
+        <div class="transition-scene" style="background: {stageBackdropColor}; {deckTransitionStyles.backgroundOffset !== 0 ? 'filter: url(#xfade-range);' : ''}">
+          <!-- Physical decks exchange roles at boundaries, retaining decoded incoming media. -->
+          <div class="deck-layer" class:incoming={primaryDeckIsB} style={primaryDeckIsB ? deckTransitionStyles.inStyle : deckTransitionStyles.outStyle}>
+            <div class="media-layer" style={colorStyle(deckAClip, 'clip-eq-deckA')}>
+              {#if store.framingMode === 'blur_fill' && deckASrc}
+                <div class="blurred-layer" style={blurStyle}>
+                  <div class="crop-frame" style={cropFrameStyle(deckAClip, true)}>
+                    <video bind:this={bgA} src={deckASrc} crossorigin="anonymous" muted playsinline tabindex="-1" aria-hidden="true" class="video-fg" style={clipVideoStyle(deckAClip, true)}><track kind="captions" /></video>
+                  </div>
                 </div>
+              {/if}
+              <div class="crop-frame" style={cropFrameStyle(deckAClip, coverForeground)}>
+                <video
+                  bind:this={deckA}
+                  src={deckASrc || undefined}
+                  crossorigin="anonymous"
+                  playsinline
+                  preload="auto"
+                  class="video-fg"
+                  style={clipVideoStyle(deckAClip, coverForeground)}
+                  onerror={() => { if (!primaryDeckIsB && deckASrc) playbackError = 'Unable to decode clip preview.'; }}
+                  onloadedmetadata={() => { playbackError = null; }}
+                >
+                  <track kind="captions" />
+                </video>
               </div>
-            {/if}
-            <div class="crop-frame" style={cropFrameStyle(deckBClip, coverForeground)}>
-              <video
-                bind:this={deckB}
-                src={deckBSrc}
-                crossorigin="anonymous"
-                playsinline
-                preload="auto"
-                class="video-fg"
-                style={clipVideoStyle(deckBClip, coverForeground)}
-                onerror={() => { if (primaryDeckIsB) playbackError = 'Unable to decode clip preview.'; }}
-                onloadedmetadata={() => { playbackError = null; }}
-              >
-                <track kind="captions" />
-              </video>
             </div>
-          {/if}
+          </div>
+
+          <div class="deck-layer" class:incoming={!primaryDeckIsB} style={primaryDeckIsB ? deckTransitionStyles.outStyle : deckTransitionStyles.inStyle}>
+            <div class="media-layer" style={colorStyle(deckBClip, 'clip-eq-deckB')}>
+              {#if deckBSrc}
+                {#if store.framingMode === 'blur_fill'}
+                  <div class="blurred-layer" style={blurStyle}>
+                    <div class="crop-frame" style={cropFrameStyle(deckBClip, true)}>
+                      <video bind:this={bgB} src={deckBSrc} crossorigin="anonymous" muted playsinline tabindex="-1" aria-hidden="true" class="video-fg" style={clipVideoStyle(deckBClip, true)}><track kind="captions" /></video>
+                    </div>
+                  </div>
+                {/if}
+                <div class="crop-frame" style={cropFrameStyle(deckBClip, coverForeground)}>
+                  <video
+                    bind:this={deckB}
+                    src={deckBSrc}
+                    crossorigin="anonymous"
+                    playsinline
+                    preload="auto"
+                    class="video-fg"
+                    style={clipVideoStyle(deckBClip, coverForeground)}
+                    onerror={() => { if (primaryDeckIsB) playbackError = 'Unable to decode clip preview.'; }}
+                    onloadedmetadata={() => { playbackError = null; }}
+                  >
+                    <track kind="captions" />
+                  </video>
+                </div>
+              {/if}
+            </div>
+          </div>
         </div>
 
         <!-- Live WYSIWYG Canvas Overlay Layer -->
@@ -978,6 +949,17 @@
     z-index: 1;
     overflow: hidden;
     background: #000;
+  }
+
+  .transition-scene {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+  }
+
+  .media-layer {
+    position: absolute;
+    inset: 0;
   }
 
   .deck-layer.incoming {

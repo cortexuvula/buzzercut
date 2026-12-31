@@ -111,7 +111,7 @@ pub fn thumbnail_cache_path(
     canonical_path: &Path,
     count: u32,
 ) -> AppResult<PathBuf> {
-    let variant = format!("thumb_v1_n{count}");
+    let variant = format!("thumb_v2_n{count}");
     let key = cache_key_for_media(canonical_path, &variant)?;
     Ok(editor_cache_dir(clips_dir).join(format!("{key}.jpg")))
 }
@@ -122,7 +122,7 @@ pub fn waveform_cache_path(
     canonical_path: &Path,
     bins: u32,
 ) -> AppResult<PathBuf> {
-    let variant = format!("wave_v1_b{bins}");
+    let variant = format!("wave_v2_b{bins}");
     let key = cache_key_for_media(canonical_path, &variant)?;
     Ok(editor_cache_dir(clips_dir).join(format!("{key}.peaks.json")))
 }
@@ -216,9 +216,9 @@ pub async fn generate_thumbnail_strip(
     } else {
         0.1
     };
-    let sample_fps = (f64::from(clamped_count) / safe_dur).clamp(0.01, 60.0);
+    let sample_fps = (f64::from(clamped_count) / safe_dur).min(60.0);
     let vf = format!(
-        "fps={sample_fps:.6},scale={tile_w}:{tile_h}:force_original_aspect_ratio=decrease,pad={tile_w}:{tile_h}:(ow-iw)/2:(oh-ih)/2:color=black,tile={clamped_count}x1"
+        "fps={sample_fps:.12},scale=w='if(gte(dar,{tile_w}/{tile_h}),{tile_w},max(2,2*floor({tile_h}*dar/2)))':h='if(gte(dar,{tile_w}/{tile_h}),max(2,2*floor({tile_w}/dar/2)),{tile_h})',setsar=1,pad={tile_w}:{tile_h}:(ow-iw)/2:(oh-ih)/2:color=black,tile={clamped_count}x1"
     );
 
     let mut cmd = Command::new(crate::util::resolve_binary("ffmpeg"));
@@ -312,6 +312,7 @@ pub async fn generate_waveform_peaks(
         })?;
 
         let mut cmd = Command::new(crate::util::resolve_binary("ffmpeg"));
+        let duration_arg = format!("{:.6}", duration.max(0.05));
         cmd.args([
             "-hide_banner",
             "-nostdin",
@@ -320,6 +321,10 @@ pub async fn generate_waveform_peaks(
             "-i",
             source_str,
             "-vn",
+            "-af",
+            "aresample=8000:async=1:first_pts=0",
+            "-t",
+            &duration_arg,
             "-ac",
             "1",
             "-ar",

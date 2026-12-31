@@ -1,6 +1,7 @@
 import { api } from '$lib/api';
 import {
   clipEffectiveDuration,
+  clampTrimEdit,
   computeSplitPoint,
   computeTimelineLayout,
   resolveTimelineFps,
@@ -779,7 +780,15 @@ export class EditorStore {
   ) {
     if (coalesce) this.beginTransaction();
     else this.pushUndo();
-    this.clips = this.clips.map((c) => (c.uid === uid ? { ...c, ...patch } : c));
+    this.clips = this.clips.map((c) => {
+      if (c.uid !== uid) return c;
+      const next = { ...c, ...patch };
+      if (patch.trim_start !== undefined || patch.trim_end !== undefined) {
+        Object.assign(next, clampTrimEdit(next.trim_start, next.trim_end, c.clip.duration,
+          patch.trim_start !== undefined && patch.trim_end === undefined));
+      }
+      return next;
+    });
     this.clampPlayhead();
     if (!coalesce) this.scheduleSave();
   }
@@ -825,7 +834,15 @@ export class EditorStore {
   ) {
     if (coalesce) this.beginTransaction();
     else this.pushUndo();
-    this.audioClips = this.audioClips.map((a) => (a.uid === uid ? { ...a, ...patch } : a));
+    this.audioClips = this.audioClips.map((a) => {
+      if (a.uid !== uid) return a;
+      const next = { ...a, ...patch };
+      if (patch.trim_start !== undefined || patch.trim_end !== undefined) {
+        Object.assign(next, clampTrimEdit(next.trim_start, next.trim_end, a.audio.duration,
+          patch.trim_start !== undefined && patch.trim_end === undefined));
+      }
+      return next;
+    });
     if (!coalesce) this.scheduleSave();
   }
 
@@ -997,8 +1014,15 @@ export class EditorStore {
     const first = this.clips.find((c) => !c.clip.missing);
     if (first && first.clip.width > 0 && first.clip.height > 0) {
       const rot = ((first.rotation % 360) + 360) % 360;
-      const w = rot === 90 || rot === 270 ? first.clip.height : first.clip.width;
-      const h = rot === 90 || rot === 270 ? first.clip.width : first.clip.height;
+      const quarterTurn = rot === 90 || rot === 270;
+      let w = quarterTurn ? first.clip.height : first.clip.width;
+      let h = quarterTurn ? first.clip.width : first.clip.height;
+      const sar = first.clip.sample_aspect_ratio;
+      if (sar && sar[0] > 0 && sar[1] > 0) {
+        const ratio = quarterTurn ? sar[1] / sar[0] : sar[0] / sar[1];
+        if (ratio > 1) w = Math.max(2, Math.round(w * ratio));
+        else if (ratio < 1) h = Math.max(2, Math.round(h / ratio));
+      }
       return {
         width: w % 2 === 0 ? w : w + 1,
         height: h % 2 === 0 ? h : h + 1,

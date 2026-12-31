@@ -417,8 +417,21 @@ pub fn build_nle_filter_complex(
         });
     }
 
-    let effective_boundary =
-        compute_effective_boundary_transitions(&quantized_durations, &validated_transitions);
+    let effective_boundary: Vec<(TransitionKind, f64)> =
+        compute_effective_boundary_transitions(&quantized_durations, &validated_transitions)
+            .into_iter()
+            .map(|(kind, duration)| {
+                let duration = (duration * target_fps).round() / target_fps;
+                (
+                    if duration > 0.0 {
+                        kind
+                    } else {
+                        TransitionKind::Cut
+                    },
+                    duration,
+                )
+            })
+            .collect();
     let effective_transitions: Vec<f64> = effective_boundary.iter().map(|&(_, d)| d).collect();
 
     // Precompute exact timeline duration (matching the xfade offset rounding below).
@@ -427,8 +440,7 @@ pub fn build_nle_filter_complex(
         for i in 1..clips.len() {
             let (kind, fade) = effective_boundary[i - 1];
             if kind != TransitionKind::Cut && fade > 0.0 {
-                let max_offset = ((dur - 0.001).max(0.0) * 1_000.0).floor() / 1_000.0;
-                let offset = (((dur - fade) * 1_000.0).round() / 1_000.0).clamp(0.0, max_offset);
+                let offset = ((dur - fade) * target_fps).round().max(0.0) / target_fps;
                 dur = offset + quantized_durations[i];
             } else {
                 dur += quantized_durations[i];
@@ -661,15 +673,13 @@ pub fn build_nle_filter_complex(
             let (kind, fade) = effective_boundary[i - 1];
 
             if let Some(xfade_name) = kind.xfade_name().filter(|_| fade > 0.0) {
-                let max_offset = ((timeline_dur - 0.001).max(0.0) * 1_000.0).floor() / 1_000.0;
-                let offset =
-                    (((timeline_dur - fade) * 1_000.0).round() / 1_000.0).clamp(0.0, max_offset);
+                let offset = ((timeline_dur - fade) * target_fps).round().max(0.0) / target_fps;
                 chains.push(format!(
-                    "[{cur_v}][v{i}]xfade=transition={xfade_name}:duration={fade:.3}:offset={offset:.3}[{next_v}]"
+                    "[{cur_v}][v{i}]xfade=transition={xfade_name}:duration={fade:.6}:offset={offset:.6}[{next_v}]"
                 ));
                 if has_any_output_audio {
                     chains.push(format!(
-                        "[{cur_a}][a{i}]acrossfade=d={fade:.3}:c1=tri:c2=tri[{next_a}]"
+                        "[{cur_a}][a{i}]acrossfade=d={fade:.6}:c1=tri:c2=tri[{next_a}]"
                     ));
                 }
                 timeline_dur = offset + quantized_durations[i];

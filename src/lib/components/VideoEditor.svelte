@@ -35,6 +35,7 @@
   const store = new EditorStore();
 
   let isInitializing = $state(true);
+  let initializationError = $state<string | null>(null);
   let addClipsOpen = $state(false);
   let projectsOpen = $state(false);
   let addClipsOpener: HTMLButtonElement | null = null;
@@ -121,8 +122,9 @@
         await store.initialize(sourceVideoPath, currentVideoClips, () => !mounted || isLeaving);
       } catch (e) {
         if (mounted && !isLeaving) {
+          initializationError = e instanceof Error ? e.message : String(e);
           onToast(
-            'Failed to initialize editor: ' + (e instanceof Error ? e.message : String(e)),
+            'Failed to initialize editor: ' + initializationError,
             'error'
           );
         }
@@ -448,7 +450,7 @@
         type="button"
         class="project-btn"
         onclick={() => { projectsOpen = true; }}
-        disabled={isExporting || isChoosingOutput || isLeaving}
+        disabled={isInitializing || Boolean(initializationError) || isExporting || isChoosingOutput || isLeaving}
         title="Switch, rename, duplicate, or create projects"
       >
         {store.projectName} ▾
@@ -487,6 +489,10 @@
   {#if isInitializing}
     <div class="loading-state" role="status">
       Preparing project and media assets...
+    </div>
+  {:else if initializationError}
+    <div class="loading-state" role="alert">
+      Could not open the editor: {initializationError}. Return to Clipping and reopen the editor to retry.
     </div>
   {:else}
     <div class="editor-body" inert={addClipsOpen || projectsOpen || isLeaving || isChoosingOutput}>

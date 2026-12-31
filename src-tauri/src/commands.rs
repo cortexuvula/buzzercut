@@ -43,6 +43,8 @@ pub struct PreparedEditorClip {
     pub duration: f64,
     pub width: u32,
     pub height: u32,
+    #[serde(default)]
+    pub sample_aspect_ratio: Option<(u32, u32)>,
     pub fps: f64,
     pub has_audio: bool,
     pub missing: bool,
@@ -1054,6 +1056,7 @@ async fn prepare_editor_clip_for_generation(
         duration: probe.duration,
         width: probe.width,
         height: probe.height,
+        sample_aspect_ratio: probe.sample_aspect_ratio,
         fps: probe.fps,
         has_audio: probe.has_audio,
         missing: false,
@@ -1195,6 +1198,7 @@ pub async fn load_editor_draft_logic(
                         duration: fallback_dur,
                         width: 0,
                         height: 0,
+                        sample_aspect_ratio: None,
                         fps: 0.0,
                         has_audio: false,
                         missing: true,
@@ -1870,11 +1874,19 @@ pub async fn get_clip_thumbnails_logic(
                 .await
                 .map_err(|_| "Media analysis semaphore closed".to_string())?;
             let _key_guard = path_lock.lock().await;
+            let (display_width, display_height) =
+                crate::editor::model::resolve_target_dimensions_with_sar(
+                    ExportPresetId::DesktopOriginal,
+                    asset.probe.width,
+                    asset.probe.height,
+                    asset.probe.sample_aspect_ratio,
+                )
+                .map_err(|e| e.to_string())?;
             media_cache::generate_thumbnail_strip(
                 &asset.source_path,
                 asset.probe.duration,
-                asset.probe.width,
-                asset.probe.height,
+                display_width,
+                display_height,
                 req_count,
                 &cache_for_task,
             )
@@ -2279,6 +2291,7 @@ pub async fn load_editor_project_logic(
                         duration: (safe_end - safe_start).max(0.0),
                         width: 0,
                         height: 0,
+                        sample_aspect_ratio: None,
                         fps: 0.0,
                         has_audio: false,
                         missing: true,

@@ -3572,3 +3572,323 @@ async fn test_nle_ge9_custom_mp4_webm_export_and_validation() {
         );
     }
 }
+
+#[tokio::test]
+async fn test_nle_ge1_fractional_frame_transitions_keep_video_audio_and_layout_in_sync() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+    let source = temp_dir.path().join("source.mp4");
+    create_solid_video_fixture(&source, 160, 90, 30, 1.0, "blue", Some(440)).await;
+    let prepared = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server,
+        None,
+        Some(source.to_string_lossy().into_owned()),
+    )
+    .await
+    .unwrap();
+    let output = temp_dir.path().join("fractional_transitions.mp4");
+    let (tx, _rx) = export_channel();
+    let result = commands::export_nle_video_logic(
+        ctrl,
+        NleExportRequest {
+            clips: (0..8)
+                .map(|_| default_nle_clip_spec(prepared.asset_id.clone(), 0.0, 0.5))
+                .collect(),
+            transitions: vec![
+                BoundaryTransition {
+                    kind: TransitionKind::Fade,
+                    duration: 0.15
+                };
+                7
+            ],
+            audio_clips: vec![],
+            overlays: vec![],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            custom_export: Some(CustomExportSettings {
+                width: Some(160),
+                height: Some(90),
+                fps: Some(30.0),
+                ..CustomExportSettings::default()
+            }),
+            output_path: output.to_string_lossy().into_owned(),
+        },
+        tx,
+    )
+    .await
+    .unwrap();
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-show_streams", "-of", "json"])
+        .arg(&output)
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success());
+    let root: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let duration = |kind: &str| {
+        root["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["codec_type"] == kind)
+            .unwrap()["duration"]
+            .as_str()
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+    };
+    let video = duration("video");
+    let audio = duration("audio");
+    assert!(
+        (video - result.duration).abs() < 0.01 && (video - audio).abs() < 0.025,
+        "fractional transitions drift: video={video}, audio={audio}, reported={}",
+        result.duration
+    );
+}
+
+#[tokio::test]
+async fn test_nle_ge6_thumbnail_samples_the_whole_long_source() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+    let source = temp_dir.path().join("long_source.mp4");
+    let out = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:s=32x32:r=1:d=200",
+            "-vf",
+            "drawbox=color=blue:t=fill:enable='gte(t,75)'",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+        ])
+        .arg(&source)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let prepared = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(source.to_string_lossy().into_owned()),
+    )
+    .await
+    .unwrap();
+    let strip =
+        commands::get_clip_thumbnails_logic(ctrl.clone(), server, prepared.asset_id, Some(1))
+            .await
+            .unwrap();
+    let cache_path = ctrl
+        .lock()
+        .await
+        .registered_thumbnail_assets
+        .values()
+        .find(|t| t.stream_url == strip.stream_url)
+        .unwrap()
+        .cache_path
+        .clone();
+    let (r, g, b) = sample_rgb_at(&cache_path, 0.0).await;
+    assert!(
+        b > 200 && r < 30,
+        "thumbnail must sample at 100s (blue), not 50s (red): RGB={r},{g},{b}"
+    );
+}
+
+#[tokio::test]
+async fn test_nle_ge6_waveform_preserves_delayed_audio_and_video_duration() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+    let source = temp_dir.path().join("source.mp4");
+    let delayed = temp_dir.path().join("delayed.mp4");
+    create_solid_video_fixture(&source, 160, 90, 30, 1.5, "blue", Some(440)).await;
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(&source)
+        .args(["-itsoffset", "0.6", "-i"])
+        .arg(&source)
+        .args(["-map", "0:v", "-map", "1:a", "-c", "copy", "-t", "1.5"])
+        .arg(&delayed)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let prepared = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server,
+        None,
+        Some(delayed.to_string_lossy().into_owned()),
+    )
+    .await
+    .unwrap();
+    let wave = commands::get_audio_waveform_logic(ctrl, prepared.asset_id, Some(32))
+        .await
+        .unwrap();
+    assert!(
+        wave.peaks[..8].iter().all(|&p| p < 0.001),
+        "delayed audio must leave the first 0.375s of the waveform silent: {:?}",
+        wave.peaks
+    );
+    assert!(
+        wave.peaks[16..24].iter().any(|&p| p > 0.05),
+        "delayed tone missing from waveform: {:?}",
+        wave.peaks
+    );
+}
+
+#[tokio::test]
+async fn test_nle_ge3_prepared_anamorphic_dimensions_match_export() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+    let source = temp_dir.path().join("anamorphic.mp4");
+    let out = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=blue:s=720x480:r=30:d=0.5",
+            "-vf",
+            "setsar=32/27",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+        ])
+        .arg(&source)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let prepared = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(source.to_string_lossy().into_owned()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(prepared.sample_aspect_ratio, Some((32, 27)));
+    let strip = commands::get_clip_thumbnails_logic(
+        ctrl.clone(),
+        server,
+        prepared.asset_id.clone(),
+        Some(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!((strip.tile_width, strip.tile_height), (160, 90));
+    let output = temp_dir.path().join("anamorphic_export.mp4");
+    let (tx, _rx) = export_channel();
+    commands::export_nle_video_logic(
+        ctrl,
+        NleExportRequest {
+            clips: vec![default_nle_clip_spec(
+                prepared.asset_id,
+                0.0,
+                prepared.duration,
+            )],
+            transitions: vec![],
+            audio_clips: vec![],
+            overlays: vec![],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            custom_export: None,
+            output_path: output.to_string_lossy().into_owned(),
+        },
+        tx,
+    )
+    .await
+    .unwrap();
+    let probe = Exporter::probe_media(&output).await.unwrap();
+    assert_eq!((probe.width, probe.height), (854, 480));
+    let (r, g, b) = sample_rgb_at(&output, 0.2).await;
+    assert!(b > 200 && r < 30 && g < 30, "RGB={r},{g},{b}");
+}
+
+#[tokio::test]
+async fn test_nle_ge3_letterbox_bars_bypass_color_adjustments() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+    let source = temp_dir.path().join("black.mp4");
+    create_solid_video_fixture(&source, 64, 32, 30, 0.5, "black", None).await;
+    let prepared = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server,
+        None,
+        Some(source.to_string_lossy().into_owned()),
+    )
+    .await
+    .unwrap();
+    let mut clip = default_nle_clip_spec(prepared.asset_id, 0.0, prepared.duration);
+    clip.color.brightness = 0.25;
+    let output = temp_dir.path().join("letterbox.mp4");
+    let (tx, _rx) = export_channel();
+    commands::export_nle_video_logic(
+        ctrl,
+        NleExportRequest {
+            clips: vec![clip],
+            transitions: vec![],
+            audio_clips: vec![],
+            overlays: vec![],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            custom_export: Some(CustomExportSettings {
+                width: Some(64),
+                height: Some(64),
+                crf: Some(0),
+                ..CustomExportSettings::default()
+            }),
+            output_path: output.to_string_lossy().into_owned(),
+        },
+        tx,
+    )
+    .await
+    .unwrap();
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-ss", "0.2", "-i"])
+        .arg(&output)
+        .args([
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success() && out.stdout.len() == 64 * 64 * 3);
+    let bar = &out.stdout[..3];
+    let center = &out.stdout[(32 * 64 + 32) * 3..(32 * 64 + 32) * 3 + 3];
+    assert!(
+        bar.iter().all(|&channel| channel <= 2),
+        "letterbox bars must stay black: {bar:?}"
+    );
+    assert!(
+        center.iter().all(|&channel| (60..=68).contains(&channel)),
+        "content brightness must still apply: {center:?}"
+    );
+}

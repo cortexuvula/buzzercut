@@ -67,6 +67,7 @@ export interface PreparedEditorClip {
   duration: number;
   width: number;
   height: number;
+  sample_aspect_ratio?: [number, number] | null;
   fps: number;
   has_audio: boolean;
   missing: boolean;

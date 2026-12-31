@@ -117,15 +117,16 @@ export function computeTimelineLayout(
         const maxAllowed = Math.min(prevDur * 0.4, dur * 0.4);
         const clamped = Math.min(req.duration, maxAllowed);
         if (clamped + 1e-9 >= 0.1) {
-          eff = Math.round(clamped * 1000) / 1000;
-          kind = req.kind;
+          // A transition must occupy whole output frames, just like each clip.
+          // Share that overlap with the audio crossfade and FFmpeg's offsets.
+          eff = Math.round((Math.round(clamped * 1000) / 1000) * targetFps) / targetFps;
+          kind = eff > 0 ? req.kind : 'cut';
         }
       }
 
       overlap = eff;
-      const maxOffset = Math.floor(Math.max(0, cursor - 0.001) * 1000) / 1000;
       const transStart = overlap > 0
-        ? Math.max(0, Math.min(maxOffset, Math.round((cursor - overlap) * 1000) / 1000))
+        ? Math.max(0, Math.round((cursor - overlap) * targetFps) / targetFps)
         : cursor;
       effectiveTrans.push({
         boundaryIndex: bIdx,
@@ -246,7 +247,26 @@ export function computeSplitPoint(
     return null;
   }
 
-  return Math.round(sourceTime * 1000) / 1000;
+  const minSourceDuration = MIN_CLIP_DURATION * Math.max(1, seg.speed);
+  return Math.max(
+    item.trim_start + minSourceDuration,
+    Math.min(item.trim_end - minSourceDuration, Math.round(sourceTime * 1000) / 1000)
+  );
+}
+
+/** Clamp already-rounded UI trim edits against the original, unrounded bounds. */
+export function clampTrimEdit(
+  start: number,
+  end: number,
+  duration: number,
+  editingStart: boolean
+): { trim_start: number; trim_end: number } {
+  const minimum = Math.min(MIN_CLIP_DURATION, duration);
+  const safeEnd = Math.max(minimum, Math.min(duration, end));
+  const safeStart = Math.max(0, Math.min(duration - minimum, start));
+  return editingStart
+    ? { trim_start: Math.min(safeStart, safeEnd - minimum), trim_end: safeEnd }
+    : { trim_start: safeStart, trim_end: Math.max(safeEnd, safeStart + minimum) };
 }
 
 /**
