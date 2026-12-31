@@ -4,7 +4,7 @@
   "homepage": "https://buzzercut.me/",
   "repository": "https://github.com/cortexuvula/buzzercut",
   "private": true,
-  "version": "0.10.1",
+  "version": "0.10.2",
   "type": "module",
   "scripts": {
     "dev": "vite dev",

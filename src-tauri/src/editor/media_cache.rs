@@ -119,13 +119,28 @@ pub fn thumbnail_cache_path(
     Ok(editor_cache_dir(clips_dir).join(format!("{key}.jpg")))
 }
 
+/// Minimum normalization denominator (-26 dBFS, 20x max gain) so un-mastered
+/// voiceover recordings normalize clearly while pure silence / room noise stays bounded.
+const MIN_WAVEFORM_NORM_PEAK: f32 = 0.05;
+
+/// Normalize waveform peaks into `[0.0, 1.0]` with gain capped at `1 / MIN_WAVEFORM_NORM_PEAK`.
+fn normalize_waveform_peaks(peaks: &mut [f32]) {
+    let max_peak = peaks.iter().copied().fold(0.0_f32, f32::max);
+    if max_peak > 1e-4 {
+        let inv = 1.0_f32 / max_peak.max(MIN_WAVEFORM_NORM_PEAK);
+        for p in peaks {
+            *p = (*p * inv).clamp(0.0, 1.0);
+        }
+    }
+}
+
 /// Compute the deterministic waveform peaks JSON cache path for a media file.
 pub fn waveform_cache_path(
     clips_dir: &Path,
     canonical_path: &Path,
     bins: u32,
 ) -> AppResult<PathBuf> {
-    let variant = format!("wave_v2_b{bins}");
+    let variant = format!("wave_v3_b{bins}");
     let key = cache_key_for_media(canonical_path, &variant)?;
     Ok(editor_cache_dir(clips_dir).join(format!("{key}.peaks.json")))
 }
@@ -440,14 +455,8 @@ pub async fn generate_waveform_peaks(
             )));
         }
 
-        // Normalize peaks cleanly into [0.0, 1.0].
-        let max_peak = bins_vec.iter().copied().fold(0.0_f32, f32::max);
-        if max_peak > 1e-4 {
-            let inv = 1.0_f32 / max_peak.max(1.0);
-            for p in &mut bins_vec {
-                *p = (*p * inv).clamp(0.0, 1.0);
-            }
-        }
+        // Normalize peaks cleanly into [0.0, 1.0] (capped at 20x gain for quiet speech).
+        normalize_waveform_peaks(&mut bins_vec);
         bins_vec
     };
 
@@ -553,4 +562,110 @@ pub async fn ensure_audio_preview(
 
     publish_temp_file(&mut guard, cache_path)?;
     Ok(cache_path.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_normalize_waveform_peaks_boosts_quiet_speech_and_bounds_noise() {
+        // Quiet un-mastered voiceover (-18 dBFS ~ 0.125 peak) normalizes to full height.
+        let mut speech = vec![0.0, 0.0625, 0.125, 0.03125];
+        normalize_waveform_peaks(&mut speech);
+        assert!((speech[2] - 1.0).abs() < 1e-5, "speech={speech:?}");
+        assert!((speech[1] - 0.5).abs() < 1e-5, "speech={speech:?}");
+        assert!((speech[3] - 0.25).abs() < 1e-5, "speech={speech:?}");
+
+        // Very quiet speech (-24 dBFS ~ 0.063 peak) also normalizes cleanly.
+        let mut soft_speech = vec![0.02, 0.063, 0.0315];
+        normalize_waveform_peaks(&mut soft_speech);
+        assert!((soft_speech[1] - 1.0).abs() < 1e-5);
+        assert!((soft_speech[2] - 0.5).abs() < 1e-3);
+
+        // Near-silent room noise (-60 dBFS = 0.001) is capped at 20x gain (0.02), not 1.0.
+        let mut noise = vec![0.0005, 0.001, 0.0002];
+        normalize_waveform_peaks(&mut noise);
+        assert!(
+            (noise[1] - 0.02).abs() < 1e-5,
+            "Noise floor should stay bounded at 20x gain, got {noise:?}"
+        );
+
+        // Digital silence stays zero.
+        let mut silence = vec![0.0, 0.0, 0.0];
+        normalize_waveform_peaks(&mut silence);
+        assert_eq!(silence, vec![0.0, 0.0, 0.0]);
+    }
+
+    #[tokio::test]
+    async fn test_generate_waveform_peaks_normalizes_quiet_wav_and_bounds_near_silence() {
+        let dir = TempDir::new().unwrap();
+        let speech_wav = dir.path().join("quiet_speech.wav");
+        let noise_wav = dir.path().join("near_silence.wav");
+
+        // Create a -20 dBFS (exact amplitude 0.1) mono 16-bit PCM WAV via FFmpeg.
+        let status = Command::new(crate::util::resolve_binary("ffmpeg"))
+            .args([
+                "-hide_banner",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc=0.1*sin(2*PI*440*t):s=48000:d=0.5",
+                "-ac",
+                "1",
+                "-c:a",
+                "pcm_s16le",
+                "-y",
+                speech_wav.to_str().unwrap(),
+            ])
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+
+        // Create a -60 dBFS (exact amplitude 0.001) mono 16-bit PCM WAV via FFmpeg.
+        let status = Command::new(crate::util::resolve_binary("ffmpeg"))
+            .args([
+                "-hide_banner",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc=0.001*sin(2*PI*440*t):s=48000:d=0.5",
+                "-ac",
+                "1",
+                "-c:a",
+                "pcm_s16le",
+                "-y",
+                noise_wav.to_str().unwrap(),
+            ])
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+
+        let speech_cache = waveform_cache_path(dir.path(), &speech_wav, 32).unwrap();
+        let speech_peaks = generate_waveform_peaks(&speech_wav, 0.5, true, 32, &speech_cache)
+            .await
+            .unwrap();
+        let speech_max = speech_peaks.iter().copied().fold(0.0_f32, f32::max);
+        assert!(
+            speech_max > 0.95,
+            "Expected -20 dBFS WAV peaks to normalize near 1.0, got {speech_max}"
+        );
+
+        let noise_cache = waveform_cache_path(dir.path(), &noise_wav, 32).unwrap();
+        let noise_peaks = generate_waveform_peaks(&noise_wav, 0.5, true, 32, &noise_cache)
+            .await
+            .unwrap();
+        let noise_max = noise_peaks.iter().copied().fold(0.0_f32, f32::max);
+        assert!(
+            noise_max < 0.05,
+            "Expected -60 dBFS WAV noise floor to remain bounded (< 0.05), got {noise_max}"
+        );
+    }
 }

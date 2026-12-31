@@ -46,9 +46,13 @@
   const maxOverlayEnd = $derived(
     store.overlays.reduce((max, ov) => Math.max(max, ov.end_time), 0)
   );
+  const recordingTimelineExtent = $derived(
+    store.voiceoverState === 'recording'
+      ? Math.ceil((store.voiceoverStartTime + store.voiceoverElapsed + 4) / 5) * 5
+      : 0
+  );
   const timelineDuration = $derived(
-    Math.max(10, store.totalDuration + 4, maxAudioEnd + 2, maxOverlayEnd + 2,
-      store.voiceoverState === 'recording' ? store.voiceoverStartTime + store.voiceoverElapsed + 2 : 0)
+    Math.max(10, store.totalDuration + 4, maxAudioEnd + 2, maxOverlayEnd + 2, recordingTimelineExtent)
   );
   let dragMinTrackWidthPx = $state<number | null>(null);
   const naturalTrackWidthPx = $derived(Math.max(640, Math.ceil(timelineDuration * pxPerSec)));
@@ -978,7 +982,7 @@
         <!-- Global Playhead Needle -->
         <div
           class="playhead-line"
-          style="left: {store.reelTime * pxPerSec}px;"
+          style="transform: translateX({store.reelTime * pxPerSec}px);"
           aria-hidden="true"
         >
           <div class="playhead-cap"></div>
@@ -998,7 +1002,8 @@
     border-radius: 8px;
     padding: 0.5rem 0.6rem;
     min-height: 14.5rem;
-    max-height: 17.5rem;
+    min-width: 0;
+    box-sizing: border-box;
     flex-shrink: 0;
   }
 
@@ -1417,10 +1422,12 @@
     position: absolute;
     top: 0;
     bottom: 0;
+    left: 0;
     width: 2px;
     background: var(--accent);
     z-index: 10;
     pointer-events: none;
+    will-change: transform;
   }
 
   .playhead-cap {

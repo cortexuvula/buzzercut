@@ -36,8 +36,37 @@
   const DUCK_RATIO = 4;
   const DUCK_ATTACK_SECS = 0.02;
   const DUCK_RELEASE_SECS = 0.25;
-  const AUDIO_DRIFT_TOLERANCE = 0.12;
+
+  // Sync tolerances & cooldowns tuned to avoid play/pause/seek thrashing on WebKitGTK/GStreamer
+  const VIDEO_RATE_NUDGE_DEADBAND = 0.08;
+  const VIDEO_HARD_SEEK_TOLERANCE = 0.45;
+  const VIDEO_RECORDING_HARD_SEEK_TOLERANCE = 0.75;
+  const VIDEO_SEEK_COOLDOWN_MS = 600;
+  const VIDEO_RECORDING_SEEK_COOLDOWN_MS = 750;
+  const VIDEO_PLAY_GRACE_MS = 400;
+  const VIDEO_RECORDING_PLAY_GRACE_MS = 500;
+  const VIDEO_PAUSED_TOLERANCE = 0.03;
+
+  const AUDIO_RATE_NUDGE_DEADBAND = 0.06;
+  const AUDIO_HARD_SEEK_TOLERANCE = 0.45;
+  const AUDIO_SEEK_COOLDOWN_MS = 600;
+  const AUDIO_PLAY_GRACE_MS = 400;
   const AUDIO_PAUSED_TOLERANCE = 0.02;
+  const PREROLL_MAX_WAIT_MS = 1200;
+
+  const IDLE_TRANSITION_STYLES = Object.freeze({
+    outStyle: 'opacity: 1;',
+    inStyle: 'opacity: 0; pointer-events: none;',
+    backgroundOffset: 0,
+  });
+
+  interface MediaSyncState {
+    playStartedAtMs: number;
+    lastSeekAtMs: number;
+    lastSeekTarget: number | null;
+    playPending: boolean;
+    lastGain: number | null;
+  }
 
   let deckA = $state<HTMLVideoElement | undefined>(undefined);
   let deckB = $state<HTMLVideoElement | undefined>(undefined);
@@ -49,7 +78,7 @@
   // Audio elements map for A1/A2 external audio clips
   let audioEls: Record<string, HTMLAudioElement | undefined> = $state({});
 
-  // Web Audio graph state for 0–200% gain, crossfades, and AnalyserNode ducking (`2A`)
+  // Web Audio graph state for >100% gain and AnalyserNode ducking (`2A`)
   interface MediaAudioChain {
     source: MediaElementAudioSourceNode;
     gain: GainNode;
@@ -59,11 +88,23 @@
   let mainAnalyser: AnalyserNode | null = null;
   let analyserBuf: Float32Array<ArrayBuffer> | null = null;
   const mediaAudioNodes = new WeakMap<HTMLMediaElement, MediaAudioChain>();
+  const mediaSyncStates = new WeakMap<HTMLMediaElement, MediaSyncState>();
   const normalMediaGains = new WeakMap<HTMLMediaElement, { gain: number; mainBus: boolean }>();
   const muteForVoiceover = $derived(
     (store?.voiceoverState === 'recording' || store?.voiceoverState === 'saving') &&
       store.voiceoverMuteTimeline
   );
+  const hasActiveDucking = $derived(
+    Boolean(store?.audioClips.some((a) => !a.muted && !a.audio.missing && a.volume > 1e-4 && a.duck_under_video))
+  );
+  const needsWebAudioGraph = $derived.by(() => {
+    if (!store) return false;
+    if (hasActiveDucking) return true;
+    return (
+      store.clips.some((c) => !c.muted && !c.clip.missing && c.volume > 1 + 1e-4) ||
+      store.audioClips.some((a) => !a.muted && !a.audio.missing && a.volume > 1 + 1e-4)
+    );
+  });
   const retainedAudioEls = new Map<string, HTMLAudioElement>();
   const lastAudioParams = new Map<string, { trimStart: number; timelineOffset: number }>();
   const pendingAudioReseek = new Set<string>();
@@ -73,6 +114,24 @@
 
   // Cached HTMLImageElements for image overlays
   const loadedImages = new Map<string, HTMLImageElement>();
+  let imageLoadVersion = $state(0);
+  let canvasHasContent = false;
+  let lastOverlayRenderKey = '';
+
+  function getSyncState(el: HTMLMediaElement): MediaSyncState {
+    let state = mediaSyncStates.get(el);
+    if (!state) {
+      state = {
+        playStartedAtMs: 0,
+        lastSeekAtMs: -Infinity,
+        lastSeekTarget: null,
+        playPending: false,
+        lastGain: null,
+      };
+      mediaSyncStates.set(el, state);
+    }
+    return state;
+  }
 
   let deckASrc = $state('');
   let deckBSrc = $state('');
@@ -193,17 +252,17 @@
   }
 
   const deckTransitionStyles = $derived.by(() => {
-    const dims = store?.getEstimatedExportDimensions() ?? { width: 1920, height: 1080 };
-    if (trimPreviewState) {
-      return transitionPreviewStyles(null, 0, dims.width, dims.height);
-    }
+    if (trimPreviewState) return IDLE_TRANSITION_STYLES;
     const active = resolved.activeTransition;
-    return transitionPreviewStyles(active?.transition.kind ?? null, active?.progress ?? 0,
-      dims.width, dims.height);
+    if (!active) return IDLE_TRANSITION_STYLES;
+    const dims = store?.getEstimatedExportDimensions() ?? { width: 1920, height: 1080 };
+    return transitionPreviewStyles(active.transition.kind, active.progress, dims.width, dims.height);
   });
 
   export function unlockAudio() {
-    ensureAudioGraph();
+    if (audioCtx || needsWebAudioGraph) {
+      ensureAudioGraph();
+    }
   }
 
   function ensureAudioGraph() {
@@ -215,7 +274,11 @@
     }
     const Ctor = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     if (!Ctor) return;
-    audioCtx = new Ctor();
+    try {
+      audioCtx = new Ctor({ latencyHint: 'playback' });
+    } catch {
+      audioCtx = new Ctor();
+    }
     mainBusGain = audioCtx.createGain();
     mainAnalyser = audioCtx.createAnalyser();
     mainAnalyser.fftSize = 1024;
@@ -234,18 +297,27 @@
       chain.gain.disconnect();
     } catch {}
     mediaAudioNodes.delete(el);
+    const st = mediaSyncStates.get(el);
+    if (st) st.lastGain = null;
   }
 
-  function getOrAttachGain(el: HTMLMediaElement, routeToMainBus: boolean): GainNode | null {
-    if (!audioCtx || !mainBusGain) return null;
+  function getOrAttachGain(el: HTMLMediaElement, routeToMainBus: boolean, required: boolean): GainNode | null {
     const existing = mediaAudioNodes.get(el);
     if (existing) return existing.gain;
+    if (!required) return null;
+    if (!audioCtx || !mainBusGain) {
+      ensureAudioGraph();
+    }
+    if (!audioCtx || !mainBusGain) return null;
     try {
       const source = audioCtx.createMediaElementSource(el);
       const gain = audioCtx.createGain();
       source.connect(gain);
       gain.connect(routeToMainBus ? mainBusGain : audioCtx.destination);
       mediaAudioNodes.set(el, { source, gain });
+      getSyncState(el).lastGain = null;
+      if (el.muted) el.muted = false;
+      if (Math.abs(el.volume - 1) > 1e-4) el.volume = 1;
       return gain;
     } catch {
       return null;
@@ -279,14 +351,34 @@
 
   function applyMediaVolume(el: HTMLMediaElement, gain: number, routeToMainBus: boolean) {
     const safe = muteForVoiceover ? 0 : Math.max(0, Math.min(2, Number.isFinite(gain) ? gain : 0));
-    const node = getOrAttachGain(el, routeToMainBus);
+    const needsNode = !muteForVoiceover && (safe > 1 + 1e-4 || (routeToMainBus && hasActiveDucking));
+    const node = getOrAttachGain(el, routeToMainBus, needsNode);
+    const st = getSyncState(el);
     if (node) {
-      node.gain.value = safe;
-      el.volume = 1;
-      el.muted = safe <= 1e-4;
+      if (el.muted) el.muted = false;
+      if (Math.abs(el.volume - 1) > 1e-4) el.volume = 1;
+      if (st.lastGain === null) {
+        if (audioCtx) {
+          node.gain.setValueAtTime(safe, audioCtx.currentTime);
+        } else {
+          node.gain.value = safe;
+        }
+        st.lastGain = safe;
+      } else if (Math.abs(st.lastGain - safe) > 1e-4) {
+        if (audioCtx) {
+          const tau = muteForVoiceover ? 0.005 : 0.01;
+          node.gain.setTargetAtTime(safe, audioCtx.currentTime, tau);
+        } else {
+          node.gain.value = safe;
+        }
+        st.lastGain = safe;
+      }
     } else {
-      el.muted = safe <= 1e-4;
-      el.volume = Math.min(1, safe);
+      const shouldMute = safe <= 1e-4;
+      const targetVol = Math.min(1, safe);
+      if (el.muted !== shouldMute) el.muted = shouldMute;
+      if (!shouldMute && Math.abs(el.volume - targetVol) > 1e-4) el.volume = targetVol;
+      st.lastGain = null;
     }
   }
 
@@ -295,13 +387,18 @@
   $effect(() => {
     const muted = muteForVoiceover;
     const playing = Boolean(store?.isPlaying);
-    if (!muted && playing) ensureAudioGraph();
+    const needGraph = needsWebAudioGraph;
+    if (!muted && playing && (audioCtx || needGraph)) ensureAudioGraph();
     for (const el of [deckA, deckB, ...Object.values(audioEls)]) {
       if (!el) continue;
-      if (!playing && !el.paused) el.pause();
+      if (!playing && !el.paused) safePause(el, 1);
       const normal = normalMediaGains.get(el);
-      applyMediaVolume(el, normal?.gain ?? 0, normal?.mainBus ?? el instanceof HTMLVideoElement);
-      if (muted && el instanceof HTMLAudioElement) el.pause();
+      if (muted) {
+        applyMediaVolume(el, 0, normal?.mainBus ?? el instanceof HTMLVideoElement);
+        if (el instanceof HTMLAudioElement) safePause(el, 1);
+      } else if (normal) {
+        applyMediaVolume(el, normal.gain, normal.mainBus);
+      }
     }
   });
 
@@ -310,38 +407,139 @@
     return Number.isFinite(el.duration) && el.duration > 0 ? Math.min(el.duration, safe) : safe;
   }
 
+  function safeSeek(
+    el: HTMLMediaElement,
+    targetTime: number,
+    nowMs: number,
+    dedupTolerance = 0.02,
+    force = false
+  ): boolean {
+    const clamped = clampMediaSeekTarget(el, targetTime);
+    const st = getSyncState(el);
+    if (!force && st.lastSeekTarget !== null && Math.abs(st.lastSeekTarget - clamped) <= dedupTolerance) {
+      if (el.seeking || el.paused) return false;
+    }
+    try {
+      el.currentTime = clamped;
+      st.lastSeekAtMs = nowMs;
+      st.lastSeekTarget = clamped;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function safePlay(el: HTMLMediaElement, nowMs: number) {
+    const st = getSyncState(el);
+    if (!el.paused) {
+      st.playPending = false;
+      if (st.playStartedAtMs === 0) st.playStartedAtMs = nowMs;
+      return;
+    }
+    if (st.playPending) return;
+    st.playPending = true;
+    st.playStartedAtMs = nowMs;
+    st.lastSeekTarget = null;
+    const p = el.play();
+    if (p && typeof p.then === 'function') {
+      p.then(() => {
+        st.playPending = false;
+      }).catch(() => {
+        st.playPending = false;
+      });
+    } else {
+      st.playPending = false;
+    }
+  }
+
+  function safePause(el: HTMLMediaElement, resetRate = 1) {
+    const st = getSyncState(el);
+    st.playPending = false;
+    st.playStartedAtMs = 0;
+    if (!el.paused) {
+      el.pause();
+    }
+    const clampedRate = Math.max(0.25, Math.min(4, Number.isFinite(resetRate) ? resetRate : 1));
+    if (Math.abs(el.playbackRate - clampedRate) > 0.005) {
+      el.playbackRate = clampedRate;
+    }
+  }
+
   function syncVideoElement(
     el: HTMLVideoElement | undefined,
     src: string,
     targetTime: number,
     speed: number,
     shouldPlay: boolean,
-    tolerance = 0.14
+    nowMs: number,
+    options?: {
+      pausedTolerance?: number;
+      hardSeekTolerance?: number;
+      seekCooldownMs?: number;
+      playGraceMs?: number;
+      recording?: boolean;
+      skipDriftCorrection?: boolean;
+    }
   ) {
     if (!el || !src) return;
+    const baseRate = Math.max(0.25, Math.min(4, Number.isFinite(speed) ? speed : 1));
+    const st = getSyncState(el);
     if (el.currentSrc !== src) {
-      if (!el.paused) el.pause();
+      st.lastSeekTarget = null;
+      safePause(el, baseRate);
       return;
     }
-    if (el.readyState >= 1) {
-      const rate = Math.max(0.25, Math.min(4, speed));
-      if (Math.abs(el.playbackRate - rate) > 0.01) {
-        el.playbackRate = rate;
-      }
-      const clampedTarget = clampMediaSeekTarget(el, targetTime);
-      const effectiveTolerance = shouldPlay ? tolerance * Math.max(1, rate) : tolerance;
-      if ((!shouldPlay || !el.seeking) && Math.abs((el.currentTime || 0) - clampedTarget) > effectiveTolerance) {
-        try {
-          el.currentTime = clampedTarget;
-        } catch {
-          // Ignore transient seek before ready
+    const pausedTol = options?.pausedTolerance ?? VIDEO_PAUSED_TOLERANCE;
+    const hardSeekTol = (options?.hardSeekTolerance ?? VIDEO_HARD_SEEK_TOLERANCE) * Math.max(1, baseRate);
+    const seekCooldown = options?.seekCooldownMs ?? VIDEO_SEEK_COOLDOWN_MS;
+    const playGrace = options?.playGraceMs ?? VIDEO_PLAY_GRACE_MS;
+
+    if (!shouldPlay) {
+      safePause(el, baseRate);
+      if (el.readyState >= 1) {
+        const clampedTarget = clampMediaSeekTarget(el, targetTime);
+        if (Math.abs((el.currentTime || 0) - clampedTarget) > pausedTol) {
+          safeSeek(el, clampedTarget, nowMs, pausedTol);
         }
       }
+      return;
     }
-    if (shouldPlay && el.paused) {
-      el.play().catch(() => {});
-    } else if (!shouldPlay && !el.paused) {
-      el.pause();
+
+    safePlay(el, nowMs);
+    if (el.readyState < 1) return;
+
+    if (options?.skipDriftCorrection) {
+      if (Math.abs(el.playbackRate - baseRate) > 0.005) {
+        el.playbackRate = baseRate;
+      }
+      return;
+    }
+
+    const clampedTarget = clampMediaSeekTarget(el, targetTime);
+    const drift = clampedTarget - (el.currentTime || 0);
+    const absDrift = Math.abs(drift);
+    const inGrace = st.playStartedAtMs > 0 && nowMs - st.playStartedAtMs < playGrace;
+    const cooldownOk = nowMs - st.lastSeekAtMs >= seekCooldown;
+
+    if (!el.seeking && !inGrace && cooldownOk && absDrift > hardSeekTol) {
+      safeSeek(el, clampedTarget, nowMs, 0.02, true);
+      if (Math.abs(el.playbackRate - baseRate) > 0.005) {
+        el.playbackRate = baseRate;
+      }
+      return;
+    }
+
+    if (!el.seeking && !inGrace && absDrift > VIDEO_RATE_NUDGE_DEADBAND * Math.max(1, baseRate)) {
+      const maxBoost = options?.recording ? 0.1 : 0.05;
+      const nudge = Math.max(-0.05, Math.min(maxBoost, drift * 0.25));
+      const desiredRate = Math.max(0.25, Math.min(4, baseRate * (1 + nudge)));
+      if (Math.abs(el.playbackRate - desiredRate) > 0.005) {
+        el.playbackRate = desiredRate;
+      }
+    } else if (!el.seeking && absDrift <= VIDEO_RATE_NUDGE_DEADBAND * 0.5 * Math.max(1, baseRate)) {
+      if (Math.abs(el.playbackRate - baseRate) > 0.005) {
+        el.playbackRate = baseRate;
+      }
     }
   }
 
@@ -388,6 +586,8 @@
             { el: deckA, assignedSrc: deckASrc },
             { el: deckB, assignedSrc: deckBSrc },
           ];
+    // Gate initial preroll on active video decks only; secondary audio tracks
+    // synchronize smoothly without ever pausing or blocking video playback.
     for (const [segment, clipTime] of needed) {
       const clip = store.clips[segment.index];
       if (!clip || clip.clip.missing) continue;
@@ -405,14 +605,6 @@
       if (index < 0) return false;
       candidateDecks.splice(index, 1);
     }
-    const audioTol = Math.max(0.25, 0.25 * Math.max(1, absShuttle), dt * absShuttle + 0.15);
-    for (const a of store.audioClips) {
-      const local = time - a.timeline_offset;
-      if (a.muted || a.audio.missing || a.volume <= 1e-4 || local < 0 || local >= a.trim_end - a.trim_start) continue;
-      const el = audioEls[a.uid];
-      if (!el || el.readyState < 2 || el.seeking ||
-          Math.abs(el.currentTime - (a.trim_start + local)) > audioTol) return false;
-    }
     return needed.length > 0;
   }
 
@@ -425,6 +617,9 @@
         if (!loadedImages.has(url)) {
           const img = new Image();
           img.crossOrigin = 'anonymous';
+          img.onload = () => {
+            imageLoadVersion += 1;
+          };
           img.src = url;
           loadedImages.set(url, img);
         }
@@ -487,7 +682,23 @@
   });
 
   function drawOverlaysCanvas() {
-    if (!store || !overlayCanvas) return;
+    if (!store || !overlayCanvas) {
+      canvasHasContent = false;
+      lastOverlayRenderKey = '';
+      return;
+    }
+    const t = store.reelTime;
+    const activeOverlays = store.overlays.filter((ov) => t >= ov.start_time && t <= ov.end_time);
+    if (activeOverlays.length === 0) {
+      if (canvasHasContent) {
+        const ctx = overlayCanvas.getContext('2d');
+        if (ctx) ctx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+        canvasHasContent = false;
+        lastOverlayRenderKey = '';
+      }
+      return;
+    }
+
     const dims = store.getEstimatedExportDimensions();
     const targetW = Math.max(16, Math.round(dims.width));
     const targetH = Math.max(16, Math.round(dims.height));
@@ -499,6 +710,18 @@
     const previewScale = maxDim > maxPreviewEdge ? maxPreviewEdge / maxDim : 1;
     const w = Math.max(16, Math.round(targetW * previewScale));
     const h = Math.max(16, Math.round(targetH * previewScale));
+
+    // Skip redundant full-HD canvas redraws while visible overlays are unchanged
+    const renderKey = `${w}x${h}|${imageLoadVersion}|` + activeOverlays.map((ov) => {
+      const imgReady = ov.kind === 'image' && ov.image_asset?.stream_url
+        ? Boolean(loadedImages.get(ov.image_asset.stream_url)?.complete)
+        : false;
+      return `${ov.id}:${ov.kind}:${ov.x}:${ov.y}:${ov.width}:${ov.height}:${ov.opacity}:${ov.text}:${ov.subtitle}:${ov.font_family}:${ov.font_size}:${ov.color}:${ov.background_color}:${ov.accent_color}:${ov.text_align}:${ov.home_team}:${ov.away_team}:${ov.home_score}:${ov.away_score}:${ov.period_label}:${ov.image_path ?? ''}:${ov.image_asset?.missing ? 1 : 0}:${imgReady ? 1 : 0}`;
+    }).join(';');
+    if (canvasHasContent && renderKey === lastOverlayRenderKey) {
+      return;
+    }
+
     if (overlayCanvas.width !== w || overlayCanvas.height !== h) {
       overlayCanvas.width = w;
       overlayCanvas.height = h;
@@ -507,24 +730,25 @@
     if (!ctx) return;
     ctx.clearRect(0, 0, w, h);
 
-    const t = store.reelTime;
-    for (const ov of store.overlays) {
-      if (t >= ov.start_time && t <= ov.end_time) {
-        const img =
-          ov.kind === 'image' && ov.image_asset?.stream_url
-            ? loadedImages.get(ov.image_asset.stream_url) ?? null
-            : null;
-        renderOverlayToContext(ctx, ov, w, h, { applyOpacity: true, loadedImage: img });
-      }
+    for (const ov of activeOverlays) {
+      const img =
+        ov.kind === 'image' && ov.image_asset?.stream_url
+          ? loadedImages.get(ov.image_asset.stream_url) ?? null
+          : null;
+      renderOverlayToContext(ctx, ov, w, h, { applyOpacity: true, loadedImage: img });
     }
+    canvasHasContent = true;
+    lastOverlayRenderKey = renderKey;
   }
 
-  // Redraw canvas whenever overlays, reelTime, or preset aspect changes
+  // Single reactive canvas draw path (only redraws when visible overlays actually change)
   $effect(() => {
     if (!store) return;
+    void overlayCanvas;
     void store.reelTime;
     void store.overlays;
     void stageAspectRatio;
+    void imageLoadVersion;
     drawOverlaysCanvas();
   });
 
@@ -533,6 +757,9 @@
     let rafId = 0;
     let lastTs = performance.now();
     let primaryUid: string | null = null;
+    let playbackEngaged = false;
+    let prerollStartedAtMs = 0;
+    let lastTickReelTime = -1;
 
     const tick = (now: number) => {
       const dt = Math.min(0.1, Math.max(0.001, (now - lastTs) / 1000));
@@ -541,6 +768,8 @@
       if (store) {
         const trimPreview = resolveActiveTrimPreview();
         if (trimPreview) {
+          playbackEngaged = false;
+          prerollStartedAtMs = 0;
           const targetASrc = trimPreview.item.clip.stream_url;
           const standbySrc = primaryDeckIsB ? deckASrc : deckBSrc;
           if (primaryUid !== trimPreview.item.uid) {
@@ -568,7 +797,8 @@
             trimPreview.sourceTime,
             trimPreview.item.speed,
             false,
-            0.008
+            now,
+            { pausedTolerance: 0.008 }
           );
           if (primaryBackground && store.framingMode === 'blur_fill') {
             syncVideoElement(
@@ -577,40 +807,125 @@
               trimPreview.sourceTime,
               trimPreview.item.speed,
               false,
-              0.008
+              now,
+              { pausedTolerance: 0.008 }
             );
           }
-          incomingDeck?.pause();
-          incomingBackground?.pause();
+          if (incomingDeck) safePause(incomingDeck, 1);
+          if (incomingBackground) safePause(incomingBackground, 1);
           duckEnvelope = 1.0;
           for (const a of store.audioClips) {
             const el = audioEls[a.uid];
-            if (el && !el.paused) el.pause();
+            if (el) safePause(el, 1);
           }
-          drawOverlaysCanvas();
         } else {
           const recording = store.voiceoverState === 'recording';
+          const externalJump =
+            lastTickReelTime >= 0 && Math.abs(store.reelTime - lastTickReelTime) > 0.25;
+
+          if (!store.isPlaying || recording || store.shuttleRate <= 0 || externalJump) {
+            playbackEngaged = false;
+            prerollStartedAtMs = 0;
+          }
+
           const rawNextTime = store.reelTime + dt * store.shuttleRate;
           const candidateTime = resolveCandidateStepTime(store.reelTime, dt, store.shuttleRate);
-          const playbackReady = recording || store.shuttleRate < 0 || playbackReadyAt(candidateTime, dt);
+
+          let playbackReady = true;
+          let playbackJustEngaged = false;
+          if (!recording && store.isPlaying && store.shuttleRate > 0) {
+            if (!playbackEngaged) {
+              if (prerollStartedAtMs === 0) prerollStartedAtMs = now;
+              const readyNow =
+                playbackReadyAt(store.reelTime, dt) ||
+                now - prerollStartedAtMs >= PREROLL_MAX_WAIT_MS;
+              if (readyNow) {
+                playbackEngaged = true;
+                playbackJustEngaged = true;
+                prerollStartedAtMs = 0;
+              } else {
+                playbackReady = false;
+              }
+            }
+          }
+
+          let usedPrimaryDeckClock = false;
+
           if (recording) {
             const targetTime = store.voiceoverStartTime + store.getVoiceoverCaptureElapsed(now);
             store.shuttleRate = 1;
             store.reelTime = Math.min(store.totalDuration, targetTime);
             store.isPlaying = store.clips.length > 0 && targetTime < store.totalDuration;
           } else if (store.isPlaying && playbackReady && store.totalDuration > 0) {
-            if (store.shuttleRate > 0 && candidateTime >= store.totalDuration) {
-              store.reelTime = store.totalDuration;
-              store.isPlaying = false;
-              store.shuttleRate = 1;
+            if (store.shuttleRate > 0) {
+              const prevState = resolveReelTime(store.layout, store.reelTime);
+              const prevSeg = prevState.primarySegment;
+              const prevItem = prevSeg ? store.clips[prevSeg.index] ?? null : null;
+              const activeDeck = primaryDeckIsB ? deckB : deckA;
+              const desiredRate = prevItem ? prevItem.speed * store.shuttleRate : 1;
+              const rateInRange = desiredRate >= 0.25 && desiredRate <= 4;
+
+              // Master-clock reelTime from primaryDeck.currentTime during steady single-segment playback
+              // so WebKitGTK/GStreamer preroll & hardware audio clock never fight wall-clock dt.
+              if (
+                prevSeg &&
+                prevItem &&
+                !prevItem.clip.missing &&
+                !prevState.activeTransition &&
+                rateInRange &&
+                activeDeck &&
+                activeDeck.currentSrc === prevItem.clip.stream_url &&
+                activeDeck.readyState >= 2 &&
+                !activeDeck.seeking &&
+                !activeDeck.ended
+              ) {
+                const st = getSyncState(activeDeck);
+                const deckReelTime =
+                  prevSeg.startTime + (activeDeck.currentTime - prevSeg.trimStart) / prevSeg.speed;
+                const inGrace =
+                  st.playStartedAtMs > 0 && now - st.playStartedAtMs < VIDEO_PLAY_GRACE_MS;
+
+                if (!activeDeck.paused && Math.abs(deckReelTime - store.reelTime) <= 0.5) {
+                  if (deckReelTime >= prevSeg.endTime - 0.002) {
+                    if (prevSeg.endTime >= store.totalDuration - 0.002) {
+                      store.reelTime = store.totalDuration;
+                      store.isPlaying = false;
+                      store.shuttleRate = 1;
+                    } else {
+                      store.reelTime = Math.min(store.totalDuration, prevSeg.endTime);
+                    }
+                    usedPrimaryDeckClock = true;
+                  } else if (deckReelTime > store.reelTime + 1e-4) {
+                    store.reelTime = Math.min(store.totalDuration, deckReelTime);
+                    usedPrimaryDeckClock = true;
+                  } else if (inGrace) {
+                    // Hold reelTime calmly during GStreamer startup preroll instead of racing ahead
+                    usedPrimaryDeckClock = true;
+                  }
+                } else if (inGrace || st.playPending || playbackJustEngaged) {
+                  usedPrimaryDeckClock = true;
+                }
+              }
+
+              if (!usedPrimaryDeckClock) {
+                if (candidateTime >= store.totalDuration) {
+                  store.reelTime = store.totalDuration;
+                  store.isPlaying = false;
+                  store.shuttleRate = 1;
+                } else {
+                  store.reelTime = candidateTime;
+                }
+              }
             } else if (rawNextTime <= 0 && store.shuttleRate < 0) {
               store.reelTime = 0;
               store.isPlaying = false;
               store.shuttleRate = 1;
             } else {
-              store.reelTime = store.shuttleRate > 0 ? candidateTime : rawNextTime;
+              store.reelTime = rawNextTime;
             }
           }
+
+          lastTickReelTime = store.reelTime;
 
           const state = resolveReelTime(store.layout, store.reelTime);
           const outSeg = state.primarySegment;
@@ -640,6 +955,10 @@
           if (outSeg && primaryUid !== outSeg.uid) {
             if (primaryUid !== null && targetASrc && standbySrc === targetASrc) {
               primaryDeckIsB = !primaryDeckIsB;
+            } else if (!recording && store.isPlaying) {
+              // Switched to an unpreloaded clip — briefly wait for initial ready frame
+              playbackEngaged = false;
+              prerollStartedAtMs = now;
             }
             primaryUid = outSeg.uid;
           }
@@ -671,7 +990,17 @@
               state.primaryClipTime,
               outItem.speed * absShuttle,
               forwardPlay,
-              forwardPlay ? 0.16 : 0.03
+              now,
+              {
+                pausedTolerance: VIDEO_PAUSED_TOLERANCE,
+                hardSeekTolerance: recording
+                  ? VIDEO_RECORDING_HARD_SEEK_TOLERANCE
+                  : VIDEO_HARD_SEEK_TOLERANCE,
+                seekCooldownMs: recording ? VIDEO_RECORDING_SEEK_COOLDOWN_MS : VIDEO_SEEK_COOLDOWN_MS,
+                playGraceMs: recording ? VIDEO_RECORDING_PLAY_GRACE_MS : VIDEO_PLAY_GRACE_MS,
+                recording,
+                skipDriftCorrection: usedPrimaryDeckClock && !recording && !tr,
+              }
             );
             if (primaryBackground && store.framingMode === 'blur_fill') {
               syncVideoElement(
@@ -680,7 +1009,16 @@
                 state.primaryClipTime,
                 outItem.speed * absShuttle,
                 forwardPlay,
-                forwardPlay ? 0.2 : 0.03
+                now,
+                {
+                  pausedTolerance: VIDEO_PAUSED_TOLERANCE,
+                  hardSeekTolerance: recording
+                    ? VIDEO_RECORDING_HARD_SEEK_TOLERANCE
+                    : VIDEO_HARD_SEEK_TOLERANCE + 0.1,
+                  seekCooldownMs: recording ? VIDEO_RECORDING_SEEK_COOLDOWN_MS : VIDEO_SEEK_COOLDOWN_MS,
+                  playGraceMs: recording ? VIDEO_RECORDING_PLAY_GRACE_MS : VIDEO_PLAY_GRACE_MS,
+                  recording,
+                }
               );
             }
             if (primaryDeck) {
@@ -689,8 +1027,8 @@
               const xfadeMul = tr ? 1 - tr.progress : 1;
               setMediaVolume(primaryDeck, baseGain * xfadeMul, true);
             }
-          } else if (primaryDeck && !primaryDeck.paused) {
-            primaryDeck.pause();
+          } else if (primaryDeck) {
+            safePause(primaryDeck, 1);
           }
 
           if (inItem && inSeg && tr && !inItem.clip.missing) {
@@ -700,7 +1038,16 @@
               tr.incomingClipTime,
               inItem.speed * absShuttle,
               forwardPlay,
-              forwardPlay ? 0.16 : 0.03
+              now,
+              {
+                pausedTolerance: VIDEO_PAUSED_TOLERANCE,
+                hardSeekTolerance: recording
+                  ? VIDEO_RECORDING_HARD_SEEK_TOLERANCE
+                  : VIDEO_HARD_SEEK_TOLERANCE,
+                seekCooldownMs: recording ? VIDEO_RECORDING_SEEK_COOLDOWN_MS : VIDEO_SEEK_COOLDOWN_MS,
+                playGraceMs: recording ? VIDEO_RECORDING_PLAY_GRACE_MS : VIDEO_PLAY_GRACE_MS,
+                recording,
+              }
             );
             if (incomingBackground && store.framingMode === 'blur_fill') {
               syncVideoElement(
@@ -709,7 +1056,16 @@
                 tr.incomingClipTime,
                 inItem.speed * absShuttle,
                 forwardPlay,
-                forwardPlay ? 0.2 : 0.03
+                now,
+                {
+                  pausedTolerance: VIDEO_PAUSED_TOLERANCE,
+                  hardSeekTolerance: recording
+                    ? VIDEO_RECORDING_HARD_SEEK_TOLERANCE
+                    : VIDEO_HARD_SEEK_TOLERANCE + 0.1,
+                  seekCooldownMs: recording ? VIDEO_RECORDING_SEEK_COOLDOWN_MS : VIDEO_SEEK_COOLDOWN_MS,
+                  playGraceMs: recording ? VIDEO_RECORDING_PLAY_GRACE_MS : VIDEO_PLAY_GRACE_MS,
+                  recording,
+                }
               );
             }
             if (incomingDeck) {
@@ -718,16 +1074,28 @@
               setMediaVolume(incomingDeck, baseGain * tr.progress, true);
             }
           } else if (nextPreloadItem && incomingDeck) {
-            syncVideoElement(incomingDeck, targetBSrc, nextPreloadTime, nextPreloadItem.speed, false, 0.05);
+            syncVideoElement(incomingDeck, targetBSrc, nextPreloadTime, nextPreloadItem.speed, false, now, {
+              pausedTolerance: 0.05,
+            });
             setMediaVolume(incomingDeck, 0, true);
-            if (incomingBackground) syncVideoElement(incomingBackground, targetBSrc, nextPreloadTime, nextPreloadItem.speed, false, 0.05);
+            if (incomingBackground) {
+              syncVideoElement(
+                incomingBackground,
+                targetBSrc,
+                nextPreloadTime,
+                nextPreloadItem.speed,
+                false,
+                now,
+                { pausedTolerance: 0.05 }
+              );
+            }
           } else {
-            incomingDeck?.pause();
-            incomingBackground?.pause();
+            if (incomingDeck) safePause(incomingDeck, 1);
+            if (incomingBackground) safePause(incomingBackground, 1);
           }
 
           // Compute signal-dependent RMS envelope on main-video bus matching FFmpeg `sidechaincompress` (`2A`)
-          if (mainAnalyser && analyserBuf && forwardPlay) {
+          if (mainAnalyser && analyserBuf && forwardPlay && hasActiveDucking) {
             mainAnalyser.getFloatTimeDomainData(analyserBuf);
             let sumSq = 0;
             for (let i = 0; i < analyserBuf.length; i++) {
@@ -744,7 +1112,13 @@
             duckEnvelope = 1.0;
           }
 
-          // Synchronize external A1/A2 `<audio>` tracks with fades, ducking, and drift re-seek (`GE8`)
+          // Synchronize external A1/A2 `<audio>` tracks with fades, ducking, and smooth rate/drift catch-up (`GE8`)
+          const audioHardSeekTol =
+            (recording ? VIDEO_RECORDING_HARD_SEEK_TOLERANCE : AUDIO_HARD_SEEK_TOLERANCE) *
+            Math.max(1, absShuttle);
+          const audioSeekCooldown = recording ? VIDEO_RECORDING_SEEK_COOLDOWN_MS : AUDIO_SEEK_COOLDOWN_MS;
+          const audioPlayGrace = recording ? VIDEO_RECORDING_PLAY_GRACE_MS : AUDIO_PLAY_GRACE_MS;
+
           for (const a of store.audioClips) {
             const el = audioEls[a.uid];
             const prevParams = lastAudioParams.get(a.uid);
@@ -758,15 +1132,18 @@
             if (!el || a.audio.missing) continue;
             if (muteForVoiceover) {
               setMediaVolume(el, a.muted ? 0 : a.volume, false);
-              el.pause();
+              safePause(el, 1);
               continue;
             }
             const segDur = Math.max(0, a.trim_end - a.trim_start);
             const segEnd = a.timeline_offset + segDur;
             const inWindow = store.reelTime >= a.timeline_offset && store.reelTime < segEnd;
-            const approachingWindow = store.reelTime < a.timeline_offset && a.timeline_offset - store.reelTime <= 0.6;
+            const approachingWindow =
+              store.reelTime < a.timeline_offset && a.timeline_offset - store.reelTime <= 0.6;
+            const baseAudioRate = Math.max(0.25, Math.min(4, absShuttle));
+
             if (!inWindow || !forwardPlay || a.muted || a.volume <= 1e-4) {
-              if (!el.paused) el.pause();
+              safePause(el, 1);
               if ((inWindow || approachingWindow) && el.readyState >= 1) {
                 const target = clampMediaSeekTarget(
                   el,
@@ -774,10 +1151,9 @@
                 );
                 const forceReseek = pendingAudioReseek.has(a.uid);
                 if (forceReseek || Math.abs((el.currentTime || 0) - target) > AUDIO_PAUSED_TOLERANCE) {
-                  try {
-                    el.currentTime = target;
+                  if (safeSeek(el, target, now, AUDIO_PAUSED_TOLERANCE, forceReseek)) {
                     pendingAudioReseek.delete(a.uid);
-                  } catch {}
+                  }
                 }
               }
               continue;
@@ -786,22 +1162,7 @@
             const local = store.reelTime - a.timeline_offset;
             const targetTime = clampMediaSeekTarget(el, a.trim_start + local);
             const forceReseek = pendingAudioReseek.has(a.uid);
-            const audioDriftTol = AUDIO_DRIFT_TOLERANCE * Math.max(1, absShuttle);
-            if (
-              el.readyState >= 1 &&
-              (forceReseek || (!el.seeking && Math.abs((el.currentTime || 0) - targetTime) > audioDriftTol))
-            ) {
-              try {
-                el.currentTime = targetTime;
-                pendingAudioReseek.delete(a.uid);
-              } catch {}
-            }
-            if (Math.abs(el.playbackRate - absShuttle) > 0.01) {
-              el.playbackRate = Math.max(0.25, Math.min(4, absShuttle));
-            }
-            if (el.paused) {
-              el.play().catch(() => {});
-            }
+            const st = getSyncState(el);
 
             let gain = a.volume;
             const [fi, fo] = audioFades(a.fade_in, a.fade_out, segDur);
@@ -809,9 +1170,47 @@
             if (fo > 1e-4 && local > segDur - fo) gain *= Math.max(0, (segDur - local) / fo);
             if (a.duck_under_video) gain *= duckEnvelope;
             setMediaVolume(el, gain, false);
-          }
 
-          drawOverlaysCanvas();
+            if (el.readyState >= 1) {
+              const needsInitialSeek =
+                el.paused &&
+                !el.seeking &&
+                Math.abs((el.currentTime || 0) - targetTime) > AUDIO_RATE_NUDGE_DEADBAND;
+              if (forceReseek || needsInitialSeek) {
+                if (safeSeek(el, targetTime, now, AUDIO_PAUSED_TOLERANCE, true)) {
+                  if (forceReseek) pendingAudioReseek.delete(a.uid);
+                }
+              }
+              safePlay(el, now);
+            } else if (targetTime <= AUDIO_RATE_NUDGE_DEADBAND) {
+              safePlay(el, now);
+            }
+
+            if (el.readyState >= 1 && !el.seeking) {
+              const drift = targetTime - (el.currentTime || 0);
+              const absDrift = Math.abs(drift);
+              const inGrace = st.playStartedAtMs > 0 && now - st.playStartedAtMs < audioPlayGrace;
+              const cooldownOk = now - st.lastSeekAtMs >= audioSeekCooldown;
+
+              if (!inGrace && cooldownOk && absDrift > audioHardSeekTol) {
+                safeSeek(el, targetTime, now, 0.02, true);
+                if (Math.abs(el.playbackRate - baseAudioRate) > 0.005) {
+                  el.playbackRate = baseAudioRate;
+                }
+              } else if (!inGrace && absDrift > AUDIO_RATE_NUDGE_DEADBAND * Math.max(1, absShuttle)) {
+                const maxBoost = recording ? 0.1 : 0.05;
+                const nudge = Math.max(-0.05, Math.min(maxBoost, drift * 0.25));
+                const desiredRate = Math.max(0.25, Math.min(4, baseAudioRate * (1 + nudge)));
+                if (Math.abs(el.playbackRate - desiredRate) > 0.005) {
+                  el.playbackRate = desiredRate;
+                }
+              } else if (absDrift <= AUDIO_RATE_NUDGE_DEADBAND * 0.5 * Math.max(1, absShuttle)) {
+                if (Math.abs(el.playbackRate - baseAudioRate) > 0.005) {
+                  el.playbackRate = baseAudioRate;
+                }
+              }
+            }
+          }
         }
       }
 
@@ -847,7 +1246,9 @@
 
   function togglePlay() {
     if (disabled || !store || store.clips.length === 0) return;
-    ensureAudioGraph();
+    if (!muteForVoiceover && (audioCtx || needsWebAudioGraph)) {
+      ensureAudioGraph();
+    }
     if (store.isPlaying) {
       store.isPlaying = false;
       store.shuttleRate = 1;
@@ -962,8 +1363,12 @@
     return `filter: blur(${sigma / dims.width * 100}cqw);`;
   });
 
-  // Keyboard transport starts the same Web Audio graph as the Play button.
-  $effect(() => { if (store?.isPlaying) ensureAudioGraph(); });
+  // Keyboard transport starts the same Web Audio graph as the Play button when needed.
+  $effect(() => {
+    if (store?.isPlaying && !muteForVoiceover && (audioCtx || needsWebAudioGraph)) {
+      ensureAudioGraph();
+    }
+  });
 </script>
 
 <div class="preview-root">
@@ -1118,8 +1523,10 @@
           </div>
         </div>
 
-        <!-- Live WYSIWYG Canvas Overlay Layer -->
-        <canvas bind:this={overlayCanvas} class="overlay-canvas"></canvas>
+        <!-- Live WYSIWYG Canvas Overlay Layer (only mounted when overlays exist) -->
+        {#if store.overlays.length > 0}
+          <canvas bind:this={overlayCanvas} class="overlay-canvas"></canvas>
+        {/if}
 
         <!-- Interactive Drag/Resize Handle for Selected Active Overlay -->
         {#if !disabled && !trimPreviewState && store.selectedOverlay && store.reelTime >= store.selectedOverlay.start_time && store.reelTime <= store.selectedOverlay.end_time}
@@ -1223,12 +1630,14 @@
     flex-direction: column;
     gap: 0.45rem;
     min-height: 0;
-    height: 100%;
+    min-width: 0;
+    flex: 1 0 auto;
   }
 
   .stage-outer {
-    flex: 1;
+    flex: 1 0 11rem;
     min-height: 11rem;
+    box-sizing: border-box;
     background: #080706;
     border: 1px solid var(--border);
     border-radius: 8px;

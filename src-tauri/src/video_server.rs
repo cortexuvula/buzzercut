@@ -138,7 +138,7 @@ impl VideoServer {
                         });
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
+                        thread::sleep(Duration::from_millis(1));
                     }
                     Err(e) => {
                         if shutdown.load(Ordering::SeqCst) {
@@ -509,18 +509,44 @@ fn is_expected_disconnect(err: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
+enum ResolvedTarget {
+    /// Mutable primary `/video` endpoint (served with `Cache-Control: no-store`).
+    Video(PathBuf),
+    /// Immutable registered `/asset/{id}` endpoint (cacheable privately by the webview).
+    Asset(PathBuf),
+}
+
+impl ResolvedTarget {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Video(p) | Self::Asset(p) => p,
+        }
+    }
+
+    fn cache_control(&self) -> &'static str {
+        match self {
+            Self::Video(_) => "no-store",
+            Self::Asset(_) => "private, max-age=3600",
+        }
+    }
+}
+
 fn resolve_request_target(
     request_path: &str,
     expected_token: &str,
     video_path: &Arc<Mutex<Option<PathBuf>>>,
     assets: &Arc<Mutex<HashMap<String, PathBuf>>>,
-) -> Option<PathBuf> {
+) -> Option<ResolvedTarget> {
     let prefix_len = expected_token.len() + 2; // "/{token}/"
     let remainder = request_path.get(prefix_len..)?;
     let subpath = remainder.split('?').next().unwrap_or("");
 
     if subpath == "video" {
-        return video_path.lock().ok().and_then(|g| g.clone());
+        return video_path
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .map(ResolvedTarget::Video);
     }
 
     if let Some(asset_id) = subpath.strip_prefix("asset/") {
@@ -531,7 +557,11 @@ fn resolve_request_target(
         {
             return None;
         }
-        return assets.lock().ok().and_then(|g| g.get(asset_id).cloned());
+        return assets
+            .lock()
+            .ok()
+            .and_then(|g| g.get(asset_id).cloned())
+            .map(ResolvedTarget::Asset);
     }
 
     None
@@ -652,7 +682,7 @@ fn handle_request(
         return Ok(());
     }
 
-    let Some(resolved_path) = resolve_request_target(path, expected_token, video_path, assets)
+    let Some(resolved_target) = resolve_request_target(path, expected_token, video_path, assets)
     else {
         write_error_response(
             stream,
@@ -665,9 +695,11 @@ fn handle_request(
         )?;
         return Ok(());
     };
+    let resolved_path = resolved_target.path();
+    let cache_control = resolved_target.cache_control();
 
     // Open the file directly (avoiding exists() TOCTOU race)
-    let mut file = match File::open(&resolved_path) {
+    let mut file = match File::open(resolved_path) {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => {
             write_error_response(
@@ -726,7 +758,7 @@ fn handle_request(
         return Ok(());
     }
 
-    let mime_type = mime_type_for_path(&resolved_path);
+    let mime_type = mime_type_for_path(resolved_path);
 
     // Parse Range header per RFC 9110 §14.1.2
     let (start, end, status_code) = match headers.get("range") {
@@ -761,7 +793,7 @@ fn handle_request(
          Content-Type: {}\r\n\
          Content-Length: {}\r\n\
          Accept-Ranges: bytes\r\n\
-         Cache-Control: no-store\r\n",
+         Cache-Control: {}\r\n",
         status_code,
         if status_code == 206 {
             "Partial Content"
@@ -769,7 +801,8 @@ fn handle_request(
             "OK"
         },
         mime_type,
-        content_length
+        content_length,
+        cache_control
     );
 
     if status_code == 206 {
@@ -1421,5 +1454,67 @@ mod tests {
             );
             assert_eq!(response.body, b"audio bytes");
         }
+    }
+
+    #[test]
+    fn test_video_server_asset_cache_control_vs_video_and_errors() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let video_file = temp_dir.path().join("main.mp4");
+        let wav_file = temp_dir.path().join("voiceover.wav");
+        std::fs::write(&video_file, b"video payload").unwrap();
+        std::fs::write(&wav_file, b"0123456789ABCDEF").unwrap();
+
+        let mut server = VideoServer::new();
+        let port = server.start(video_file).unwrap();
+        let (_, asset_url) = server.register_asset(wav_file).unwrap();
+        let token = server.token().to_string();
+        let (_, asset_request_path) = asset_url
+            .strip_prefix("http://")
+            .unwrap()
+            .split_once('/')
+            .unwrap();
+
+        // Immutable /asset/{id} responses are privately cacheable (both 200 and 206).
+        let asset_200 = send_request_full(
+            port,
+            &format!("GET /{asset_request_path} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+        );
+        assert!(asset_200.status.contains("200"));
+        assert_eq!(
+            asset_200.headers.get("cache-control").map(String::as_str),
+            Some("private, max-age=3600")
+        );
+
+        let asset_206 = send_request_full(
+            port,
+            &format!(
+                "GET /{asset_request_path} HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-7\r\n\r\n"
+            ),
+        );
+        assert!(asset_206.status.contains("206"));
+        assert_eq!(
+            asset_206.headers.get("cache-control").map(String::as_str),
+            Some("private, max-age=3600")
+        );
+        assert_eq!(asset_206.body, b"01234567");
+
+        // Mutable /video endpoint remains no-store.
+        let video_200 = send_request_full(port, &authed_get(&token, ""));
+        assert!(video_200.status.contains("200"));
+        assert_eq!(
+            video_200.headers.get("cache-control").map(String::as_str),
+            Some("no-store")
+        );
+
+        // Missing asset errors remain no-store.
+        let missing_404 = send_request_full(
+            port,
+            &format!("GET /{token}/asset/missing HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+        );
+        assert!(missing_404.status.contains("404"));
+        assert_eq!(
+            missing_404.headers.get("cache-control").map(String::as_str),
+            Some("no-store")
+        );
     }
 }
