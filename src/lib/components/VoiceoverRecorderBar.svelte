@@ -48,9 +48,34 @@
     return `${String(Math.floor(tenths / 600)).padStart(2, '0')}:${String(Math.floor(tenths / 10) % 60).padStart(2, '0')}.${tenths % 10}`;
   });
 
+  function detectPlatform(): 'macos' | 'windows' | 'linux' | 'other' {
+    if (typeof navigator === 'undefined') return 'other';
+    const platform = `${navigator.platform ?? ''} ${navigator.userAgent ?? ''}`.toLowerCase();
+    if (platform.includes('mac')) return 'macos';
+    if (platform.includes('win')) return 'windows';
+    if (platform.includes('linux') || platform.includes('x11')) return 'linux';
+    return 'other';
+  }
+
   function describeError(cause: unknown): string {
-    const message = cause instanceof Error ? cause.message : String(cause);
-    return `${message}. Check your microphone connection and permissions. On macOS, open System Settings → Privacy & Security → Microphone and allow BuzzerCut.`;
+    const raw = cause instanceof Error ? cause.message : String(cause);
+    const message = raw.trim().replace(/\.+$/, '') || 'Microphone recording failed';
+    if (/temporarily busy|in use by another|device is busy|microphone is (?:currently )?busy/i.test(message)) {
+      return `${message}. Close other apps using the microphone or choose another input device.`;
+    }
+    const platformHint = (() => {
+      switch (detectPlatform()) {
+        case 'macos':
+          return ' On macOS, open System Settings → Privacy & Security → Microphone and allow BuzzerCut.';
+        case 'windows':
+          return ' On Windows, open Settings → Privacy & security → Microphone and allow desktop apps.';
+        case 'linux':
+          return ' On Linux, check PipeWire/PulseAudio input settings and microphone permissions.';
+        default:
+          return '';
+      }
+    })();
+    return `${message}. Check your microphone connection and permissions.${platformHint}`;
   }
 
   async function refreshDevices() {

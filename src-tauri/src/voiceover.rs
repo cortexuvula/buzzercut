@@ -661,6 +661,98 @@ pub fn start_recording(
     start_recording_with_backend(&CpalCaptureBackend::new(), device_id, target_path, event_tx)
 }
 
+/// Maximum attempts for retrying transient `cpal::ErrorKind::DeviceBusy` errors.
+const DEVICE_BUSY_MAX_ATTEMPTS: usize = 4;
+
+/// Delay between retries when a device reports `cpal::ErrorKind::DeviceBusy`.
+const DEVICE_BUSY_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// Format a CPAL error into a user-facing message tailored to `err.kind()` without a trailing period.
+fn format_cpal_error_message(context: &str, err: &cpal::Error) -> String {
+    let raw_msg = err
+        .message()
+        .map(str::trim)
+        .map(|m| m.trim_end_matches('.'))
+        .filter(|m| !m.is_empty());
+
+    let detail = match err.kind() {
+        cpal::ErrorKind::DeviceBusy => match raw_msg {
+            Some(msg) => format!(
+                "microphone is temporarily busy or in use by another application or audio service ({})",
+                msg
+            ),
+            None => "microphone is temporarily busy or in use by another application or audio service"
+                .to_string(),
+        },
+        cpal::ErrorKind::PermissionDenied => match raw_msg {
+            Some(msg) => format!("microphone permission was denied ({})", msg),
+            None => "microphone permission was denied".to_string(),
+        },
+        cpal::ErrorKind::DeviceNotAvailable => match raw_msg {
+            Some(msg) => format!("microphone is unavailable or disconnected ({})", msg),
+            None => "microphone is unavailable or disconnected".to_string(),
+        },
+        _ => err.to_string().trim().trim_end_matches('.').to_string(),
+    };
+
+    format!("{context}: {detail}")
+}
+
+/// Convert a CPAL error into an [`AppError::Voiceover`] with kind-accurate diagnostics.
+fn format_cpal_error(context: &str, err: &cpal::Error) -> AppError {
+    AppError::Voiceover(format_cpal_error_message(context, err))
+}
+
+/// Retry a fallible CPAL operation a bounded number of times on transient `ErrorKind::DeviceBusy`.
+fn retry_on_device_busy_with_delay<T, F>(
+    max_attempts: usize,
+    retry_delay: Duration,
+    mut op: F,
+) -> Result<T, cpal::Error>
+where
+    F: FnMut() -> Result<T, cpal::Error>,
+{
+    let attempts = max_attempts.max(1);
+    for attempt in 0..attempts {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(err) if err.kind() == cpal::ErrorKind::DeviceBusy && attempt + 1 < attempts => {
+                if !retry_delay.is_zero() {
+                    thread::sleep(retry_delay);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("attempts >= 1 always returns inside the loop")
+}
+
+fn retry_on_device_busy<T, F>(op: F) -> Result<T, cpal::Error>
+where
+    F: FnMut() -> Result<T, cpal::Error>,
+{
+    retry_on_device_busy_with_delay(DEVICE_BUSY_MAX_ATTEMPTS, DEVICE_BUSY_RETRY_DELAY, op)
+}
+
+/// When falling back to Linux ALSA, prefer `"alsa:pipewire"` or `"alsa:pulse"` bridge PCMs
+/// over `"alsa:default"` or raw hardware PCMs (which fail with `EBUSY` while a sound server
+/// holds the card exclusively).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn prefer_alsa_bridge_default<T>(devices: &mut [(AudioInputDevice, T)]) -> bool {
+    let bridge_idx = devices
+        .iter()
+        .position(|(d, _)| d.id == "alsa:pipewire")
+        .or_else(|| devices.iter().position(|(d, _)| d.id == "alsa:pulse"));
+    let Some(idx) = bridge_idx else {
+        return false;
+    };
+    for (dev, _) in devices.iter_mut() {
+        dev.is_default = false;
+    }
+    devices[idx].0.is_default = true;
+    true
+}
+
 fn device_display_name(device: &cpal::Device, fallback_idx: usize) -> String {
     device
         .description()
@@ -680,9 +772,9 @@ fn enumerate_cpal_devices(host: &cpal::Host) -> AppResult<Vec<(AudioInputDevice,
         .and_then(|d| d.id().ok())
         .map(|id| id.to_string());
 
-    let devices_iter = host.input_devices().map_err(|e| {
-        AppError::Voiceover(format!("Failed to enumerate audio input devices: {}", e))
-    })?;
+    let devices_iter = host
+        .input_devices()
+        .map_err(|e| format_cpal_error("Failed to enumerate audio input devices", &e))?;
 
     let mut out = Vec::new();
     let mut name_counts = std::collections::HashMap::<String, usize>::new();
@@ -740,6 +832,11 @@ fn enumerate_cpal_devices(host: &cpal::Host) -> AppResult<Vec<(AudioInputDevice,
             );
             default_marked = true;
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    if host.id() == cpal::HostId::Alsa && prefer_alsa_bridge_default(&mut out) {
+        default_marked = true;
     }
 
     if !default_marked {
@@ -841,27 +938,40 @@ where
     best.map(|(_, cfg)| cfg)
 }
 
+/// Only fall through from `default_input_config()` to `supported_input_configs()` when the
+/// device's default config is unsupported; avoid a redundant failing probe on busy, denied,
+/// or disconnected devices.
+fn should_fallback_to_supported_configs(err: &cpal::Error) -> bool {
+    matches!(
+        err.kind(),
+        cpal::ErrorKind::UnsupportedConfig | cpal::ErrorKind::UnsupportedOperation
+    )
+}
+
 /// Negotiate a supported PCM input stream config: try `default_input_config()` first,
 /// then fall back to `supported_input_configs()` preferring F32/I16 at 48 kHz / 44.1 kHz.
 fn negotiate_pcm_input_config(device: &cpal::Device) -> AppResult<SupportedStreamConfig> {
-    if let Ok(default_cfg) = device.default_input_config() {
-        if is_supported_pcm_format(default_cfg.sample_format()) {
-            return Ok(default_cfg);
+    let unsupported_default_fmt = match retry_on_device_busy(|| device.default_input_config()) {
+        Ok(default_cfg) => {
+            if is_supported_pcm_format(default_cfg.sample_format()) {
+                return Ok(default_cfg);
+            }
+            Some(format!("{:?}", default_cfg.sample_format()))
         }
-    }
+        Err(err) if should_fallback_to_supported_configs(&err) => None,
+        Err(err) => {
+            return Err(format_cpal_error(
+                "Could not query microphone input format",
+                &err,
+            ));
+        }
+    };
 
-    let ranges = device.supported_input_configs().map_err(|e| {
-        AppError::Voiceover(format!(
-            "Could not query supported microphone formats (check OS microphone permission): {}",
-            e
-        ))
-    })?;
+    let ranges = retry_on_device_busy(|| device.supported_input_configs())
+        .map_err(|e| format_cpal_error("Could not query supported microphone formats", &e))?;
 
     select_best_pcm_input_config(ranges).ok_or_else(|| {
-        let fmt_desc = device
-            .default_input_config()
-            .map(|c| format!("{:?}", c.sample_format()))
-            .unwrap_or_else(|_| "unknown".to_string());
+        let fmt_desc = unsupported_default_fmt.unwrap_or_else(|| "unknown".to_string());
         AppError::Voiceover(format!("Unsupported audio sample format: {}", fmt_desc))
     })
 }
@@ -884,25 +994,27 @@ where
     T: SizedSample + Sample,
     f32: FromSample<T>,
 {
-    let err_sink = sink.clone();
-    device
-        .build_input_stream(
+    retry_on_device_busy(|| {
+        let data_sink = sink.clone();
+        let err_sink = sink.clone();
+        device.build_input_stream(
             *config,
             move |data: &[T], _: &cpal::InputCallbackInfo| {
-                if sink.is_aborted() {
+                if data_sink.is_aborted() {
                     return;
                 }
-                sink.push_interleaved_samples(data);
+                data_sink.push_interleaved_samples(data);
             },
             move |err| {
                 if !is_fatal_stream_error(&err) {
                     return;
                 }
-                err_sink.report_error(format!("Microphone stream error: {}", err));
+                err_sink.report_error(format_cpal_error_message("Microphone stream error", &err));
             },
             None,
         )
-        .map_err(|e| AppError::Voiceover(format!("Failed to open microphone input stream: {}", e)))
+    })
+    .map_err(|e| format_cpal_error("Failed to open microphone input stream", &e))
 }
 
 fn build_stream_for_format(
@@ -1004,12 +1116,8 @@ impl AudioCaptureBackend for CpalCaptureBackend {
                     let sink = sink_factory(sample_rate, channels)?;
                     let stream =
                         build_stream_for_format(&device, sample_format, &stream_config, sink)?;
-                    stream.play().map_err(|e| {
-                        AppError::Voiceover(format!(
-                            "Failed to start microphone capture (check OS microphone permission): {}",
-                            e
-                        ))
-                    })?;
+                    retry_on_device_busy(|| stream.play())
+                        .map_err(|e| format_cpal_error("Failed to start microphone capture", &e))?;
 
                     Ok((device_name, sample_rate, stream))
                 })();
@@ -1365,6 +1473,155 @@ mod tests {
         assert!(is_fatal_stream_error(&cpal::Error::new(
             cpal::ErrorKind::PermissionDenied
         )));
+    }
+
+    #[test]
+    fn test_format_cpal_error_distinguishes_busy_permission_and_unavailable() {
+        let busy = format_cpal_error(
+            "Could not query microphone input format",
+            &cpal::Error::new(cpal::ErrorKind::DeviceBusy),
+        );
+        let busy_str = busy.to_string();
+        assert!(busy_str.contains("temporarily busy"));
+        assert!(busy_str.contains("in use by another application or audio service"));
+        assert!(
+            !busy_str.to_lowercase().contains("permission"),
+            "DeviceBusy error must not blame OS permissions: {}",
+            busy_str
+        );
+        assert!(
+            !busy_str.ends_with('.'),
+            "Formatted error should not end with trailing period: {}",
+            busy_str
+        );
+
+        let busy_with_msg = format_cpal_error(
+            "Failed to open microphone input stream",
+            &cpal::Error::with_message(cpal::ErrorKind::DeviceBusy, "AUDCLNT_E_DEVICE_IN_USE."),
+        );
+        let busy_msg_str = busy_with_msg.to_string();
+        assert!(busy_msg_str.contains("in use by another application"));
+        assert!(busy_msg_str.contains("AUDCLNT_E_DEVICE_IN_USE"));
+        assert!(!busy_msg_str.contains("..)"));
+
+        let denied = format_cpal_error(
+            "Could not query microphone input format",
+            &cpal::Error::new(cpal::ErrorKind::PermissionDenied),
+        );
+        assert!(denied
+            .to_string()
+            .contains("microphone permission was denied"));
+
+        let missing = format_cpal_error(
+            "Failed to start microphone capture",
+            &cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable),
+        );
+        assert!(missing
+            .to_string()
+            .contains("microphone is unavailable or disconnected"));
+    }
+
+    #[test]
+    fn test_should_fallback_to_supported_configs_only_for_unsupported() {
+        assert!(should_fallback_to_supported_configs(&cpal::Error::new(
+            cpal::ErrorKind::UnsupportedConfig
+        )));
+        assert!(should_fallback_to_supported_configs(&cpal::Error::new(
+            cpal::ErrorKind::UnsupportedOperation
+        )));
+        assert!(!should_fallback_to_supported_configs(&cpal::Error::new(
+            cpal::ErrorKind::DeviceBusy
+        )));
+        assert!(!should_fallback_to_supported_configs(&cpal::Error::new(
+            cpal::ErrorKind::PermissionDenied
+        )));
+        assert!(!should_fallback_to_supported_configs(&cpal::Error::new(
+            cpal::ErrorKind::DeviceNotAvailable
+        )));
+        assert!(!should_fallback_to_supported_configs(&cpal::Error::new(
+            cpal::ErrorKind::BackendError
+        )));
+    }
+
+    #[test]
+    fn test_retry_on_device_busy_succeeds_after_transient_errors() {
+        let mut attempts = 0usize;
+        let result = retry_on_device_busy_with_delay(4, Duration::ZERO, || {
+            attempts += 1;
+            if attempts < 3 {
+                Err(cpal::Error::new(cpal::ErrorKind::DeviceBusy))
+            } else {
+                Ok(42)
+            }
+        });
+        assert_eq!(result.unwrap(), 42);
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn test_retry_on_device_busy_stops_after_max_attempts() {
+        let mut attempts = 0usize;
+        let err = retry_on_device_busy_with_delay::<(), _>(4, Duration::ZERO, || {
+            attempts += 1;
+            Err(cpal::Error::new(cpal::ErrorKind::DeviceBusy))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), cpal::ErrorKind::DeviceBusy);
+        assert_eq!(attempts, 4);
+    }
+
+    #[test]
+    fn test_retry_on_device_busy_does_not_retry_non_busy_errors() {
+        let mut attempts = 0usize;
+        let err = retry_on_device_busy_with_delay::<(), _>(4, Duration::ZERO, || {
+            attempts += 1;
+            Err(cpal::Error::new(cpal::ErrorKind::PermissionDenied))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), cpal::ErrorKind::PermissionDenied);
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn test_prefer_alsa_bridge_default_prefers_pipewire_then_pulse() {
+        let make = |id: &str, name: &str, is_default: bool| {
+            (
+                AudioInputDevice {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    is_default,
+                },
+                (),
+            )
+        };
+
+        let mut both = vec![
+            make("alsa:default", "Default Audio Device", true),
+            make("alsa:pulse", "PulseAudio Sound Server", false),
+            make("alsa:pipewire", "PipeWire Sound Server", false),
+            make("alsa:hw:CARD=0,DEV=0", "USB Mic", false),
+        ];
+        assert!(prefer_alsa_bridge_default(&mut both));
+        assert!(!both[0].0.is_default);
+        assert!(!both[1].0.is_default);
+        assert!(both[2].0.is_default);
+        assert!(!both[3].0.is_default);
+
+        let mut pulse_only = vec![
+            make("alsa:default", "Default Audio Device", true),
+            make("alsa:pulse", "PulseAudio Sound Server", false),
+        ];
+        assert!(prefer_alsa_bridge_default(&mut pulse_only));
+        assert!(!pulse_only[0].0.is_default);
+        assert!(pulse_only[1].0.is_default);
+
+        let mut raw_only = vec![
+            make("alsa:default", "Default Audio Device", true),
+            make("alsa:hw:CARD=0,DEV=0", "USB Mic", false),
+        ];
+        assert!(!prefer_alsa_bridge_default(&mut raw_only));
+        assert!(raw_only[0].0.is_default);
+        assert!(!raw_only[1].0.is_default);
     }
 
     #[test]
