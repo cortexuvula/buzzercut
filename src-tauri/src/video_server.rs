@@ -564,8 +564,8 @@ fn compute_asset_etag(metadata: &std::fs::Metadata) -> String {
 /// Uses `stream.write` in a loop with a short socket write timeout so server
 /// shutdown interrupts stalled writers promptly while legitimately paused
 /// players are not disconnected mid-stream before `max_idle` elapses.
-fn write_chunk_with_backpressure(
-    stream: &mut TcpStream,
+fn write_chunk_with_backpressure<W: Write>(
+    stream: &mut W,
     mut chunk: &[u8],
     shutdown: &AtomicBool,
     max_idle: Duration,
@@ -1660,35 +1660,106 @@ mod tests {
         assert_eq!(received.len(), payload_len);
         assert!(received.iter().all(|&b| b == 0xAB));
 
-        // 2. Verify shutdown interrupts a backpressured writer promptly with ConnectionAborted.
-        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr2 = listener2.local_addr().unwrap();
+        // 2. Verify retries across WouldBlock/TimedOut/Interrupted deliver full payload
+        //    deterministically across all platforms (independent of OS TCP buffer sizes).
+        struct ScriptedWriter {
+            outcomes: std::collections::VecDeque<io::Result<usize>>,
+            written: Vec<u8>,
+        }
+
+        impl Write for ScriptedWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                match self.outcomes.pop_front() {
+                    Some(Ok(n)) => {
+                        let take = n.min(buf.len());
+                        self.written.extend_from_slice(&buf[..take]);
+                        Ok(take)
+                    }
+                    Some(Err(e)) => Err(e),
+                    None => {
+                        self.written.extend_from_slice(buf);
+                        Ok(buf.len())
+                    }
+                }
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut scripted = ScriptedWriter {
+            outcomes: std::collections::VecDeque::from([
+                Err(io::Error::new(ErrorKind::WouldBlock, "backpressure")),
+                Ok(3),
+                Err(io::Error::new(ErrorKind::Interrupted, "signal")),
+                Err(io::Error::new(ErrorKind::TimedOut, "paused player")),
+                Ok(5),
+            ]),
+            written: Vec::new(),
+        };
+        let shutdown_ok = AtomicBool::new(false);
+        write_chunk_with_backpressure(
+            &mut scripted,
+            b"abcdefgh",
+            &shutdown_ok,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(scripted.written, b"abcdefgh");
+
+        // 3. Verify shutdown interrupts a backpressured writer promptly with ConnectionAborted.
+        struct AlwaysTimedOutWriter {
+            attempts: usize,
+            shutdown: Arc<AtomicBool>,
+            trigger_after: usize,
+        }
+
+        impl Write for AlwaysTimedOutWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                self.attempts += 1;
+                if self.attempts >= self.trigger_after {
+                    self.shutdown.store(true, Ordering::Release);
+                }
+                Err(io::Error::new(ErrorKind::TimedOut, "backpressure"))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
         let shutdown2 = Arc::new(AtomicBool::new(false));
-        let shutdown2_trigger = Arc::clone(&shutdown2);
-
-        let _stalled_reader = TcpStream::connect(addr2).unwrap();
-        let (mut server_stream2, _) = listener2.accept().unwrap();
-        server_stream2
-            .set_write_timeout(Some(Duration::from_millis(25)))
-            .unwrap();
-
-        let stopper = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(60));
-            shutdown2_trigger.store(true, Ordering::Release);
-        });
-
-        // Write a large chunk that exceeds loopback socket buffers without reading.
-        let large_chunk = vec![0xCDu8; 32 * 1024 * 1024];
+        let mut stalled_writer = AlwaysTimedOutWriter {
+            attempts: 0,
+            shutdown: Arc::clone(&shutdown2),
+            trigger_after: 3,
+        };
         let err = write_chunk_with_backpressure(
-            &mut server_stream2,
-            &large_chunk,
+            &mut stalled_writer,
+            b"payload",
             &shutdown2,
             Duration::from_secs(5),
         )
         .unwrap_err();
-        stopper.join().unwrap();
-
+        assert_eq!(stalled_writer.attempts, 3);
         assert_eq!(err.kind(), ErrorKind::ConnectionAborted);
         assert!(is_expected_disconnect(&err));
+
+        // 4. Verify max_idle terminates a permanently stalled writer when shutdown is false.
+        let shutdown3 = Arc::new(AtomicBool::new(false));
+        let mut permanent_stall = AlwaysTimedOutWriter {
+            attempts: 0,
+            shutdown: Arc::clone(&shutdown3),
+            trigger_after: usize::MAX,
+        };
+        let idle_err = write_chunk_with_backpressure(
+            &mut permanent_stall,
+            b"payload",
+            &shutdown3,
+            Duration::from_millis(10),
+        )
+        .unwrap_err();
+        assert_eq!(idle_err.kind(), ErrorKind::TimedOut);
     }
 }
