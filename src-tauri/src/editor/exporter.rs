@@ -1645,20 +1645,36 @@ impl Exporter {
                 let input_str = ov_path.to_str().ok_or_else(|| {
                     AppError::Export("Overlay path contains non-UTF8 characters".to_string())
                 })?;
-                args.extend([
-                    "-f".to_string(),
-                    "image2".to_string(),
-                    "-pattern_type".to_string(),
-                    "none".to_string(),
-                    "-loop".to_string(),
-                    "1".to_string(),
-                    "-framerate".to_string(),
-                    loop_fps.clone(),
-                    "-t".to_string(),
-                    loop_dur.clone(),
-                    "-i".to_string(),
-                    input_str.to_string(),
-                ]);
+                if is_gif_image(ov_path) {
+                    // FFmpeg 6.x `image2` does not map `.gif` to the GIF decoder; use the
+                    // dedicated `gif` demuxer (which opens filenames literally, ignoring `%`)
+                    // with `-stream_loop -1` so single-frame and animated GIFs stay live.
+                    args.extend([
+                        "-f".to_string(),
+                        "gif".to_string(),
+                        "-stream_loop".to_string(),
+                        "-1".to_string(),
+                        "-t".to_string(),
+                        loop_dur.clone(),
+                        "-i".to_string(),
+                        input_str.to_string(),
+                    ]);
+                } else {
+                    args.extend([
+                        "-f".to_string(),
+                        "image2".to_string(),
+                        "-pattern_type".to_string(),
+                        "none".to_string(),
+                        "-loop".to_string(),
+                        "1".to_string(),
+                        "-framerate".to_string(),
+                        loop_fps.clone(),
+                        "-t".to_string(),
+                        loop_dur.clone(),
+                        "-i".to_string(),
+                        input_str.to_string(),
+                    ]);
+                }
             }
 
             args.push(script_flag.to_string());
@@ -1999,4 +2015,18 @@ impl Exporter {
         Self::commit_temp_output(out_guard, output_path)?;
         Ok(size)
     }
+}
+
+/// Detect GIF still/animated overlay files by magic header (`GIF87a` / `GIF89a`),
+/// falling back to the `.gif` extension if the file header cannot be inspected.
+fn is_gif_image(path: &Path) -> bool {
+    if let Ok(mut f) = std::fs::File::open(path) {
+        let mut magic = [0u8; 6];
+        if std::io::Read::read_exact(&mut f, &mut magic).is_ok() {
+            return &magic == b"GIF87a" || &magic == b"GIF89a";
+        }
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))
 }
