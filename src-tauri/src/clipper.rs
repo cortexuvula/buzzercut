@@ -211,7 +211,9 @@ impl Clipper {
             "-c".to_string(),
             "copy".to_string(),
             "-avoid_negative_ts".to_string(),
-            "1".to_string(),
+            "make_zero".to_string(),
+            "-movflags".to_string(),
+            "+faststart".to_string(),
         ];
         (input_args, output_args)
     }
@@ -593,6 +595,12 @@ mod tests {
         assert!(copy_out.windows(2).any(|w| w == ["-map", "0:a:0?"]));
         assert!(copy_out.contains(&"-sn".to_string()));
         assert!(copy_out.contains(&"-dn".to_string()));
+        assert!(copy_out
+            .windows(2)
+            .any(|w| w == ["-avoid_negative_ts", "make_zero"]));
+        assert!(copy_out
+            .windows(2)
+            .any(|w| w == ["-movflags", "+faststart"]));
 
         // Transcode fallback must put -ss BEFORE -i (in input_args) and -t duration
         // AFTER -i (in output_args) so long videos seek immediately instead of

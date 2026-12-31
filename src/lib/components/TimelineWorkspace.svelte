@@ -531,6 +531,12 @@
 
   const audioTrack0 = $derived(store.audioClips.filter((a) => a.track_index === 0));
   const audioTrack1 = $derived(store.audioClips.filter((a) => a.track_index === 1));
+  // Quantize aria-valuenow during playback (~2 Hz) to avoid 60 Hz DOM attribute mutations
+  const ariaPlayheadNow = $derived(
+    store.isPlaying
+      ? Math.round(store.reelTime * 2) / 2
+      : Math.round(store.reelTime * 100) / 100
+  );
 </script>
 
 <section class="nle-timeline" aria-label="Multi-track video timeline">
@@ -695,7 +701,7 @@
           aria-label="Timeline playhead ruler"
           aria-valuemin={0}
           aria-valuemax={store.totalDuration}
-          aria-valuenow={store.reelTime}
+          aria-valuenow={ariaPlayheadNow}
           onpointerdown={startScrubbing}
         >
           {#each rulerTicks as tick (tick.time)}
@@ -927,11 +933,22 @@
         <!-- A2 SFX / Commentary Track -->
         <div class="track-lane audio-lane">
           {#if store.voiceoverState === 'recording'}
+            {@const recLeftPx = store.voiceoverStartTime * pxPerSec}
+            {@const recMaxPx = Math.max(1, trackWidthPx - recLeftPx)}
+            {@const recScaleX = Math.max(
+              2 / recMaxPx,
+              Math.min(1, (store.voiceoverElapsed * pxPerSec) / recMaxPx)
+            )}
             <div
               class="track-block live-recording-block"
-              style="left: {store.voiceoverStartTime * pxPerSec}px; width: {Math.max(2, store.voiceoverElapsed * pxPerSec)}px;"
+              style="left: {recLeftPx}px; width: {recMaxPx}px;"
               aria-label="Voiceover recording on A2"
             >
+              <div
+                class="live-recording-fill"
+                style="transform: scaleX({recScaleX});"
+                aria-hidden="true"
+              ></div>
               <span class="block-label">● REC · Voiceover</span>
             </div>
           {/if}
@@ -1005,6 +1022,7 @@
     min-width: 0;
     box-sizing: border-box;
     flex-shrink: 0;
+    contain: layout paint;
   }
 
   .timeline-toolbar {
@@ -1083,15 +1101,32 @@
 
   .voiceover-toggle.recording span { animation: recording-pulse 1.2s ease-in-out infinite; }
 
-  .live-recording-block {
+  .track-block.live-recording-block {
     z-index: 4;
     padding: 0 0.5rem;
-    border-color: var(--danger-text);
-    background: color-mix(in srgb, var(--danger-text) 22%, transparent);
+    border: none;
+    box-shadow: inset 2px 0 0 var(--danger-text);
+    background: transparent;
     pointer-events: none;
   }
 
-  .live-recording-block .block-label { color: var(--danger-text); }
+  .live-recording-fill {
+    position: absolute;
+    inset: 0;
+    background: color-mix(in srgb, var(--danger-text) 22%, transparent);
+    border-top: 1px solid var(--danger-text);
+    border-bottom: 1px solid var(--danger-text);
+    border-radius: 4px;
+    transform-origin: left center;
+    will-change: transform;
+    pointer-events: none;
+  }
+
+  .track-block.live-recording-block .block-label {
+    position: relative;
+    z-index: 1;
+    color: var(--danger-text);
+  }
   @keyframes recording-pulse { 50% { opacity: 0.35; } }
   @media (prefers-reduced-motion: reduce) {
     .voiceover-toggle.recording span { animation: none; }
