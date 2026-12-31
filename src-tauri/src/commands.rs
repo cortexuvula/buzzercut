@@ -1,6 +1,9 @@
+use std::future::Future;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
+use chrono::Local;
 use tauri::{Emitter, State};
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio::task::JoinHandle;
@@ -8,8 +11,8 @@ use tokio::time::Duration;
 
 use crate::clipper::{ClipResult, Clipper};
 use crate::controller::{
-    Controller, RegisteredAudioAsset, RegisteredEditorAsset, RegisteredImageAsset,
-    RegisteredThumbnailAsset,
+    ActiveVoiceoverSession, Controller, RegisteredAudioAsset, RegisteredEditorAsset,
+    RegisteredImageAsset, RegisteredThumbnailAsset, VoiceoverSessionState,
 };
 use crate::converter::{ConversionStatus, Converter};
 use crate::editor::{
@@ -25,6 +28,10 @@ use crate::error::AppError;
 use crate::settings::Settings;
 use crate::storage::Clip;
 use crate::video_server::VideoServer;
+use crate::voiceover::{
+    self, AudioCaptureBackend, AudioInputDevice, CpalCaptureBackend, VoiceoverEvent,
+    VoiceoverLevelEvent, VoiceoverRecorderHandle,
+};
 
 const CONVERSION_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
 const CLIP_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -67,6 +74,26 @@ pub struct LoadedEditorDraft {
     pub framing_mode: FramingMode,
     pub transition_secs: f64,
     pub updated_at: Option<String>,
+}
+
+/// Metadata returned immediately when a voiceover recording starts.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct VoiceoverStartInfo {
+    pub device_name: String,
+    pub file_name: String,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct VoiceoverLevelNotification {
+    recording_id: String,
+    #[serde(flatten)]
+    level: VoiceoverLevelEvent,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct VoiceoverErrorNotification {
+    recording_id: String,
+    message: String,
 }
 
 /// Prepared external audio asset ready for NLE preview and export (`GE4`, `GE6`).
@@ -1338,6 +1365,12 @@ async fn export_video_logic_with_timeouts(
     // Phase 1: Acquire export semaphore and resolve authoritative clip paths
     let (_permit, resolved_clips, active_source_video) = {
         let mut ctrl = controller.lock().await;
+        if ctrl.is_shutting_down {
+            return Err("Cannot export while the application is closing".to_string());
+        }
+        if ctrl.is_recording_voiceover() {
+            return Err("Cannot export while recording a voiceover".to_string());
+        }
         let permit = Arc::clone(&ctrl.export_semaphore)
             .try_acquire_owned()
             .map_err(|_| "Export already in progress".to_string())?;
@@ -1498,17 +1531,64 @@ pub async fn cancel_export(state: State<'_, Arc<Mutex<Controller>>>) -> Result<b
 
 /// Release registered Video Editor preview assets when closing the editor so
 /// unused converted preview files are no longer pinned against cache cleanup.
+/// Also cancels and deterministically drains any in-flight voiceover session
+/// (`Starting`, `Recording`, or `Stopping`) off-lock before returning.
 pub async fn release_editor_assets_logic(
     controller: Arc<Mutex<Controller>>,
     video_server: Arc<Mutex<VideoServer>>,
 ) -> Result<(), String> {
-    let mut ctrl = controller.lock().await;
-    if ctrl.is_exporting() {
-        return Err("Cannot release editor assets while export is in progress".to_string());
+    enum VoiceoverDrain {
+        None,
+        CancelHandle {
+            session_id: u64,
+            handle: VoiceoverRecorderHandle,
+        },
+        AwaitPermit(Arc<tokio::sync::Semaphore>),
     }
-    ctrl.release_editor_assets();
-    let mut server = video_server.lock().await;
-    server.clear_assets()
+
+    let (drain, clear_res) = {
+        let mut ctrl = controller.lock().await;
+        if ctrl.is_exporting() {
+            return Err("Cannot release editor assets while export is in progress".to_string());
+        }
+        ctrl.release_editor_assets();
+        let drain = match ctrl.active_voiceover.as_mut() {
+            None => VoiceoverDrain::None,
+            Some(session) => {
+                session.cancel_flag.store(true, Ordering::Release);
+                match std::mem::replace(&mut session.state, VoiceoverSessionState::Stopping) {
+                    VoiceoverSessionState::Recording { handle } => VoiceoverDrain::CancelHandle {
+                        session_id: session.session_id,
+                        handle,
+                    },
+                    VoiceoverSessionState::Starting => {
+                        session.state = VoiceoverSessionState::Starting;
+                        VoiceoverDrain::AwaitPermit(Arc::clone(&ctrl.voiceover_semaphore))
+                    }
+                    VoiceoverSessionState::Stopping => {
+                        VoiceoverDrain::AwaitPermit(Arc::clone(&ctrl.voiceover_semaphore))
+                    }
+                }
+            }
+        };
+        let clear_res = {
+            let mut server = video_server.lock().await;
+            server.clear_assets()
+        };
+        (drain, clear_res)
+    };
+
+    match drain {
+        VoiceoverDrain::None => {}
+        VoiceoverDrain::CancelHandle { session_id, handle } => {
+            let _ = spawn_cancel_voiceover_handle(controller, session_id, handle).await;
+        }
+        VoiceoverDrain::AwaitPermit(semaphore) => {
+            let _ = semaphore.acquire_owned().await;
+        }
+    }
+
+    clear_res
 }
 
 #[tauri::command]
@@ -2676,6 +2756,12 @@ async fn export_nle_video_logic_with_timeouts(
     // Keep the lock brief: base64 PNG decoding runs off-lock in Phase 2 (`3-phase lock discipline`).
     let (_permit, resolved_clips, resolved_audio, phase1_overlays, active_source_video) = {
         let mut ctrl = controller.lock().await;
+        if ctrl.is_shutting_down {
+            return Err("Cannot export while the application is closing".to_string());
+        }
+        if ctrl.is_recording_voiceover() {
+            return Err("Cannot export while recording a voiceover".to_string());
+        }
         let permit = Arc::clone(&ctrl.export_semaphore)
             .try_acquire_owned()
             .map_err(|_| "Export already in progress".to_string())?;
@@ -2986,12 +3072,518 @@ pub async fn export_nle_video(
     result
 }
 
+// ---------------------------------------------------------------------------
+// In-App Voiceover Recording Commands
+// ---------------------------------------------------------------------------
+
+static VOICEOVER_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn next_voiceover_filename() -> String {
+    let seq = VOICEOVER_FILE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    let stamp = Local::now().format("%Y%m%d_%H%M%S_%f");
+    format!("voiceover_{}_{:03}.wav", stamp, seq)
+}
+
+async fn clear_voiceover_session_if_matching(controller: &Arc<Mutex<Controller>>, session_id: u64) {
+    let mut ctrl = controller.lock().await;
+    if ctrl
+        .active_voiceover
+        .as_ref()
+        .is_some_and(|s| s.session_id == session_id)
+    {
+        ctrl.active_voiceover = None;
+    }
+}
+
+async fn clear_voiceover_session_and_check_closed(
+    controller: &Arc<Mutex<Controller>>,
+    session_id: u64,
+    editor_generation: u64,
+) -> bool {
+    let mut ctrl = controller.lock().await;
+    let editor_closed = ctrl.editor_generation != editor_generation;
+    if ctrl
+        .active_voiceover
+        .as_ref()
+        .is_some_and(|s| s.session_id == session_id)
+    {
+        ctrl.active_voiceover = None;
+    }
+    editor_closed
+}
+
+fn spawn_cancel_voiceover_handle(
+    controller: Arc<Mutex<Controller>>,
+    session_id: u64,
+    handle: VoiceoverRecorderHandle,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let _ = tokio::task::spawn_blocking(move || handle.cancel()).await;
+        clear_voiceover_session_if_matching(&controller, session_id).await;
+    })
+}
+
+/// Enumerate OS audio input devices off the async runtime via `spawn_blocking`.
+pub async fn list_audio_input_devices_logic() -> Result<Vec<AudioInputDevice>, String> {
+    tokio::task::spawn_blocking(voiceover::list_audio_input_devices)
+        .await
+        .map_err(|e| format!("Audio device enumeration task failed: {}", e))?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn list_audio_input_devices() -> Result<Vec<AudioInputDevice>, String> {
+    list_audio_input_devices_logic().await
+}
+
+/// Core 3-phase voiceover startup using an injectable [`AudioCaptureBackend`].
+///
+/// Reserves `ActiveVoiceoverSession` in `Starting` state (holding the semaphore permit)
+/// BEFORE dropping the `Controller` lock for off-lock device startup, so concurrent
+/// `cancel_voiceover_recording_logic`, `release_editor_assets_logic`, or window shutdown
+/// deterministically abort and drain startup without leaking streams or temp files.
+pub async fn start_voiceover_recording_with_backend_logic(
+    controller: Arc<Mutex<Controller>>,
+    backend: Arc<dyn AudioCaptureBackend>,
+    device_id: Option<String>,
+    event_tx: mpsc::Sender<VoiceoverEvent>,
+) -> Result<VoiceoverStartInfo, String> {
+    // Phase 1: Reserve session + semaphore permit under brief Controller lock.
+    let (session_id, editor_generation, cancel_flag, voiceovers_dir) = {
+        let mut ctrl = controller.lock().await;
+        if ctrl.is_shutting_down {
+            return Err("Cannot record voiceover while the application is closing".to_string());
+        }
+        if ctrl.is_exporting() {
+            return Err("Cannot record voiceover while an export is in progress".to_string());
+        }
+        let permit = Arc::clone(&ctrl.voiceover_semaphore)
+            .try_acquire_owned()
+            .map_err(|_| AppError::VoiceoverInProgress.to_string())?;
+        if ctrl.active_voiceover.is_some() {
+            return Err(AppError::VoiceoverInProgress.to_string());
+        }
+        ctrl.next_voiceover_session_id = ctrl.next_voiceover_session_id.wrapping_add(1);
+        let session_id = ctrl.next_voiceover_session_id;
+        let editor_generation = ctrl.editor_generation;
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let voiceovers_dir = ctrl.voiceovers_dir.clone();
+        ctrl.active_voiceover = Some(ActiveVoiceoverSession {
+            session_id,
+            editor_generation,
+            cancel_flag: Arc::clone(&cancel_flag),
+            state: VoiceoverSessionState::Starting,
+            _permit: permit,
+        });
+        (session_id, editor_generation, cancel_flag, voiceovers_dir)
+    };
+
+    // Phase 2: Lazily create `<config_dir>/voiceovers/` and open the capture backend off-lock.
+    if cancel_flag.load(Ordering::Acquire) {
+        let editor_closed =
+            clear_voiceover_session_and_check_closed(&controller, session_id, editor_generation)
+                .await;
+        return Err(if editor_closed {
+            "Editor closed while starting voiceover recording".to_string()
+        } else {
+            "Voiceover recording cancelled during startup".to_string()
+        });
+    }
+
+    if let Err(e) = tokio::fs::create_dir_all(&voiceovers_dir).await {
+        clear_voiceover_session_if_matching(&controller, session_id).await;
+        return Err(format!(
+            "Failed to create voiceovers directory '{}': {}",
+            voiceovers_dir.display(),
+            e
+        ));
+    }
+
+    if cancel_flag.load(Ordering::Acquire) {
+        let editor_closed =
+            clear_voiceover_session_and_check_closed(&controller, session_id, editor_generation)
+                .await;
+        return Err(if editor_closed {
+            "Editor closed while starting voiceover recording".to_string()
+        } else {
+            "Voiceover recording cancelled during startup".to_string()
+        });
+    }
+
+    let file_name = next_voiceover_filename();
+    let target_path = voiceovers_dir.join(&file_name);
+
+    let start_res = tokio::task::spawn_blocking(move || {
+        voiceover::start_recording_with_backend(
+            backend.as_ref(),
+            device_id.as_deref(),
+            target_path,
+            event_tx,
+        )
+    })
+    .await;
+
+    let handle = match start_res {
+        Ok(Ok(handle)) => handle,
+        Ok(Err(err)) => {
+            clear_voiceover_session_if_matching(&controller, session_id).await;
+            return Err(err.to_string());
+        }
+        Err(join_err) => {
+            clear_voiceover_session_if_matching(&controller, session_id).await;
+            return Err(format!("Voiceover startup task failed: {}", join_err));
+        }
+    };
+
+    let device_name = handle.device_name().to_string();
+
+    // Phase 3: Atomically validate generation, session identity, and cancel_flag before installing.
+    let stale_handle = {
+        let mut ctrl = controller.lock().await;
+        let is_valid = !ctrl.is_shutting_down
+            && ctrl.editor_generation == editor_generation
+            && !cancel_flag.load(Ordering::Acquire)
+            && ctrl.active_voiceover.as_ref().is_some_and(|s| {
+                s.session_id == session_id && matches!(s.state, VoiceoverSessionState::Starting)
+            });
+
+        if is_valid {
+            if let Some(session) = ctrl.active_voiceover.as_mut() {
+                session.state = VoiceoverSessionState::Recording { handle };
+            }
+            None
+        } else {
+            Some(handle)
+        }
+    };
+
+    if let Some(handle) = stale_handle {
+        // Cancel off-lock and clear session ONLY after capture stops & temp file is deleted.
+        let _ = tokio::task::spawn_blocking(move || handle.cancel()).await;
+        let editor_closed =
+            clear_voiceover_session_and_check_closed(&controller, session_id, editor_generation)
+                .await;
+        return Err(if editor_closed {
+            "Editor closed while starting voiceover recording".to_string()
+        } else {
+            "Voiceover recording cancelled during startup".to_string()
+        });
+    }
+
+    Ok(VoiceoverStartInfo {
+        device_name,
+        file_name,
+    })
+}
+
+/// Production 3-phase voiceover startup using `CpalCaptureBackend`.
+pub async fn start_voiceover_recording_logic(
+    controller: Arc<Mutex<Controller>>,
+    device_id: Option<String>,
+    event_tx: mpsc::Sender<VoiceoverEvent>,
+) -> Result<VoiceoverStartInfo, String> {
+    start_voiceover_recording_with_backend_logic(
+        controller,
+        Arc::new(CpalCaptureBackend::new()),
+        device_id,
+        event_tx,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn start_voiceover_recording(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<Mutex<Controller>>>,
+    device_id: Option<String>,
+    recording_id: String,
+) -> Result<VoiceoverStartInfo, String> {
+    let (event_tx, mut event_rx) = mpsc::channel::<VoiceoverEvent>(64);
+    let app_clone = app.clone();
+    tokio::spawn(async move {
+        while let Some(event) = event_rx.recv().await {
+            match event {
+                VoiceoverEvent::Level(level) => {
+                    let _ = app_clone.emit(
+                        "voiceover-level",
+                        VoiceoverLevelNotification {
+                            recording_id: recording_id.clone(),
+                            level,
+                        },
+                    );
+                }
+                VoiceoverEvent::Error(msg) => {
+                    let _ = app_clone.emit(
+                        "voiceover-error",
+                        VoiceoverErrorNotification {
+                            recording_id: recording_id.clone(),
+                            message: msg,
+                        },
+                    );
+                }
+            }
+        }
+    });
+
+    start_voiceover_recording_logic(state.inner().clone(), device_id, event_tx).await
+}
+
+/// Core 3-phase voiceover stop & finalize with an optional off-lock hook after WAV finalization
+/// (used by barrier-synchronized integration tests for cancellation during Phase 2 preparation).
+///
+/// Keeps `ActiveVoiceoverSession` in `Stopping` state (retaining the semaphore permit) through
+/// off-lock WAV finalization and probing, then atomically checks `editor_generation` and
+/// `!cancel_flag` under the `Controller` lock before registering on `VideoServer` and
+/// `Controller::registered_audio_assets`. If cancelled or stale, skips registration completely
+/// and deletes the finalized `.wav` off-lock before releasing the permit.
+pub async fn stop_voiceover_recording_with_hook_logic<F, Fut>(
+    controller: Arc<Mutex<Controller>>,
+    video_server: Arc<Mutex<VideoServer>>,
+    before_register_hook: F,
+) -> Result<PreparedAudioAsset, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    // Phase 1: Transition `Recording` -> `Stopping` while keeping `active_voiceover` + permit held.
+    let (session_id, editor_generation, cancel_flag, handle) = {
+        let mut ctrl = controller.lock().await;
+        let session = ctrl
+            .active_voiceover
+            .as_mut()
+            .ok_or_else(|| "No voiceover recording is in progress".to_string())?;
+        match std::mem::replace(&mut session.state, VoiceoverSessionState::Stopping) {
+            VoiceoverSessionState::Recording { handle } => (
+                session.session_id,
+                session.editor_generation,
+                Arc::clone(&session.cancel_flag),
+                handle,
+            ),
+            VoiceoverSessionState::Starting => {
+                session.state = VoiceoverSessionState::Starting;
+                return Err("Voiceover recording is still starting".to_string());
+            }
+            VoiceoverSessionState::Stopping => {
+                return Err("Voiceover recording is already stopping".to_string());
+            }
+        }
+    };
+
+    // Phase 2: Finalize the PCM WAV and probe it off-lock.
+    let finalized = match tokio::task::spawn_blocking(move || handle.stop_and_finalize()).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => {
+            clear_voiceover_session_if_matching(&controller, session_id).await;
+            return Err(err.to_string());
+        }
+        Err(join_err) => {
+            clear_voiceover_session_if_matching(&controller, session_id).await;
+            return Err(format!("Voiceover finalization task failed: {}", join_err));
+        }
+    };
+
+    let raw_path = finalized.output_path;
+
+    // Fast-abort if already cancelled before probing.
+    if cancel_flag.load(Ordering::Acquire) {
+        let _ = tokio::fs::remove_file(&raw_path).await;
+        clear_voiceover_session_if_matching(&controller, session_id).await;
+        return Err("Voiceover recording cancelled".to_string());
+    }
+
+    let source_path = tokio::fs::canonicalize(&raw_path)
+        .await
+        .unwrap_or_else(|_| raw_path.clone());
+
+    let probe = match Exporter::probe_audio(&source_path).await {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&source_path).await;
+            clear_voiceover_session_if_matching(&controller, session_id).await;
+            return Err(err.to_string());
+        }
+    };
+
+    if probe.duration + 1e-9 < MIN_CLIP_DURATION_SECS {
+        let _ = tokio::fs::remove_file(&source_path).await;
+        clear_voiceover_session_if_matching(&controller, session_id).await;
+        return Err("Voiceover recording is too short (minimum 0.1s)".to_string());
+    }
+
+    // Allow integration tests to synchronize cancellation/release right after probing
+    // and immediately before Phase 3 atomic registration.
+    before_register_hook().await;
+
+    // Phase 3: Atomically validate session + cancel_flag + editor_generation under Controller lock
+    // and register in `VideoServer` -> `Controller::registered_audio_assets` in strict lock order.
+    let phase3_outcome: Result<PreparedAudioAsset, String> = {
+        let mut ctrl = controller.lock().await;
+        let editor_closed = ctrl.editor_generation != editor_generation;
+        let cancelled = cancel_flag.load(Ordering::Acquire) || ctrl.is_shutting_down;
+        let session_matches = ctrl
+            .active_voiceover
+            .as_ref()
+            .is_some_and(|s| s.session_id == session_id);
+
+        if editor_closed || cancelled || !session_matches {
+            Err(if editor_closed {
+                "Editor closed while finalizing voiceover".to_string()
+            } else {
+                "Voiceover recording cancelled".to_string()
+            })
+        } else {
+            let register_res = {
+                let mut server = video_server.lock().await;
+                server.register_asset(source_path.clone())
+            };
+            match register_res {
+                Ok((asset_id, stream_url)) => {
+                    let file_name = source_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| source_path.to_string_lossy().to_string());
+                    ctrl.registered_audio_assets.insert(
+                        asset_id.clone(),
+                        RegisteredAudioAsset {
+                            asset_id: asset_id.clone(),
+                            source_path: source_path.clone(),
+                            preview_path: source_path.clone(),
+                            stream_url: stream_url.clone(),
+                            probe: probe.clone(),
+                        },
+                    );
+                    ctrl.active_voiceover = None;
+                    Ok(PreparedAudioAsset {
+                        asset_id,
+                        source_path: source_path.to_string_lossy().to_string(),
+                        file_name,
+                        stream_url,
+                        duration: probe.duration,
+                        sample_rate: probe.sample_rate,
+                        channels: probe.channels,
+                        missing: false,
+                    })
+                }
+                Err(err) => Err(err),
+            }
+        }
+    };
+
+    match phase3_outcome {
+        Ok(prepared) => Ok(prepared),
+        Err(err) => {
+            // Skip registration completely; delete the unattached WAV off-lock BEFORE clearing
+            // `active_voiceover` / releasing the semaphore permit so drainers see disk clean.
+            let _ = tokio::fs::remove_file(&source_path).await;
+            clear_voiceover_session_if_matching(&controller, session_id).await;
+            Err(err)
+        }
+    }
+}
+
+/// Production 3-phase voiceover stop & finalize.
+pub async fn stop_voiceover_recording_logic(
+    controller: Arc<Mutex<Controller>>,
+    video_server: Arc<Mutex<VideoServer>>,
+) -> Result<PreparedAudioAsset, String> {
+    stop_voiceover_recording_with_hook_logic(controller, video_server, || async {}).await
+}
+
+#[tauri::command]
+pub async fn stop_voiceover_recording(
+    state: State<'_, Arc<Mutex<Controller>>>,
+    video_server: State<'_, Arc<Mutex<VideoServer>>>,
+) -> Result<PreparedAudioAsset, String> {
+    stop_voiceover_recording_logic(state.inner().clone(), video_server.inner().clone()).await
+}
+
+/// Cancel any active voiceover recording (`Starting`, `Recording`, or `Stopping`)
+/// and deterministically drain cleanup before returning.
+pub async fn cancel_voiceover_recording_logic(
+    controller: Arc<Mutex<Controller>>,
+) -> Result<bool, String> {
+    enum CancelAction {
+        Idle,
+        CancelHandle {
+            session_id: u64,
+            handle: VoiceoverRecorderHandle,
+        },
+        AwaitPermit(Arc<tokio::sync::Semaphore>),
+    }
+
+    let action = {
+        let mut ctrl = controller.lock().await;
+        match ctrl.active_voiceover.as_mut() {
+            None => CancelAction::Idle,
+            Some(session) => {
+                session.cancel_flag.store(true, Ordering::Release);
+                match std::mem::replace(&mut session.state, VoiceoverSessionState::Stopping) {
+                    VoiceoverSessionState::Recording { handle } => CancelAction::CancelHandle {
+                        session_id: session.session_id,
+                        handle,
+                    },
+                    VoiceoverSessionState::Starting => {
+                        session.state = VoiceoverSessionState::Starting;
+                        CancelAction::AwaitPermit(Arc::clone(&ctrl.voiceover_semaphore))
+                    }
+                    VoiceoverSessionState::Stopping => {
+                        CancelAction::AwaitPermit(Arc::clone(&ctrl.voiceover_semaphore))
+                    }
+                }
+            }
+        }
+    };
+
+    match action {
+        CancelAction::Idle => Ok(false),
+        CancelAction::CancelHandle { session_id, handle } => {
+            let _ = spawn_cancel_voiceover_handle(controller, session_id, handle).await;
+            Ok(true)
+        }
+        CancelAction::AwaitPermit(semaphore) => {
+            let _ = semaphore.acquire_owned().await;
+            Ok(true)
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn cancel_voiceover_recording(
+    state: State<'_, Arc<Mutex<Controller>>>,
+) -> Result<bool, String> {
+    cancel_voiceover_recording_logic(state.inner().clone()).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
     use tempfile::TempDir;
     use tokio::process::Command;
+
+    #[test]
+    fn test_voiceover_notifications_keep_recording_identity() {
+        let level = serde_json::to_value(VoiceoverLevelNotification {
+            recording_id: "take-1".into(),
+            level: VoiceoverLevelEvent {
+                elapsed_secs: 0.5,
+                level: 0.25,
+                peak: 0.5,
+            },
+        })
+        .unwrap();
+        assert_eq!(level["recording_id"], "take-1");
+        assert_eq!(level["elapsed_secs"], 0.5);
+        assert_eq!(level["level"], 0.25);
+        let error = serde_json::to_value(VoiceoverErrorNotification {
+            recording_id: "take-2".into(),
+            message: "disconnected".into(),
+        })
+        .unwrap();
+        assert_eq!(error["recording_id"], "take-2");
+        assert_eq!(error["message"], "disconnected");
+    }
 
     fn create_test_controller() -> (Arc<Mutex<Controller>>, TempDir) {
         let temp_dir = TempDir::new().unwrap();

@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
+  AudioInputDevice,
   AudioWaveformData,
   Clip,
   ClipResult,
@@ -18,6 +19,7 @@ import type {
   PreparedEditorClip,
   PreparedImageAsset,
   Settings,
+  VoiceoverStartInfo,
 } from './types';
 
 export type { OpenVideoResponse };
@@ -55,6 +57,18 @@ export const api = {
 
   prepareEditorAudio: (externalPath: string) =>
     invoke<PreparedAudioAsset>('prepare_editor_audio', { externalPath }),
+
+  listAudioInputDevices: () =>
+    invoke<AudioInputDevice[]>('list_audio_input_devices'),
+
+  startVoiceoverRecording: (deviceId: string | null, recordingId: string) =>
+    invoke<VoiceoverStartInfo>('start_voiceover_recording', { deviceId, recordingId }),
+
+  stopVoiceoverRecording: () =>
+    invoke<PreparedAudioAsset>('stop_voiceover_recording'),
+
+  cancelVoiceoverRecording: () =>
+    invoke<boolean>('cancel_voiceover_recording'),
 
   prepareEditorImage: (externalPath: string) =>
     invoke<PreparedImageAsset>('prepare_editor_image', { externalPath }),

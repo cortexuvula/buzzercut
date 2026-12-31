@@ -1,6 +1,6 @@
 {
   "productName": "BuzzerCut",
-  "version": "0.9.2",
+  "version": "0.10.0",
   "identifier": "me.buzzercut.app",
   "build": {
     "frontendDist": "../dist",
@@ -40,6 +40,9 @@
     "resources": [
       "binaries/*"
     ],
+    "macOS": {
+      "entitlements": "./Entitlements.plist"
+    },
     "linux": {
       "appimage": {
         "bundleMediaFramework": true

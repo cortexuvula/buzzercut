@@ -328,6 +328,11 @@ export class EditorStore {
   reelTime = $state<number>(0);
   isPlaying = $state<boolean>(false);
   shuttleRate = $state<number>(1);
+  voiceoverState = $state<'idle' | 'countdown' | 'starting' | 'recording' | 'saving'>('idle');
+  voiceoverStartTime = $state<number>(0);
+  voiceoverElapsed = $state<number>(0);
+  voiceoverClockOriginMs = $state<number | null>(null);
+  voiceoverMuteTimeline = $state<boolean>(true);
   zoom = $state<number>(1);
   snapEnabled = $state<boolean>(true);
   selection = $state<EditorSelection>(null);
@@ -355,6 +360,26 @@ export class EditorStore {
   );
 
   readonly totalDuration = $derived(this.layout.totalDuration);
+
+  getVoiceoverCaptureElapsed(nowMs: number): number {
+    if (this.voiceoverState !== 'recording' || this.voiceoverClockOriginMs === null) {
+      return this.voiceoverElapsed;
+    }
+    const elapsed = Math.max(0, (nowMs - this.voiceoverClockOriginMs) / 1000);
+    this.voiceoverElapsed = Math.max(this.voiceoverElapsed, elapsed);
+    return this.voiceoverElapsed;
+  }
+
+  syncVoiceoverElapsed(elapsedSecs: number, nowMs: number) {
+    if (this.voiceoverState !== 'recording' || !Number.isFinite(elapsedSecs) || elapsedSecs < 0) return;
+    const projected = this.getVoiceoverCaptureElapsed(nowMs);
+    // Slew the local clock smoothly toward PCM sample time in both directions
+    // without jittering the playhead on bursty IPC events. Capture time must never move backwards.
+    const correction = Math.max(-0.01, Math.min(0.01, (elapsedSecs - projected) * 0.2));
+    const corrected = Math.max(0, projected + correction);
+    this.voiceoverClockOriginMs = nowMs - corrected * 1000;
+    this.voiceoverElapsed = Math.max(this.voiceoverElapsed, corrected);
+  }
 
   readonly activePreset = $derived(
     this.presets.find((p) => p.id === this.presetId) ?? null
@@ -1001,20 +1026,24 @@ export class EditorStore {
 
   // --- Audio Track Mutations (A1/A2) ---
 
-  addAudioClip(audio: PreparedAudioAsset, trackIndex: 0 | 1 = 0) {
+  addAudioClip(
+    audio: PreparedAudioAsset,
+    trackIndex: 0 | 1 = 0,
+    options?: { timelineOffset?: number; volume?: number; duckUnderVideo?: boolean }
+  ) {
     this.pushUndo();
     const item: AudioTrackItem = {
       uid: nextUid('aud'),
       audio,
       track_index: trackIndex,
-      timeline_offset: Math.max(0, Math.min(this.reelTime, this.totalDuration)),
+      timeline_offset: options?.timelineOffset ?? Math.max(0, Math.min(this.reelTime, this.totalDuration)),
       trim_start: 0,
       trim_end: audio.duration,
-      volume: 0.75,
+      volume: options?.volume ?? 0.75,
       muted: false,
       fade_in: 0,
       fade_out: 0,
-      duck_under_video: trackIndex === 0,
+      duck_under_video: options?.duckUnderVideo ?? trackIndex === 0,
     };
     this.audioClips = [...this.audioClips, item];
     this.selection = { kind: 'audio', uid: item.uid };
