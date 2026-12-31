@@ -156,21 +156,37 @@ export function createDefaultOverlay(
   kind: OverlayKind,
   startTime: number,
   maxDuration: number,
-  imageAsset?: PreparedImageAsset
+  imageAsset?: PreparedImageAsset,
+  stageAspect = 16 / 9
 ): EditorOverlayItem {
   const safeStart = Math.max(0, startTime);
   const safeEnd = Math.max(safeStart + 0.5, Math.min(Math.max(maxDuration, safeStart + 3), safeStart + 3));
 
   if (kind === 'image' && imageAsset) {
-    const aspect = imageAsset.width > 0 && imageAsset.height > 0 ? imageAsset.width / imageAsset.height : 1;
-    const width = 0.16;
-    const height = Math.max(0.06, Math.min(0.35, width / aspect));
+    const imageAspect =
+      imageAsset.width > 0 && imageAsset.height > 0 ? imageAsset.width / imageAsset.height : 1;
+    const safeStageAspect =
+      Number.isFinite(stageAspect) && stageAspect > 0 ? stageAspect : 16 / 9;
+    // Normalized height must multiply by `stageAspect` so exported pixel aspect
+    // `(width * targetW) / (height * targetH)` preserves `imageAspect` on non-square canvases.
+    let width = 0.16;
+    let height = (width * safeStageAspect) / imageAspect;
+    if (height > 0.35) {
+      height = 0.35;
+      width = (height * imageAspect) / safeStageAspect;
+    } else if (height < 0.06) {
+      height = 0.06;
+      width = (height * imageAspect) / safeStageAspect;
+    }
+    width = Math.max(0.06, Math.min(0.8, Math.round(width * 1000) / 1000));
+    height = Math.max(0.04, Math.min(0.8, Math.round(height * 1000) / 1000));
+    const x = Math.max(0.02, Math.min(0.96 - width, Math.round((0.96 - width) * 1000) / 1000));
     return {
       id: nextUid('ov'),
       kind: 'image',
       start_time: safeStart,
       end_time: safeEnd,
-      x: 0.8,
+      x,
       y: 0.05,
       width,
       height,
@@ -1058,7 +1074,15 @@ export class EditorStore {
 
   addOverlay(kind: OverlayKind, imageAsset?: PreparedImageAsset) {
     this.pushUndo();
-    const ov = createDefaultOverlay(kind, this.reelTime, Math.max(this.totalDuration, 5), imageAsset);
+    const dims = this.getEstimatedExportDimensions();
+    const stageAspect = dims.width > 0 && dims.height > 0 ? dims.width / dims.height : 16 / 9;
+    const ov = createDefaultOverlay(
+      kind,
+      this.reelTime,
+      Math.max(this.totalDuration, 5),
+      imageAsset,
+      stageAspect
+    );
     this.overlays = [...this.overlays, ov];
     this.selection = { kind: 'overlay', id: ov.id };
     this.scheduleSave();

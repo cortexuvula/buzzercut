@@ -34,6 +34,16 @@ fn resolve_binary_with(
     path_env: Option<&OsStr>,
     fallback_dirs: &[&Path],
 ) -> PathBuf {
+    resolve_binary_with_platform(name, sidecar, path_env, fallback_dirs, cfg!(windows))
+}
+
+fn resolve_binary_with_platform(
+    name: &str,
+    sidecar: Option<PathBuf>,
+    path_env: Option<&OsStr>,
+    fallback_dirs: &[&Path],
+    prefer_exe: bool,
+) -> PathBuf {
     // Reject empty names or explicit paths immediately — callers who pass a
     // path (relative or absolute) expect it back verbatim.
     if name.is_empty() || name.contains('/') || name.contains('\\') {
@@ -55,17 +65,7 @@ fn resolve_binary_with(
     // 2. System PATH (so user-configured PATH takes precedence over Homebrew)
     if let Some(paths) = path_env {
         for dir in std::env::split_paths(paths) {
-            let candidate = dir.join(name);
-            if is_executable_file(&candidate) {
-                println!(
-                    "[binary] {} resolved to system PATH: {}",
-                    name,
-                    candidate.display()
-                );
-                return candidate;
-            }
-            #[cfg(windows)]
-            if !name.to_ascii_lowercase().ends_with(".exe") {
+            if prefer_exe && !name.to_ascii_lowercase().ends_with(".exe") {
                 let exe_candidate = dir.join(format!("{}.exe", name));
                 if is_executable_file(&exe_candidate) {
                     println!(
@@ -75,6 +75,15 @@ fn resolve_binary_with(
                     );
                     return exe_candidate;
                 }
+            }
+            let candidate = dir.join(name);
+            if is_executable_file(&candidate) {
+                println!(
+                    "[binary] {} resolved to system PATH: {}",
+                    name,
+                    candidate.display()
+                );
+                return candidate;
             }
         }
     }
@@ -770,5 +779,14 @@ mod tests {
             );
             assert_eq!(resolved, Path::new("mytool"));
         }
+
+        // 6. On Windows (`prefer_exe = true`), `.exe` takes precedence over extensionless files
+        let win_dir = TempDir::new().unwrap();
+        let _extensionless = create_test_binary(win_dir.path(), "mytool", true);
+        let exe_bin = create_test_binary(win_dir.path(), "mytool.exe", true);
+        let win_path = std::env::join_paths([win_dir.path()]).unwrap();
+        let resolved =
+            resolve_binary_with_platform("mytool", None, Some(win_path.as_os_str()), &[], true);
+        assert_eq!(resolved, exe_bin);
     }
 }

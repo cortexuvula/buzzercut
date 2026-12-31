@@ -299,7 +299,16 @@ pub(crate) fn parse_stream_duration(stream: &serde_json::Value) -> Option<f64> {
         .find_map(|(_, val)| parse_ffmpeg_duration_tag(val))
 }
 
-fn has_edit_list_preroll_packets(root: &serde_json::Value, has_b_frames: i64, fps: f64) -> bool {
+/// Maximum number of packets requested from `ffprobe` when checking for edit-list
+/// pre-roll / missing-PTS packets across both video and audio streams.
+const PROBE_PACKET_LIMIT: usize = 256;
+
+fn has_edit_list_preroll_packets(
+    root: &serde_json::Value,
+    has_b_frames: i64,
+    fps: f64,
+    has_audio: bool,
+) -> bool {
     let Some(packets) = root.get("packets").and_then(|p| p.as_array()) else {
         return false;
     };
@@ -310,6 +319,7 @@ fn has_edit_list_preroll_packets(root: &serde_json::Value, has_b_frames: i64, fp
         0.001
     };
 
+    let mut video_packets_seen = 0usize;
     let mut audio_packets_seen = 0usize;
 
     for packet in packets {
@@ -334,7 +344,11 @@ fn has_edit_list_preroll_packets(root: &serde_json::Value, has_b_frames: i64, fp
             .filter(|t| t.is_finite());
 
         if codec_type == "video" {
+            video_packets_seen += 1;
+            // Reject discarded/pre-roll packets and PTS-less video packets (e.g. AVI B-frame
+            // streams where muxing directly into MP4 drops presentation ordering).
             if is_discard
+                || pts_time.is_none()
                 || pts_time.is_some_and(|pts| pts < -0.001)
                 || dts_time.is_some_and(|dts| dts < -max_video_bframe_reorder)
             {
@@ -368,7 +382,11 @@ fn has_edit_list_preroll_packets(root: &serde_json::Value, has_b_frames: i64, fp
         }
     }
 
-    false
+    // If the packet probe hit the read cap without observing both streams (e.g., deeply
+    // non-interleaved chunks), conservatively disable stream-copy rather than missing
+    // edit-list pre-roll packets on the unseen stream.
+    packets.len() >= PROBE_PACKET_LIMIT
+        && (video_packets_seen == 0 || (has_audio && audio_packets_seen == 0))
 }
 
 /// Parse an ffprobe rational or decimal frame-rate string (e.g. `"30000/1001"`, `"60/1"`).
@@ -516,14 +534,17 @@ pub(crate) fn parse_media_probe_json(json_str: &str) -> AppResult<MediaProbeInfo
         .and_then(|x| x.as_str())
         .map(|s| s.to_ascii_lowercase());
 
+    let valid_fps = |rate: f64| rate.is_finite() && (1.0..=240.0).contains(&rate);
     let fps = v
         .get("avg_frame_rate")
         .and_then(|x| x.as_str())
         .and_then(parse_ffprobe_rate)
+        .filter(|&r| valid_fps(r))
         .or_else(|| {
             v.get("r_frame_rate")
                 .and_then(|x| x.as_str())
                 .and_then(parse_ffprobe_rate)
+                .filter(|&r| valid_fps(r))
         })
         .unwrap_or(30.0);
 
@@ -568,7 +589,21 @@ pub(crate) fn parse_media_probe_json(json_str: &str) -> AppResult<MediaProbeInfo
         });
 
     let has_b_frames = v.get("has_b_frames").and_then(|x| x.as_i64()).unwrap_or(0);
-    let has_preroll_packets = has_edit_list_preroll_packets(&root, has_b_frames, fps);
+    let has_preroll_packets = has_edit_list_preroll_packets(&root, has_b_frames, fps, has_audio);
+
+    let is_pts_less_container = root
+        .get("format")
+        .and_then(|f| f.get("format_name"))
+        .and_then(|n| n.as_str())
+        .is_some_and(|names| {
+            names
+                .split(',')
+                .any(|n| n.trim().eq_ignore_ascii_case("avi"))
+        });
+    let is_non_avc_bitstream = v
+        .get("is_avc")
+        .and_then(|x| x.as_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("false") || s == "0");
 
     let stream_copy_signature = (rotation == 0
         && !has_display_matrix
@@ -576,6 +611,8 @@ pub(crate) fn parse_media_probe_json(json_str: &str) -> AppResult<MediaProbeInfo
         && !has_start_time_skew
         && !has_nb_frames_skew
         && !has_preroll_packets
+        && !is_pts_less_container
+        && !is_non_avc_bitstream
         && sample_aspect_ratio.is_none_or(|(num, den)| num == den)
         && streams.len() == 1 + usize::from(has_audio)
         && v["extradata"].is_string()
@@ -586,6 +623,7 @@ pub(crate) fn parse_media_probe_json(json_str: &str) -> AppResult<MediaProbeInfo
             .map(|stream| {
                 serde_json::json!([
                     stream["codec_type"],
+                    stream["codec_tag_string"],
                     stream["time_base"],
                     stream["extradata"],
                     stream["sample_rate"],
@@ -665,7 +703,27 @@ fn parse_audio_probe_json(json_str: &str) -> AppResult<AudioProbeInfo> {
     })
 }
 
-fn parse_image_probe_json(json_str: &str) -> AppResult<ImageProbeInfo> {
+fn extract_rotation_degrees(obj: &serde_json::Value) -> Option<i32> {
+    let side_data_rotation = obj
+        .get("side_data_list")
+        .and_then(|list| list.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .find_map(|entry| entry.get("rotation").and_then(|r| r.as_i64()))
+        })
+        .map(|r| r as i32);
+    if side_data_rotation.is_some() {
+        return side_data_rotation;
+    }
+    obj.get("tags")
+        .and_then(|t| t.get("rotate"))
+        .and_then(|r| r.as_str())
+        .and_then(|s| s.parse::<i32>().ok())
+}
+
+fn parse_image_probe_json_with_rotation(
+    json_str: &str,
+) -> AppResult<(ImageProbeInfo, Option<i32>)> {
     let root: serde_json::Value = serde_json::from_str(json_str)
         .map_err(|e| AppError::Export(format!("Failed to parse ffprobe JSON: {}", e)))?;
 
@@ -683,16 +741,30 @@ fn parse_image_probe_json(json_str: &str) -> AppResult<ImageProbeInfo> {
         })
         .ok_or_else(|| AppError::Export("File does not contain a readable image".to_string()))?;
 
-    let width = stream
+    let mut width = stream
         .get("width")
         .and_then(|x| x.as_u64())
         .and_then(|x| u32::try_from(x).ok())
         .unwrap_or(0);
-    let height = stream
+    let mut height = stream
         .get("height")
         .and_then(|x| x.as_u64())
         .and_then(|x| u32::try_from(x).ok())
         .unwrap_or(0);
+
+    let frame_rotation = root
+        .get("frames")
+        .and_then(|f| f.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(extract_rotation_degrees);
+    let rotation = frame_rotation.or_else(|| extract_rotation_degrees(stream));
+
+    if let Some(rot) = rotation {
+        let norm = rot.rem_euclid(360);
+        if norm == 90 || norm == 270 {
+            std::mem::swap(&mut width, &mut height);
+        }
+    }
 
     if width == 0 || height == 0 {
         return Err(AppError::Export(
@@ -700,7 +772,104 @@ fn parse_image_probe_json(json_str: &str) -> AppResult<ImageProbeInfo> {
         ));
     }
 
-    Ok(ImageProbeInfo { width, height })
+    Ok((ImageProbeInfo { width, height }, rotation))
+}
+
+/// Inspect a JPEG file's EXIF APP1 IFD0 Orientation tag (`0x0112`) and return
+/// `true` if the orientation swaps width and height (values 5, 6, 7, or 8).
+fn jpeg_exif_orientation_swaps_axes(path: &Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = Vec::new();
+    let _ = std::io::Read::read_to_end(&mut std::io::Read::take(&mut file, 256 * 1024), &mut buf);
+    if buf.len() < 4 || buf[0] != 0xFF || buf[1] != 0xD8 {
+        return false;
+    }
+
+    let mut pos = 2usize;
+    while pos + 2 <= buf.len() {
+        while pos < buf.len() && buf[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= buf.len() {
+            break;
+        }
+        let marker = buf[pos];
+        pos += 1;
+
+        // EOI (0xD9) or SOS (0xDA): stop scanning metadata segments.
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        // Standalone markers without a length field (RST0..RST7, SOI, TEM).
+        if (0xD0..=0xD8).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        if pos + 2 > buf.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > buf.len() {
+            break;
+        }
+        let payload = &buf[pos + 2..pos + seg_len];
+        pos += seg_len;
+
+        // APP1 EXIF segment: "Exif\0\0" followed by TIFF header.
+        if marker == 0xE1 && payload.len() >= 14 && &payload[..6] == b"Exif\0\0" {
+            let tiff = &payload[6..];
+            let little_endian = match &tiff[..2] {
+                b"II" => true,
+                b"MM" => false,
+                _ => continue,
+            };
+            let read_u16 = |data: &[u8], off: usize| -> Option<u16> {
+                let b: [u8; 2] = data.get(off..off + 2)?.try_into().ok()?;
+                Some(if little_endian {
+                    u16::from_le_bytes(b)
+                } else {
+                    u16::from_be_bytes(b)
+                })
+            };
+            let read_u32 = |data: &[u8], off: usize| -> Option<u32> {
+                let b: [u8; 4] = data.get(off..off + 4)?.try_into().ok()?;
+                Some(if little_endian {
+                    u32::from_le_bytes(b)
+                } else {
+                    u32::from_be_bytes(b)
+                })
+            };
+
+            if read_u16(tiff, 2) != Some(42) {
+                continue;
+            }
+            let Some(ifd_off) = read_u32(tiff, 4).map(|v| v as usize) else {
+                continue;
+            };
+            let Some(entry_count) = read_u16(tiff, ifd_off).map(usize::from) else {
+                continue;
+            };
+            for i in 0..entry_count {
+                let entry_off = ifd_off.saturating_add(2).saturating_add(i * 12);
+                if entry_off + 12 > tiff.len() {
+                    break;
+                }
+                if read_u16(tiff, entry_off) == Some(0x0112) {
+                    let field_type = read_u16(tiff, entry_off + 2);
+                    let count = read_u32(tiff, entry_off + 4);
+                    if field_type == Some(3) && count.is_some_and(|c| c >= 1) {
+                        if let Some(orientation) = read_u16(tiff, entry_off + 8) {
+                            return matches!(orientation, 5..=8);
+                        }
+                    }
+                    return false;
+                }
+            }
+        }
+    }
+
+    false
 }
 
 /// Canonicalize a destination path even when the target file does not yet exist
@@ -727,12 +896,56 @@ pub(crate) fn canonicalize_destination(output_path: &Path) -> AppResult<PathBuf>
             parent.display()
         )));
     }
+    if output_path.is_dir() {
+        return Err(AppError::Validation(format!(
+            "Export path is an existing directory: {}",
+            output_path.display()
+        )));
+    }
 
     if let Ok(existing) = std::fs::canonicalize(output_path) {
         return Ok(existing);
     }
     let canonical_parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
     Ok(canonical_parent.join(file_name))
+}
+
+/// Reject known container file extensions that conflict with the chosen `ExportContainer`.
+pub(crate) fn validate_output_container_extension(
+    output_path: &Path,
+    container: ExportContainer,
+) -> AppResult<()> {
+    let Some(ext) = output_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+    else {
+        return Ok(());
+    };
+
+    let mismatched = match container {
+        ExportContainer::Mp4 => matches!(
+            ext.as_str(),
+            "webm" | "mkv" | "mov" | "avi" | "flv" | "ts" | "m2ts" | "ogv" | "ogg" | "wmv"
+        ),
+        ExportContainer::Webm => matches!(
+            ext.as_str(),
+            "mp4" | "m4v" | "mov" | "mkv" | "avi" | "flv" | "ts" | "m2ts" | "ogv" | "ogg" | "wmv"
+        ),
+    };
+
+    if mismatched {
+        let expected = match container {
+            ExportContainer::Mp4 => "MP4 (.mp4)",
+            ExportContainer::Webm => "WebM (.webm)",
+        };
+        return Err(AppError::Validation(format!(
+            "Output file extension '.{}' does not match selected container {}",
+            ext, expected
+        )));
+    }
+
+    Ok(())
 }
 
 /// Distinguishes permanent spawn/IO/finalization/cancellation errors (abort
@@ -762,6 +975,7 @@ impl Exporter {
             AppError::Export("Media path contains non-UTF8 characters".to_string())
         })?;
 
+        let packet_interval = format!("%+#{PROBE_PACKET_LIMIT}");
         let mut cmd = Command::new(crate::util::resolve_binary("ffprobe"));
         cmd.args([
             "-v",
@@ -775,7 +989,7 @@ impl Exporter {
             "-show_entries",
             "format:stream:packet=codec_type,stream_index,pts_time,dts_time,flags",
             "-read_intervals",
-            "%+#8",
+            &packet_interval,
             "-i",
             path_str,
         ])
@@ -886,6 +1100,9 @@ impl Exporter {
             "-print_format",
             "json",
             "-show_streams",
+            "-show_frames",
+            "-read_intervals",
+            "%+#1",
             "-i",
             path_str,
         ])
@@ -914,7 +1131,12 @@ impl Exporter {
             )));
         }
 
-        parse_image_probe_json(&String::from_utf8_lossy(&output.stdout))
+        let (mut info, probe_rotation) =
+            parse_image_probe_json_with_rotation(&String::from_utf8_lossy(&output.stdout))?;
+        if probe_rotation.is_none() && jpeg_exif_orientation_swaps_axes(path) {
+            std::mem::swap(&mut info.width, &mut info.height);
+        }
+        Ok(info)
     }
 
     /// Reject export paths that collide with any v1 input clip or active source video.
@@ -1013,7 +1235,8 @@ impl Exporter {
         control: &mut ExportControl,
     ) -> AppResult<ExportResult> {
         control.check_cancelled()?;
-        Self::validate_output_path(output_path, clips, active_source_video)?;
+        let canonical_dest = Self::validate_output_path(output_path, clips, active_source_video)?;
+        validate_output_container_extension(&canonical_dest, ExportContainer::Mp4)?;
 
         for clip in clips {
             let meta = tokio::fs::metadata(&clip.source_path).await.map_err(|e| {
@@ -1045,7 +1268,7 @@ impl Exporter {
             let source_paths: Vec<&Path> = clips.iter().map(|c| c.source_path.as_path()).collect();
             match Self::run_stream_copy_concat_paths(
                 &source_paths,
-                output_path,
+                &canonical_dest,
                 plan.total_duration,
                 control,
             )
@@ -1086,7 +1309,7 @@ impl Exporter {
             }
         }
 
-        match Self::run_normalized_export(clips, preset_id, &plan, output_path, control).await {
+        match Self::run_normalized_export(clips, preset_id, &plan, &canonical_dest, control).await {
             Ok(file_size_bytes) => {
                 let result = ExportResult {
                     output_path: output_path.to_string_lossy().to_string(),
@@ -1137,13 +1360,17 @@ impl Exporter {
             )));
         }
 
-        Self::validate_nle_output_path(
+        let canonical_dest = Self::validate_nle_output_path(
             output_path,
             clips,
             audio_clips,
             overlays,
             active_source_video,
         )?;
+        let container = custom_export
+            .map(|c| c.container)
+            .unwrap_or(ExportContainer::Mp4);
+        validate_output_container_extension(&canonical_dest, container)?;
 
         // Verify all video, audio, and image files exist before staging or spawning FFmpeg.
         for clip in clips {
@@ -1257,7 +1484,7 @@ impl Exporter {
             let source_paths: Vec<&Path> = clips.iter().map(|c| c.source_path.as_path()).collect();
             match Self::run_stream_copy_concat_paths(
                 &source_paths,
-                output_path,
+                &canonical_dest,
                 nle_plan.plan.total_duration,
                 control,
             )
@@ -1302,18 +1529,31 @@ impl Exporter {
         let mut temp_overlay_guards: Vec<TempFileGuard> = Vec::new();
         let mut active_overlay_paths: Vec<PathBuf> =
             Vec::with_capacity(nle_plan.active_overlay_indices.len());
-        for &orig_idx in &nle_plan.active_overlay_indices {
-            match &overlays[orig_idx] {
-                ResolvedExportOverlay::RasterizedPng { png_bytes, .. } => {
-                    let tmp_path = unique_sibling_temp_path(output_path, "overlay.png")?;
-                    let guard = TempFileGuard::write_bytes(tmp_path.clone(), png_bytes)?;
-                    active_overlay_paths.push(tmp_path);
-                    temp_overlay_guards.push(guard);
-                }
-                ResolvedExportOverlay::ImageAsset { source_path, .. } => {
-                    active_overlay_paths.push(source_path.clone());
+        let staging_res: AppResult<()> = (|| {
+            for &orig_idx in &nle_plan.active_overlay_indices {
+                match &overlays[orig_idx] {
+                    ResolvedExportOverlay::RasterizedPng { png_bytes, .. } => {
+                        let tmp_path = unique_sibling_temp_path(&canonical_dest, "overlay.png")?;
+                        let guard = TempFileGuard::write_bytes(tmp_path.clone(), png_bytes)?;
+                        active_overlay_paths.push(tmp_path);
+                        temp_overlay_guards.push(guard);
+                    }
+                    ResolvedExportOverlay::ImageAsset { source_path, .. } => {
+                        active_overlay_paths.push(source_path.clone());
+                    }
                 }
             }
+            Ok(())
+        })();
+
+        if let Err(e) = staging_res {
+            drop(temp_overlay_guards);
+            control.check_cancelled()?;
+            let _ = control
+                .progress
+                .send(ExportStatus::Failed(e.to_string()))
+                .await;
+            return Err(e);
         }
 
         let export_res = Self::run_nle_normalized_export(
@@ -1323,7 +1563,7 @@ impl Exporter {
             preset_id,
             custom_export,
             &nle_plan,
-            output_path,
+            &canonical_dest,
             control,
         )
         .await;
@@ -1476,6 +1716,8 @@ impl Exporter {
                 let input_str = clip.source_path.to_str().ok_or_else(|| {
                     AppError::Export("Clip path contains non-UTF8 characters".to_string())
                 })?;
+                args.push("-reinit_filter:v".to_string());
+                args.push("0".to_string());
                 args.push("-i".to_string());
                 args.push(input_str.to_string());
             }
@@ -1621,10 +1863,15 @@ impl Exporter {
             ];
 
             // 1. Video clip inputs: 0 .. clips.len()
+            // Pass `-reinit_filter:v 0` (video streams only) so mid-stream adaptive video
+            // resolution changes (e.g. Facebook/DASH MP4s) never reset the filtergraph's PTS,
+            // while allowing audio streams to reinit cleanly on sample-rate/channel changes.
             for clip in clips {
                 let input_str = clip.source_path.to_str().ok_or_else(|| {
                     AppError::Export("Clip path contains non-UTF8 characters".to_string())
                 })?;
+                args.push("-reinit_filter:v".to_string());
+                args.push("0".to_string());
                 args.push("-i".to_string());
                 args.push(input_str.to_string());
             }
@@ -1645,35 +1892,43 @@ impl Exporter {
                 let input_str = ov_path.to_str().ok_or_else(|| {
                     AppError::Export("Overlay path contains non-UTF8 characters".to_string())
                 })?;
-                if is_gif_image(ov_path) {
-                    // FFmpeg 6.x `image2` does not map `.gif` to the GIF decoder; use the
-                    // dedicated `gif` demuxer (which opens filenames literally, ignoring `%`)
-                    // with `-stream_loop -1` so single-frame and animated GIFs stay live.
-                    args.extend([
-                        "-f".to_string(),
-                        "gif".to_string(),
-                        "-stream_loop".to_string(),
-                        "-1".to_string(),
-                        "-t".to_string(),
-                        loop_dur.clone(),
-                        "-i".to_string(),
-                        input_str.to_string(),
-                    ]);
-                } else {
-                    args.extend([
-                        "-f".to_string(),
-                        "image2".to_string(),
-                        "-pattern_type".to_string(),
-                        "none".to_string(),
-                        "-loop".to_string(),
-                        "1".to_string(),
-                        "-framerate".to_string(),
-                        loop_fps.clone(),
-                        "-t".to_string(),
-                        loop_dur.clone(),
-                        "-i".to_string(),
-                        input_str.to_string(),
-                    ]);
+                match detect_image_format(ov_path) {
+                    DetectedImageFormat::Gif => {
+                        // FFmpeg 6.x `image2` does not map `.gif` to the GIF decoder; use the
+                        // dedicated `gif` demuxer (which opens filenames literally, ignoring `%`)
+                        // with `-stream_loop -1` so single-frame and animated GIFs stay live.
+                        args.extend([
+                            "-f".to_string(),
+                            "gif".to_string(),
+                            "-stream_loop".to_string(),
+                            "-1".to_string(),
+                            "-t".to_string(),
+                            loop_dur.clone(),
+                            "-i".to_string(),
+                            input_str.to_string(),
+                        ]);
+                    }
+                    other => {
+                        args.extend([
+                            "-f".to_string(),
+                            "image2".to_string(),
+                            "-pattern_type".to_string(),
+                            "none".to_string(),
+                            "-loop".to_string(),
+                            "1".to_string(),
+                            "-framerate".to_string(),
+                            loop_fps.clone(),
+                            "-t".to_string(),
+                            loop_dur.clone(),
+                        ]);
+                        // Pass explicit decoder from magic bytes so extension-mismatched files
+                        // (e.g., PNG or WebP saved as `.jpg`) decode cleanly instead of looping
+                        // infinitely in `image2`'s extension-guessed decoder.
+                        if let Some(decoder) = other.ffmpeg_decoder() {
+                            args.extend(["-c:v".to_string(), decoder.to_string()]);
+                        }
+                        args.extend(["-i".to_string(), input_str.to_string()]);
+                    }
                 }
             }
 
@@ -1877,7 +2132,7 @@ impl Exporter {
             result = async {
                 let (progress, stderr) = tokio::join!(
                     Self::read_progress_stream(stdout, total_duration, &control.progress),
-                    Self::drain_bounded(stderr, MAX_STDERR_CAPTURE_BYTES),
+                    Self::drain_head_and_tail(stderr, MAX_STDERR_CAPTURE_BYTES),
                 );
                 (progress, stderr, child.wait().await)
             } => result,
@@ -1933,7 +2188,7 @@ impl Exporter {
             if let Some(secs) = current_secs {
                 if total_duration > 0.0 && secs.is_finite() && secs >= 0.0 {
                     let pct = ((secs / total_duration) * 100.0).clamp(0.0, 99.5);
-                    if (pct - last_percent).abs() >= 0.5 || last_percent < 0.0 {
+                    if last_percent < 0.0 || pct - last_percent >= 0.5 {
                         last_percent = pct;
                         let _ = progress_tx.send(ExportStatus::Progress(pct)).await;
                     }
@@ -1944,6 +2199,7 @@ impl Exporter {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) async fn drain_bounded<R: tokio::io::AsyncRead + Unpin>(
         mut reader: R,
         max_bytes: usize,
@@ -1973,6 +2229,69 @@ impl Exporter {
         buf.into_iter().collect()
     }
 
+    /// Capture both the first quarter (head) and last three-quarters (tail) of FFmpeg stderr
+    /// within `max_bytes`, so repeated mid-export warnings never evict the initial error cause.
+    pub(crate) async fn drain_head_and_tail<R: tokio::io::AsyncRead + Unpin>(
+        mut reader: R,
+        max_bytes: usize,
+    ) -> Vec<u8> {
+        if max_bytes == 0 {
+            let mut sink = [0u8; 4096];
+            while matches!(reader.read(&mut sink).await, Ok(n) if n > 0) {}
+            return Vec::new();
+        }
+        let head_cap = (max_bytes / 4).max(1);
+        let tail_cap = max_bytes.saturating_sub(head_cap);
+        let mut head = Vec::with_capacity(head_cap.min(16 * 1024));
+        let mut tail: VecDeque<u8> = VecDeque::new();
+        let mut dropped_bytes: usize = 0;
+        let mut chunk = [0u8; 4096];
+
+        loop {
+            match reader.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let mut slice = &chunk[..n];
+                    if head.len() < head_cap {
+                        let take = (head_cap - head.len()).min(slice.len());
+                        head.extend_from_slice(&slice[..take]);
+                        slice = &slice[take..];
+                    }
+                    if slice.is_empty() || tail_cap == 0 {
+                        dropped_bytes = dropped_bytes.saturating_add(slice.len());
+                        continue;
+                    }
+                    if slice.len() >= tail_cap {
+                        dropped_bytes = dropped_bytes
+                            .saturating_add(tail.len())
+                            .saturating_add(slice.len() - tail_cap);
+                        tail.clear();
+                        tail.extend(&slice[slice.len() - tail_cap..]);
+                    } else {
+                        let overflow = tail
+                            .len()
+                            .saturating_add(slice.len())
+                            .saturating_sub(tail_cap);
+                        if overflow > 0 {
+                            tail.drain(..overflow);
+                            dropped_bytes = dropped_bytes.saturating_add(overflow);
+                        }
+                        tail.extend(slice);
+                    }
+                }
+            }
+        }
+
+        if dropped_bytes == 0 {
+            head.extend(tail);
+            return head;
+        }
+        let marker = format!("\n... [truncated {dropped_bytes} bytes of ffmpeg stderr] ...\n");
+        head.extend_from_slice(marker.as_bytes());
+        head.extend(tail);
+        head
+    }
+
     pub(crate) fn verify_non_empty_temp_output(temp_path: &Path) -> AppResult<u64> {
         let meta = std::fs::metadata(temp_path).map_err(|e| {
             AppError::Export(format!(
@@ -1992,10 +2311,6 @@ impl Exporter {
         out_guard: &mut TempFileGuard,
         output_path: &Path,
     ) -> AppResult<()> {
-        #[cfg(windows)]
-        if output_path.exists() {
-            let _ = std::fs::remove_file(output_path);
-        }
         std::fs::rename(out_guard.path(), output_path).map_err(|err| {
             AppError::Export(format!(
                 "Failed to finalize export file {}: {}",
@@ -2017,16 +2332,301 @@ impl Exporter {
     }
 }
 
-/// Detect GIF still/animated overlay files by magic header (`GIF87a` / `GIF89a`),
-/// falling back to the `.gif` extension if the file header cannot be inspected.
-fn is_gif_image(path: &Path) -> bool {
-    if let Ok(mut f) = std::fs::File::open(path) {
-        let mut magic = [0u8; 6];
-        if std::io::Read::read_exact(&mut f, &mut magic).is_ok() {
-            return &magic == b"GIF87a" || &magic == b"GIF89a";
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetectedImageFormat {
+    Gif,
+    Png,
+    Jpeg,
+    Webp,
+    Bmp,
+    Tiff,
+    Unknown,
+}
+
+impl DetectedImageFormat {
+    fn ffmpeg_decoder(self) -> Option<&'static str> {
+        match self {
+            Self::Png => Some("png"),
+            Self::Jpeg => Some("mjpeg"),
+            Self::Webp => Some("webp"),
+            Self::Bmp => Some("bmp"),
+            Self::Tiff => Some("tiff"),
+            Self::Gif | Self::Unknown => None,
         }
     }
-    path.extension()
+}
+
+/// Detect still/animated image format from magic header bytes, falling back to
+/// `.gif` extension detection only if magic bytes cannot be inspected.
+fn detect_image_format(path: &Path) -> DetectedImageFormat {
+    if let Ok(mut f) = std::fs::File::open(path) {
+        let mut magic = [0u8; 12];
+        let mut read = 0usize;
+        while read < magic.len() {
+            match std::io::Read::read(&mut f, &mut magic[read..]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => read += n,
+            }
+        }
+        let header = &magic[..read];
+        if header.len() >= 6 && (&header[..6] == b"GIF87a" || &header[..6] == b"GIF89a") {
+            return DetectedImageFormat::Gif;
+        }
+        if header.len() >= PNG_MAGIC.len() && &header[..PNG_MAGIC.len()] == PNG_MAGIC {
+            return DetectedImageFormat::Png;
+        }
+        if header.len() >= 3 && &header[..3] == b"\xff\xd8\xff" {
+            return DetectedImageFormat::Jpeg;
+        }
+        if header.len() >= 12 && &header[..4] == b"RIFF" && &header[8..12] == b"WEBP" {
+            return DetectedImageFormat::Webp;
+        }
+        if header.len() >= 2 && &header[..2] == b"BM" {
+            return DetectedImageFormat::Bmp;
+        }
+        if header.len() >= 4 && (&header[..4] == b"II*\0" || &header[..4] == b"MM\0*") {
+            return DetectedImageFormat::Tiff;
+        }
+        return DetectedImageFormat::Unknown;
+    }
+
+    if path
+        .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))
+    {
+        DetectedImageFormat::Gif
+    } else {
+        DetectedImageFormat::Unknown
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_detect_image_format_by_magic_ignores_mismatched_extension() {
+        let dir = TempDir::new().unwrap();
+
+        let png_as_jpg = dir.path().join("logo.jpg");
+        std::fs::write(&png_as_jpg, PNG_MAGIC).unwrap();
+        assert_eq!(detect_image_format(&png_as_jpg), DetectedImageFormat::Png);
+
+        let png_as_gif = dir.path().join("logo.gif");
+        std::fs::write(&png_as_gif, PNG_MAGIC).unwrap();
+        assert_eq!(detect_image_format(&png_as_gif), DetectedImageFormat::Png);
+
+        let jpg_as_png = dir.path().join("photo.png");
+        std::fs::write(&jpg_as_png, b"\xff\xd8\xff\xe0").unwrap();
+        assert_eq!(detect_image_format(&jpg_as_png), DetectedImageFormat::Jpeg);
+
+        let webp_as_jpg = dir.path().join("sticker.jpg");
+        std::fs::write(&webp_as_jpg, b"RIFF\x1a\x00\x00\x00WEBP").unwrap();
+        assert_eq!(detect_image_format(&webp_as_jpg), DetectedImageFormat::Webp);
+
+        let gif_as_png = dir.path().join("anim.png");
+        std::fs::write(&gif_as_png, b"GIF89a\x01\x00").unwrap();
+        assert_eq!(detect_image_format(&gif_as_png), DetectedImageFormat::Gif);
+    }
+
+    #[test]
+    fn test_parse_media_probe_json_rejects_avi_and_missing_video_pts_from_stream_copy() {
+        let avi_json = r#"{
+            "format": { "format_name": "avi", "duration": "2.050000" },
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "h264",
+                    "codec_tag_string": "H264",
+                    "is_avc": "false",
+                    "pix_fmt": "yuv420p",
+                    "width": 320,
+                    "height": 240,
+                    "avg_frame_rate": "30/1",
+                    "time_base": "1/30",
+                    "duration": "2.000000",
+                    "start_time": "0.000000",
+                    "nb_frames": "60",
+                    "has_b_frames": 2,
+                    "extradata": "00000000: 00 00 00 01",
+                    "sample_aspect_ratio": "1:1"
+                },
+                {
+                    "codec_type": "audio",
+                    "codec_name": "mp3",
+                    "time_base": "32/1225",
+                    "duration": "2.050000",
+                    "start_time": "0.000000",
+                    "sample_rate": "44100",
+                    "channels": 1
+                }
+            ],
+            "packets": [
+                { "codec_type": "video", "dts_time": "0.000000", "flags": "K__" },
+                { "codec_type": "audio", "pts_time": "0.000000", "dts_time": "0.000000", "flags": "K__" }
+            ]
+        }"#;
+        let probe = parse_media_probe_json(avi_json).unwrap();
+        assert!(
+            probe.stream_copy_signature.is_none(),
+            "PTS-less / AVI B-frame stream must not be eligible for MP4 stream copy"
+        );
+    }
+
+    #[test]
+    fn test_parse_media_probe_json_bounds_filters_bogus_timebase_fps() {
+        let bogus_avg = r#"{
+            "format": { "duration": "2.0" },
+            "streams": [{
+                "codec_type": "video",
+                "codec_name": "h264",
+                "width": 1280,
+                "height": 720,
+                "avg_frame_rate": "1000/1",
+                "r_frame_rate": "60/1"
+            }]
+        }"#;
+        let probe = parse_media_probe_json(bogus_avg).unwrap();
+        assert!((probe.fps - 60.0).abs() < 1e-6);
+
+        let bogus_both = r#"{
+            "format": { "duration": "2.0" },
+            "streams": [{
+                "codec_type": "video",
+                "codec_name": "vp9",
+                "width": 1280,
+                "height": 720,
+                "avg_frame_rate": "0/0",
+                "r_frame_rate": "90000/1"
+            }]
+        }"#;
+        let probe2 = parse_media_probe_json(bogus_both).unwrap();
+        assert!((probe2.fps - 30.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_parse_image_probe_json_and_exif_orientation_swap() {
+        let frame_rot = r#"{
+            "frames": [{
+                "side_data_list": [{ "side_data_type": "3x3 displaymatrix", "rotation": -90 }]
+            }],
+            "streams": [{
+                "codec_type": "video",
+                "width": 320,
+                "height": 160
+            }]
+        }"#;
+        let (info, rot) = parse_image_probe_json_with_rotation(frame_rot).unwrap();
+        assert_eq!((info.width, info.height), (160, 320));
+        assert_eq!(rot, Some(-90));
+
+        // Synthetic JPEG with APP1 EXIF Orientation = 6 (90 deg CW) in little-endian TIFF
+        let dir = TempDir::new().unwrap();
+        let jpg_path = dir.path().join("orient6.jpg");
+        let mut f = std::fs::File::create(&jpg_path).unwrap();
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+        tiff.extend_from_slice(&3u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&6u16.to_le_bytes());
+        tiff.extend_from_slice(&0u16.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        let seg_len = (2 + 6 + tiff.len()) as u16;
+        f.write_all(&[0xFF, 0xD8, 0xFF, 0xE1]).unwrap();
+        f.write_all(&seg_len.to_be_bytes()).unwrap();
+        f.write_all(b"Exif\0\0").unwrap();
+        f.write_all(&tiff).unwrap();
+        f.write_all(&[0xFF, 0xD9]).unwrap();
+        drop(f);
+        assert!(jpeg_exif_orientation_swaps_axes(&jpg_path));
+    }
+
+    #[test]
+    fn test_canonicalize_destination_rejects_existing_directory() {
+        let dir = TempDir::new().unwrap();
+        let subdir = dir.path().join("existing_dir.mp4");
+        std::fs::create_dir(&subdir).unwrap();
+        let err = canonicalize_destination(&subdir).unwrap_err();
+        assert!(err.to_string().contains("existing directory"), "{err}");
+    }
+
+    #[test]
+    fn test_validate_output_container_extension() {
+        assert!(validate_output_container_extension(
+            Path::new("/tmp/out.mp4"),
+            ExportContainer::Mp4
+        )
+        .is_ok());
+        assert!(validate_output_container_extension(
+            Path::new("/tmp/out.m4v"),
+            ExportContainer::Mp4
+        )
+        .is_ok());
+        assert!(validate_output_container_extension(
+            Path::new("/tmp/out.webm"),
+            ExportContainer::Mp4
+        )
+        .is_err());
+        assert!(validate_output_container_extension(
+            Path::new("/tmp/out.mkv"),
+            ExportContainer::Mp4
+        )
+        .is_err());
+        assert!(validate_output_container_extension(
+            Path::new("/tmp/out.webm"),
+            ExportContainer::Webm
+        )
+        .is_ok());
+        assert!(validate_output_container_extension(
+            Path::new("/tmp/out.mp4"),
+            ExportContainer::Webm
+        )
+        .is_err());
+        assert!(
+            validate_output_container_extension(Path::new("/tmp/out"), ExportContainer::Mp4)
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_progress_stream_is_monotonic() {
+        let stream =
+            "out_time_us=1000000\nout_time_us=5000000\nout_time_us=2000000\nout_time_us=6000000\n";
+        let (tx, mut rx) = mpsc::channel(16);
+        Exporter::read_progress_stream(stream.as_bytes(), 10.0, &tx)
+            .await
+            .unwrap();
+        drop(tx);
+        let mut percents = Vec::new();
+        while let Some(status) = rx.recv().await {
+            if let ExportStatus::Progress(p) = status {
+                percents.push(p);
+            }
+        }
+        assert_eq!(percents, vec![10.0, 50.0, 60.0]);
+    }
+
+    #[test]
+    fn test_has_edit_list_preroll_packets_flags_unobserved_stream_at_cap() {
+        let packets: Vec<serde_json::Value> = (0..PROBE_PACKET_LIMIT)
+            .map(|i| {
+                serde_json::json!({
+                    "codec_type": "video",
+                    "pts_time": format!("{:.6}", i as f64 / 30.0),
+                    "dts_time": format!("{:.6}", i as f64 / 30.0),
+                    "flags": "K__"
+                })
+            })
+            .collect();
+        let root = serde_json::json!({ "packets": packets });
+        assert!(has_edit_list_preroll_packets(&root, 0, 30.0, true));
+        assert!(!has_edit_list_preroll_packets(&root, 0, 30.0, false));
+    }
 }

@@ -1228,7 +1228,7 @@ async fn test_editor_export_rejects_input_collision_and_cleans_temp_files_ge7() 
     )
     .await
     .unwrap_err();
-    assert!(failure.contains("Failed to finalize"), "{failure}");
+    assert!(failure.contains("existing directory"), "{failure}");
     assert!(directory_target.is_dir());
 
     let leftovers: Vec<String> = std::fs::read_dir(&out_dir)
@@ -3891,4 +3891,588 @@ async fn test_nle_ge3_letterbox_bars_bypass_color_adjustments() {
         center.iter().all(|&channel| (60..=68).contains(&channel)),
         "content brightness must still apply: {center:?}"
     );
+}
+
+#[tokio::test]
+async fn test_nle_midstream_resolution_change_and_short_audio_cut_fade_cut() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+
+    // 1. Build a mid-stream resolution-changing MP4 (360x640 -> 270x480, 44.1kHz AAC),
+    // mimicking adaptive-bitrate social media (e.g. Facebook/DASH) recordings.
+    let seg1 = temp_dir.path().join("seg1.ts");
+    let seg2 = temp_dir.path().join("seg2.ts");
+    let adaptive_ts = temp_dir.path().join("adaptive.ts");
+    let adaptive_mp4 = temp_dir.path().join("adaptive.mp4");
+    for (path, size) in [(&seg1, "360x640"), (&seg2, "270x480")] {
+        let out = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("testsrc2=s={size}:r=30:d=1.5"),
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=f=440:r=44100:d=1.5",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-preset",
+                "ultrafast",
+                "-c:a",
+                "aac",
+                "-ar",
+                "44100",
+            ])
+            .arg(path)
+            .output()
+            .await
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out.stderr);
+    }
+    let mut combined = std::fs::read(&seg1).unwrap();
+    combined.extend_from_slice(&std::fs::read(&seg2).unwrap());
+    std::fs::write(&adaptive_ts, combined).unwrap();
+    let remux = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-i"])
+        .arg(&adaptive_ts)
+        .args(["-c", "copy"])
+        .arg(&adaptive_mp4)
+        .output()
+        .await
+        .unwrap();
+    assert!(remux.status.success(), "{:?}", remux.stderr);
+
+    let adaptive_prep = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(adaptive_mp4.to_string_lossy().into_owned()),
+    )
+    .await
+    .unwrap();
+    let clip_dur = adaptive_prep.duration.min(2.6);
+
+    // 4 clips with Cut | Fade 0.5s | Cut under YouTube1080p + BlurFill
+    let clips = vec![
+        default_nle_clip_spec(adaptive_prep.asset_id.clone(), 0.0, clip_dur),
+        default_nle_clip_spec(adaptive_prep.asset_id.clone(), 0.0, clip_dur),
+        default_nle_clip_spec(adaptive_prep.asset_id.clone(), 0.0, clip_dur),
+        default_nle_clip_spec(adaptive_prep.asset_id.clone(), 0.0, clip_dur),
+    ];
+    let transitions = vec![
+        BoundaryTransition {
+            kind: TransitionKind::Cut,
+            duration: 0.0,
+        },
+        BoundaryTransition {
+            kind: TransitionKind::Fade,
+            duration: 0.5,
+        },
+        BoundaryTransition {
+            kind: TransitionKind::Cut,
+            duration: 0.0,
+        },
+    ];
+    let yt_out = temp_dir.path().join("yt_adaptive.mp4");
+    let (tx, _rx) = export_channel();
+    let result = commands::export_nle_video_logic(
+        ctrl.clone(),
+        NleExportRequest {
+            clips,
+            transitions,
+            audio_clips: vec![],
+            overlays: vec![],
+            preset_id: ExportPresetId::YouTube1080p,
+            framing_mode: FramingMode::BlurFill,
+            custom_export: None,
+            output_path: yt_out.to_string_lossy().into_owned(),
+        },
+        tx,
+    )
+    .await
+    .unwrap();
+    let out_probe = Exporter::probe_media(&yt_out).await.unwrap();
+    assert_eq!((out_probe.width, out_probe.height), (1920, 1080));
+    assert!(out_probe.has_audio);
+    let expected_dur = clip_dur * 4.0 - 0.5;
+    assert!(
+        (out_probe.duration - expected_dur).abs() < 0.25,
+        "expected ~{expected_dur:.2}s adaptive YouTube export, got {:.2}s (result={:.2}s)",
+        out_probe.duration,
+        result.duration
+    );
+
+    // 2. Short-audio stream (video 4s, audio 1.5s) trimmed into the audio-less tail (2.0..3.5s)
+    // must pad with valid monotonic timestamps (no AV_NOPTS_VALUE / Non-monotonic DTS).
+    let short_audio = temp_dir.path().join("short_audio.mp4");
+    let sa_cmd = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=320x180:r=30:d=4.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=440:r=44100:d=1.5",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-preset",
+            "ultrafast",
+            "-c:a",
+            "aac",
+            "-ar",
+            "44100",
+        ])
+        .arg(&short_audio)
+        .output()
+        .await
+        .unwrap();
+    assert!(sa_cmd.status.success(), "{:?}", sa_cmd.stderr);
+
+    let sa_prep = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server,
+        None,
+        Some(short_audio.to_string_lossy().into_owned()),
+    )
+    .await
+    .unwrap();
+    let c0 = default_nle_clip_spec(sa_prep.asset_id.clone(), 0.0, 1.5);
+    let c1 = default_nle_clip_spec(sa_prep.asset_id, 2.0, 3.5);
+    let sa_out = temp_dir.path().join("short_audio_out.mp4");
+    let (tx2, _rx2) = export_channel();
+    commands::export_nle_video_logic(
+        ctrl,
+        NleExportRequest {
+            clips: vec![c0, c1],
+            transitions: vec![BoundaryTransition {
+                kind: TransitionKind::Fade,
+                duration: 0.4,
+            }],
+            audio_clips: vec![],
+            overlays: vec![],
+            preset_id: ExportPresetId::YouTube1080p,
+            framing_mode: FramingMode::Letterbox,
+            custom_export: Some(CustomExportSettings {
+                width: Some(320),
+                height: Some(180),
+                ..CustomExportSettings::default()
+            }),
+            output_path: sa_out.to_string_lossy().into_owned(),
+        },
+        tx2,
+    )
+    .await
+    .unwrap();
+    let sa_out_probe = Exporter::probe_media(&sa_out).await.unwrap();
+    assert!(sa_out_probe.has_audio);
+    assert!(
+        (sa_out_probe.duration - 2.6).abs() < 0.25,
+        "expected ~2.6s output with padded tail audio, got {:.2}s",
+        sa_out_probe.duration
+    );
+}
+
+#[tokio::test]
+async fn test_export_audit_regressions_mismatched_overlays_audio_reinit_avi_exif_and_percent_cache()
+{
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+
+    // 1. #3 (P0): Extension-mismatched image overlays (PNG-as-.jpg, PNG-as-.gif, JPEG-as-.png,
+    // WebP-as-.jpg, GIF-as-.png) must export cleanly without hanging FFmpeg.
+    let base_vid = temp_dir.path().join("base.mp4");
+    make_fixture_video(
+        &base_vid, 320, 180, 30, 1.0, "blue", true, "yuv420p", "libx264",
+    )
+    .await;
+    let base_prep = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(base_vid.to_string_lossy().into_owned()),
+    )
+    .await
+    .unwrap();
+
+    let png_as_jpg = temp_dir.path().join("100%_logo.jpg");
+    let png_as_gif = temp_dir.path().join("100%_logo.gif");
+    let jpg_as_png = temp_dir.path().join("photo.png");
+    let webp_as_jpg = temp_dir.path().join("sticker.jpg");
+    let gif_as_png = temp_dir.path().join("anim.png");
+
+    let mk_png = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=64x64:d=0.1",
+            "-frames:v",
+            "1",
+            "-f",
+            "image2",
+            "-update",
+            "1",
+            "-vcodec",
+            "png",
+        ])
+        .arg(&png_as_jpg)
+        .output()
+        .await
+        .unwrap();
+    assert!(mk_png.status.success(), "{:?}", mk_png.stderr);
+    std::fs::copy(&png_as_jpg, &png_as_gif).unwrap();
+
+    let mk_jpg = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=green:s=64x64:d=0.1",
+            "-frames:v",
+            "1",
+            "-f",
+            "image2",
+            "-update",
+            "1",
+            "-vcodec",
+            "mjpeg",
+        ])
+        .arg(&jpg_as_png)
+        .output()
+        .await
+        .unwrap();
+    assert!(mk_jpg.status.success(), "{:?}", mk_jpg.stderr);
+
+    // Minimal valid 1x1 lossless WebP saved with `.jpg` extension.
+    let minimal_webp: [u8; 34] = [
+        0x52, 0x49, 0x46, 0x46, 0x1a, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38,
+        0x4c, 0x0d, 0x00, 0x00, 0x00, 0x2f, 0x00, 0x00, 0x00, 0x10, 0x07, 0x10, 0x11, 0x11, 0x88,
+        0x88, 0xfe, 0x07, 0x00,
+    ];
+    std::fs::write(&webp_as_jpg, minimal_webp).unwrap();
+
+    let mk_gif = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=s=64x64:r=10:d=0.5",
+            "-f",
+            "gif",
+        ])
+        .arg(&gif_as_png)
+        .output()
+        .await
+        .unwrap();
+    assert!(mk_gif.status.success(), "{:?}", mk_gif.stderr);
+
+    let mut overlays = Vec::new();
+    for path in [
+        &png_as_jpg,
+        &png_as_gif,
+        &jpg_as_png,
+        &webp_as_jpg,
+        &gif_as_png,
+    ] {
+        let img = commands::prepare_editor_image_logic(
+            ctrl.clone(),
+            server.clone(),
+            path.to_string_lossy().into_owned(),
+        )
+        .await
+        .unwrap();
+        overlays.push(ExportOverlaySpec::ImageAsset {
+            asset_id: img.asset_id,
+            start_time: 0.0,
+            end_time: 1.0,
+            x: 0.1,
+            y: 0.1,
+            width: 0.2,
+            height: 0.2,
+            opacity: 1.0,
+        });
+    }
+
+    let mismatch_out = temp_dir.path().join("mismatched_overlays.mp4");
+    let (tx, _rx) = export_channel();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        commands::export_nle_video_logic(
+            ctrl.clone(),
+            NleExportRequest {
+                clips: vec![default_nle_clip_spec(base_prep.asset_id.clone(), 0.0, 1.0)],
+                transitions: vec![],
+                audio_clips: vec![],
+                overlays,
+                preset_id: ExportPresetId::DesktopOriginal,
+                framing_mode: FramingMode::Letterbox,
+                custom_export: None,
+                output_path: mismatch_out.to_string_lossy().into_owned(),
+            },
+            tx,
+        ),
+    )
+    .await
+    .expect("mismatched-extension overlay export must not hang")
+    .unwrap();
+    let out_probe = Exporter::probe_media(&mismatch_out).await.unwrap();
+    assert!((out_probe.duration - 1.0).abs() < 0.2);
+
+    // 2. #4 (P1): Mid-stream audio parameter change (44.1kHz mono -> 48kHz stereo TS) must
+    // export cleanly with `-reinit_filter:v 0` (not crash with rc=234).
+    let ts_a = temp_dir.path().join("audio_change_a.ts");
+    let ts_b = temp_dir.path().join("audio_change_b.ts");
+    let ts_joined = temp_dir.path().join("audio_change_joined.ts");
+    let mk_ts_a = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=s=320x180:r=30:d=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=440:r=44100:d=1",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ac",
+            "1",
+        ])
+        .arg(&ts_a)
+        .output()
+        .await
+        .unwrap();
+    assert!(mk_ts_a.status.success());
+    let mk_ts_b = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=s=320x180:r=30:d=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=880:r=48000:d=1",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+        ])
+        .arg(&ts_b)
+        .output()
+        .await
+        .unwrap();
+    assert!(mk_ts_b.status.success());
+    let mut joined_bytes = std::fs::read(&ts_a).unwrap();
+    joined_bytes.extend_from_slice(&std::fs::read(&ts_b).unwrap());
+    std::fs::write(&ts_joined, joined_bytes).unwrap();
+
+    let ts_prep = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(ts_joined.to_string_lossy().into_owned()),
+    )
+    .await
+    .unwrap();
+    let ts_out = temp_dir.path().join("audio_change_out.mp4");
+    let (tx_ts, _rx_ts) = export_channel();
+    commands::export_nle_video_logic(
+        ctrl.clone(),
+        NleExportRequest {
+            clips: vec![default_nle_clip_spec(
+                ts_prep.asset_id,
+                0.0,
+                ts_prep.duration,
+            )],
+            transitions: vec![],
+            audio_clips: vec![],
+            overlays: vec![],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            custom_export: None,
+            output_path: ts_out.to_string_lossy().into_owned(),
+        },
+        tx_ts,
+    )
+    .await
+    .unwrap();
+    assert!(Exporter::probe_media(&ts_out).await.unwrap().has_audio);
+
+    // 3. #7 (P1): PTS-less B-frame H.264 + MP3 `.avi` must NOT use stream-copy fast-path.
+    let avi_path = temp_dir.path().join("bframe.avi");
+    let mk_avi = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=s=320x180:r=30:d=1.5",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=440:r=44100:d=1.5",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-bf",
+            "2",
+            "-c:a",
+            "libmp3lame",
+        ])
+        .arg(&avi_path)
+        .output()
+        .await
+        .unwrap();
+    assert!(mk_avi.status.success(), "{:?}", mk_avi.stderr);
+    let avi_prep = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(avi_path.to_string_lossy().into_owned()),
+    )
+    .await
+    .unwrap();
+    let avi_out = temp_dir.path().join("avi_reencoded.mp4");
+    let (tx_avi, _rx_avi) = export_channel();
+    let avi_res = commands::export_nle_video_logic(
+        ctrl.clone(),
+        NleExportRequest {
+            clips: vec![default_nle_clip_spec(
+                avi_prep.asset_id,
+                0.0,
+                avi_prep.duration,
+            )],
+            transitions: vec![],
+            audio_clips: vec![],
+            overlays: vec![],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            custom_export: None,
+            output_path: avi_out.to_string_lossy().into_owned(),
+        },
+        tx_avi,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !avi_res.used_stream_copy,
+        "PTS-less B-frame AVI must re-encode instead of stream-copying into MP4"
+    );
+
+    // 4. #11 (P1): EXIF-rotated portrait JPEG (Orientation = 6, coded 320x160) must probe 160x320.
+    let raw_jpg = temp_dir.path().join("raw_exif.jpg");
+    let rot_jpg = temp_dir.path().join("rot_exif.jpg");
+    let mk_raw_jpg = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=s=320x160:d=0.1",
+            "-frames:v",
+            "1",
+        ])
+        .arg(&raw_jpg)
+        .output()
+        .await
+        .unwrap();
+    assert!(mk_raw_jpg.status.success());
+    let raw_bytes = std::fs::read(&raw_jpg).unwrap();
+    assert_eq!(&raw_bytes[..2], &[0xFF, 0xD8]);
+    let mut tiff = Vec::new();
+    tiff.extend_from_slice(b"II");
+    tiff.extend_from_slice(&42u16.to_le_bytes());
+    tiff.extend_from_slice(&8u32.to_le_bytes());
+    tiff.extend_from_slice(&1u16.to_le_bytes());
+    tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+    tiff.extend_from_slice(&3u16.to_le_bytes());
+    tiff.extend_from_slice(&1u32.to_le_bytes());
+    tiff.extend_from_slice(&6u16.to_le_bytes());
+    tiff.extend_from_slice(&0u16.to_le_bytes());
+    tiff.extend_from_slice(&0u32.to_le_bytes());
+    let app1_len = (2 + 6 + tiff.len()) as u16;
+    let mut rot_bytes = Vec::with_capacity(raw_bytes.len() + 20 + tiff.len());
+    rot_bytes.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xE1]);
+    rot_bytes.extend_from_slice(&app1_len.to_be_bytes());
+    rot_bytes.extend_from_slice(b"Exif\0\0");
+    rot_bytes.extend_from_slice(&tiff);
+    rot_bytes.extend_from_slice(&raw_bytes[2..]);
+    std::fs::write(&rot_jpg, rot_bytes).unwrap();
+
+    let img_probe = Exporter::probe_image(&rot_jpg).await.unwrap();
+    assert_eq!((img_probe.width, img_probe.height), (160, 320));
+
+    // 5. #15 (P2): Mismatched container extension rejected before encoding.
+    let bad_ext_out = temp_dir.path().join("wrong.webm");
+    let (tx_ext, _rx_ext) = export_channel();
+    let bad_ext_err = commands::export_nle_video_logic(
+        ctrl.clone(),
+        NleExportRequest {
+            clips: vec![default_nle_clip_spec(base_prep.asset_id, 0.0, 1.0)],
+            transitions: vec![],
+            audio_clips: vec![],
+            overlays: vec![],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            custom_export: None,
+            output_path: bad_ext_out.to_string_lossy().into_owned(),
+        },
+        tx_ext,
+    )
+    .await
+    .unwrap_err();
+    assert!(bad_ext_err.contains("does not match"), "{bad_ext_err}");
+
+    // 6. #23 (P2): Thumbnail generation in a directory containing `%20` succeeds with `-update 1`.
+    let pct_cache_dir = temp_dir.path().join("user%20dir");
+    std::fs::create_dir_all(&pct_cache_dir).unwrap();
+    let pct_thumb = pct_cache_dir.join("strip.jpg");
+    buzzercut::editor::media_cache::generate_thumbnail_strip(
+        &base_vid, 1.0, 320, 180, 4, &pct_thumb,
+    )
+    .await
+    .unwrap();
+    assert!(pct_thumb.is_file() && std::fs::metadata(&pct_thumb).unwrap().len() > 0);
 }

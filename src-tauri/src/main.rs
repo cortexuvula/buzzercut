@@ -1,7 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
+use tauri::Emitter;
 use tokio::sync::Mutex;
 
 use buzzercut::{cleanup, commands, controller, util, video_server};
@@ -47,9 +50,48 @@ async fn run() {
         std::env::var_os("BUZZERCUT_PROFILE_DIR").is_some(),
     );
 
+    let controller_for_close = controller.clone();
+    let is_closing = Arc::new(AtomicBool::new(false));
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
+        .on_window_event(move |window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let needs_graceful_shutdown = match controller_for_close.try_lock() {
+                    Ok(ctrl) => {
+                        ctrl.is_exporting()
+                            || ctrl.active_export_cancel.is_some()
+                            || !ctrl.registered_editor_assets.is_empty()
+                            || !ctrl.registered_audio_assets.is_empty()
+                            || !ctrl.registered_image_assets.is_empty()
+                    }
+                    Err(_) => true,
+                };
+
+                if !needs_graceful_shutdown {
+                    return;
+                }
+
+                api.prevent_close();
+                if is_closing.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+
+                let _ = window.emit("app-closing", ());
+                let window_clone = window.clone();
+                let controller_clone = controller_for_close.clone();
+                tokio::spawn(async move {
+                    shutdown_before_close(
+                        controller_clone,
+                        Duration::from_secs(5),
+                        Duration::from_millis(200),
+                    )
+                    .await;
+                    let _ = window_clone.destroy();
+                });
+            }
+        })
         .setup({
             // Clone the Arc up front so the setup closure owns its own handle
             // and the original can still be moved into `.manage(...)` below.
@@ -100,6 +142,38 @@ async fn run() {
         .expect("error while running tauri application");
 }
 
+/// Cancel any active export, wait briefly for FFmpeg & `TempFileGuard` cleanup
+/// plus any pending debounced frontend project save, and never hang past bounds.
+async fn shutdown_before_close(
+    controller: Arc<Mutex<controller::Controller>>,
+    export_drain_timeout: Duration,
+    editor_flush_wait: Duration,
+) {
+    let (was_exporting, export_semaphore) = {
+        let mut ctrl = controller.lock().await;
+        let signalled = ctrl
+            .active_export_cancel
+            .take()
+            .is_some_and(|signal| signal.send(true).is_ok());
+        (
+            signalled || ctrl.is_exporting(),
+            Arc::clone(&ctrl.export_semaphore),
+        )
+    };
+
+    if was_exporting {
+        let _ = tokio::time::timeout(export_drain_timeout, export_semaphore.acquire_owned()).await;
+    }
+
+    if !editor_flush_wait.is_zero() {
+        tokio::time::sleep(editor_flush_wait).await;
+    }
+
+    // Briefly acquire the controller lock (bounded) so any in-flight SQLite project
+    // save finishes before destroying the window.
+    let _ = tokio::time::timeout(Duration::from_secs(1), controller.lock()).await;
+}
+
 /// Keep browser storage out of the user's normal WebKit/WebView profile during
 /// an explicitly isolated native session. Settings/history/cache still persist
 /// in BUZZERCUT_PROFILE_DIR through the controller.
@@ -123,5 +197,48 @@ mod tests {
         assert!(!config.app.windows[0].incognito);
         configure_profile_webviews(&mut config, true);
         assert!(config.app.windows.iter().all(|window| window.incognito));
+    }
+
+    #[tokio::test]
+    async fn shutdown_before_close_cancels_active_export_and_respects_timeout() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let ctrl = controller::Controller::with_paths(
+            temp.path().join("config.json"),
+            temp.path().join("clips.db"),
+            temp.path().join("clips"),
+        )
+        .unwrap();
+        let controller = Arc::new(Mutex::new(ctrl));
+
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let permit = {
+            let mut c = controller.lock().await;
+            c.active_export_cancel = Some(cancel_tx);
+            Arc::clone(&c.export_semaphore).try_acquire_owned().unwrap()
+        };
+
+        // Simulate an export task that exits as soon as cancel_rx turns true.
+        let mut rx_task = cancel_rx.clone();
+        let export_sim = tokio::spawn(async move {
+            let _permit = permit;
+            let _ = rx_task.wait_for(|v| *v).await;
+        });
+
+        shutdown_before_close(
+            controller.clone(),
+            Duration::from_secs(2),
+            Duration::from_millis(0),
+        )
+        .await;
+
+        assert!(
+            *cancel_rx.borrow(),
+            "shutdown must signal active export cancel"
+        );
+        export_sim.await.unwrap();
+        assert_eq!(
+            controller.lock().await.export_semaphore.available_permits(),
+            1
+        );
     }
 }

@@ -6,8 +6,11 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
-use crate::editor::exporter::{unique_sibling_temp_path, TempFileGuard};
+use crate::editor::exporter::{unique_sibling_temp_path, Exporter, TempFileGuard};
 use crate::error::{ffmpeg_not_found_error, AppError, AppResult};
+
+/// Maximum stderr bytes retained from FFmpeg during waveform extraction.
+const MAX_WAVEFORM_STDERR_BYTES: usize = 64 * 1024;
 
 /// Subdirectory inside `clips_dir` where editor thumbnails, waveform peaks, and
 /// transcoded audio previews are cached (`GE6`).
@@ -157,12 +160,9 @@ fn touch_mtime(path: &Path) {
     }
 }
 
-/// Atomically publish a temp file to `target_path` (with Windows remove-then-rename fallback).
+/// Atomically publish a temp file to `target_path` without pre-deleting an
+/// existing destination file.
 fn publish_temp_file(guard: &mut TempFileGuard, target_path: &Path) -> AppResult<()> {
-    #[cfg(windows)]
-    if target_path.exists() {
-        let _ = std::fs::remove_file(target_path);
-    }
     std::fs::rename(guard.path(), target_path).map_err(|e| {
         AppError::Export(format!(
             "Failed to publish cache file '{}': {}",
@@ -229,6 +229,8 @@ pub async fn generate_thumbnail_strip(
         "error",
         "-i",
         source_str,
+        "-map",
+        "0:V:0",
         "-vf",
         &vf,
         "-frames:v",
@@ -237,6 +239,8 @@ pub async fn generate_thumbnail_strip(
         "5",
         "-f",
         "image2",
+        "-update",
+        "1",
         "-vcodec",
         "mjpeg",
         "-y",
@@ -320,6 +324,8 @@ pub async fn generate_waveform_peaks(
             "error",
             "-i",
             source_str,
+            "-map",
+            "0:a:0",
             "-vn",
             "-af",
             "aresample=8000:async=1:first_pts=0",
@@ -353,7 +359,7 @@ pub async fn generate_waveform_peaks(
             .stdout
             .take()
             .ok_or_else(|| AppError::Export("Failed to capture waveform stdout".to_string()))?;
-        let mut stderr = child
+        let stderr = child
             .stderr
             .take()
             .ok_or_else(|| AppError::Export("Failed to capture waveform stderr".to_string()))?;
@@ -416,11 +422,7 @@ pub async fn generate_waveform_peaks(
             Ok::<_, std::io::Error>(())
         };
 
-        let read_err = async {
-            let mut err_buf = Vec::new();
-            let _ = stderr.read_to_end(&mut err_buf).await;
-            err_buf
-        };
+        let read_err = Exporter::drain_head_and_tail(stderr, MAX_WAVEFORM_STDERR_BYTES);
 
         let (pcm_res, err_bytes) = tokio::join!(read_pcm, read_err);
         let status = child
@@ -499,6 +501,8 @@ pub async fn ensure_audio_preview(
         "error",
         "-i",
         source_str,
+        "-map",
+        "0:a:0",
         "-vn",
         "-c:a",
         "aac",

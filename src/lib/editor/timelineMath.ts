@@ -118,9 +118,11 @@ export function computeTimelineLayout(
         const maxAllowed = Math.min(prevDur * 0.4, dur * 0.4);
         const clamped = Math.min(req.duration, maxAllowed);
         if (clamped + 1e-9 >= 0.1) {
-          // A transition must occupy whole output frames, just like each clip.
-          // Share that overlap with the audio crossfade and FFmpeg's offsets.
-          eff = Math.round((Math.round(clamped * 1000) / 1000) * targetFps) / targetFps;
+          // A transition must occupy whole output frames without exceeding the
+          // requested duration or 40% clip-length clamp (matches `filter_graph.rs`).
+          const roundedMs = Math.round(clamped * 1000) / 1000;
+          const frames = Math.floor(roundedMs * targetFps);
+          eff = frames >= 1 ? frames / targetFps : 0;
           kind = eff > 0 ? req.kind : 'cut';
         }
       }

@@ -2135,24 +2135,74 @@ pub async fn load_editor_project_logic(
                     .map(|p| p.to_string_lossy().to_string())
             });
 
-        let row = if let Some(ref pid) = project_id {
-            ctrl.store
+        let parsed_project = if let Some(ref pid) = project_id {
+            match ctrl
+                .store
                 .get_editor_project(pid)
                 .map_err(|e| e.to_string())?
+            {
+                Some(row) => match serde_json::from_str::<EditorProject>(&row.project_json) {
+                    Ok(mut parsed) => {
+                        parsed.id = row.id;
+                        parsed.name = row.name;
+                        parsed.source_video_path = row.source_video_path;
+                        parsed.created_at = Some(row.created_at);
+                        parsed.updated_at = Some(row.updated_at);
+                        Some(parsed)
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[commands] Corrupt or incompatible editor project '{}': {}; removing corrupt entry",
+                            row.id, e
+                        );
+                        if let Err(del_err) = ctrl.store.delete_editor_project(&row.id) {
+                            eprintln!(
+                                "[commands] Failed to delete corrupt editor project '{}': {}",
+                                row.id, del_err
+                            );
+                        }
+                        None
+                    }
+                },
+                None => None,
+            }
         } else {
-            ctrl.store
+            let mut found: Option<EditorProject> = None;
+            while let Some(row) = ctrl
+                .store
                 .get_latest_editor_project_for_source(norm_source.as_deref())
                 .map_err(|e| e.to_string())?
+            {
+                match serde_json::from_str::<EditorProject>(&row.project_json) {
+                    Ok(mut parsed) => {
+                        parsed.id = row.id;
+                        parsed.name = row.name;
+                        parsed.source_video_path = row.source_video_path;
+                        parsed.created_at = Some(row.created_at);
+                        parsed.updated_at = Some(row.updated_at);
+                        found = Some(parsed);
+                        break;
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[commands] Corrupt or incompatible editor project '{}': {}; removing corrupt entry",
+                            row.id, e
+                        );
+                        ctrl.store
+                            .delete_editor_project(&row.id)
+                            .map_err(|del_err| {
+                                format!(
+                                    "Corrupt editor project '{}' could not be removed: {}",
+                                    row.id, del_err
+                                )
+                            })?;
+                    }
+                }
+            }
+            found
         };
 
-        if let Some(row) = row {
-            let mut parsed: EditorProject = serde_json::from_str(&row.project_json)
-                .map_err(|e| format!("Corrupt editor project '{}': {}", row.id, e))?;
-            parsed.id = row.id;
-            parsed.name = row.name;
-            parsed.source_video_path = row.source_video_path;
-            parsed.created_at = Some(row.created_at);
-            parsed.updated_at = Some(row.updated_at);
+        if let Some(parsed) = parsed_project {
             (Some(parsed), generation)
         } else if project_id.is_none() {
             // Auto-migrate legacy v1 `editor_drafts` row on load (`GE7`).
@@ -2602,8 +2652,29 @@ async fn export_nle_video_logic_with_timeouts(
     let output_path = PathBuf::from(&request.output_path);
     let (cancel_tx, cancel_rx) = watch::channel(false);
 
-    // Phase 1: Acquire export semaphore and resolve all video, audio, and overlay assets.
-    let (_permit, resolved_clips, resolved_audio, resolved_overlays, active_source_video) = {
+    enum Phase1Overlay {
+        PendingPng {
+            idx: usize,
+            start_time: f64,
+            end_time: f64,
+            opacity: f64,
+            png_base64: String,
+        },
+        ImageAsset {
+            source_path: PathBuf,
+            start_time: f64,
+            end_time: f64,
+            x: f64,
+            y: f64,
+            width: f64,
+            height: f64,
+            opacity: f64,
+        },
+    }
+
+    // Phase 1: Acquire export semaphore and resolve all video, audio, and image asset paths.
+    // Keep the lock brief: base64 PNG decoding runs off-lock in Phase 2 (`3-phase lock discipline`).
+    let (_permit, resolved_clips, resolved_audio, phase1_overlays, active_source_video) = {
         let mut ctrl = controller.lock().await;
         let permit = Arc::clone(&ctrl.export_semaphore)
             .try_acquire_owned()
@@ -2676,8 +2747,8 @@ async fn export_nle_video_logic_with_timeouts(
             });
         }
 
-        let mut resolved_overlays = Vec::with_capacity(request.overlays.len());
-        for (idx, spec) in request.overlays.iter().enumerate() {
+        let mut phase1_overlays = Vec::with_capacity(request.overlays.len());
+        for (idx, spec) in request.overlays.into_iter().enumerate() {
             match spec {
                 ExportOverlaySpec::RasterizedPng {
                     start_time,
@@ -2685,13 +2756,12 @@ async fn export_nle_video_logic_with_timeouts(
                     opacity,
                     png_base64,
                 } => {
-                    let png_bytes = decode_overlay_png_base64(png_base64)
-                        .map_err(|e| format!("Overlay #{}: {}", idx + 1, e))?;
-                    resolved_overlays.push(ResolvedExportOverlay::RasterizedPng {
-                        start_time: *start_time,
-                        end_time: *end_time,
-                        opacity: *opacity,
-                        png_bytes,
+                    phase1_overlays.push(Phase1Overlay::PendingPng {
+                        idx,
+                        start_time,
+                        end_time,
+                        opacity,
+                        png_base64,
                     });
                 }
                 ExportOverlaySpec::ImageAsset {
@@ -2712,22 +2782,22 @@ async fn export_nle_video_logic_with_timeouts(
                     }
                     let asset = ctrl
                         .registered_image_assets
-                        .get(asset_id)
+                        .get(&asset_id)
                         .ok_or_else(|| {
                             format!(
                                 "Overlay #{} is not a registered editor image asset (reload editor and try again)",
                                 idx + 1
                             )
                         })?;
-                    resolved_overlays.push(ResolvedExportOverlay::ImageAsset {
+                    phase1_overlays.push(Phase1Overlay::ImageAsset {
                         source_path: asset.source_path.clone(),
-                        start_time: *start_time,
-                        end_time: *end_time,
-                        x: *x,
-                        y: *y,
-                        width: *width,
-                        height: *height,
-                        opacity: *opacity,
+                        start_time,
+                        end_time,
+                        x,
+                        y,
+                        width,
+                        height,
+                        opacity,
                     });
                 }
             }
@@ -2739,12 +2809,12 @@ async fn export_nle_video_logic_with_timeouts(
             permit,
             resolved_clips,
             resolved_audio,
-            resolved_overlays,
+            phase1_overlays,
             active_source,
         )
     }; // Controller lock dropped; `_permit` held through Phase 2 & 3
 
-    // Phase 2: Spawn NLE export without holding Controller mutex.
+    // Phase 2: Decode rasterized PNG overlays off-lock and run NLE export.
     let status_tx = progress_tx.clone();
     let mut export_task = AbortOnDrop::new(tokio::task::spawn({
         let output_path = output_path.clone();
@@ -2757,6 +2827,67 @@ async fn export_nle_video_logic_with_timeouts(
                 progress: progress_tx,
                 cancel: cancel_rx,
             };
+
+            let mut resolved_overlays = Vec::with_capacity(phase1_overlays.len());
+            for ov in phase1_overlays {
+                control.check_cancelled()?;
+                match ov {
+                    Phase1Overlay::PendingPng {
+                        idx,
+                        start_time,
+                        end_time,
+                        opacity,
+                        png_base64,
+                    } => {
+                        let png_bytes = tokio::task::spawn_blocking(move || {
+                            decode_overlay_png_base64(&png_base64)
+                        })
+                        .await
+                        .map_err(|e| {
+                            AppError::Export(format!(
+                                "Overlay #{} decode task failed: {}",
+                                idx + 1,
+                                e
+                            ))
+                        })?
+                        .map_err(|e| match e {
+                            AppError::Validation(msg) => {
+                                AppError::Validation(format!("Overlay #{}: {}", idx + 1, msg))
+                            }
+                            other => other,
+                        })?;
+                        resolved_overlays.push(ResolvedExportOverlay::RasterizedPng {
+                            start_time,
+                            end_time,
+                            opacity,
+                            png_bytes,
+                        });
+                    }
+                    Phase1Overlay::ImageAsset {
+                        source_path,
+                        start_time,
+                        end_time,
+                        x,
+                        y,
+                        width,
+                        height,
+                        opacity,
+                    } => {
+                        resolved_overlays.push(ResolvedExportOverlay::ImageAsset {
+                            source_path,
+                            start_time,
+                            end_time,
+                            x,
+                            y,
+                            width,
+                            height,
+                            opacity,
+                        });
+                    }
+                }
+            }
+            control.check_cancelled()?;
+
             Exporter::export_nle(
                 &resolved_clips,
                 &transitions,
@@ -4063,6 +4194,162 @@ mod tests {
         assert!(
             !saw_completed,
             "timed out export must not emit contradictory Completed event"
+        );
+
+        let ctrl = controller.lock().await;
+        assert!(!ctrl.is_exporting());
+        assert_eq!(ctrl.export_semaphore.available_permits(), 1);
+        assert!(ctrl.active_export_cancel.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_load_editor_project_recovers_from_corrupt_json() {
+        let (controller, temp_dir) = create_test_controller();
+        let video_server = create_test_video_server();
+
+        let source_path = temp_dir.path().join("game.mp4");
+        std::fs::write(&source_path, "dummy").unwrap();
+        let canonical_source = std::fs::canonicalize(&source_path)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+
+        // Save an older valid project, then a newer corrupt project for the same source video.
+        let valid_project = EditorProject {
+            id: "proj_valid".to_string(),
+            name: "Valid Reel".to_string(),
+            source_video_path: Some(canonical_source.clone()),
+            schema_version: EDITOR_PROJECT_SCHEMA_VERSION,
+            clips: Vec::new(),
+            transitions: Vec::new(),
+            audio_clips: Vec::new(),
+            overlays: Vec::new(),
+            preset_id: ExportPresetId::YouTube1080p,
+            framing_mode: FramingMode::Letterbox,
+            custom_export: None,
+            created_at: None,
+            updated_at: None,
+        };
+        save_editor_project_logic(controller.clone(), valid_project)
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        {
+            let ctrl = controller.lock().await;
+            ctrl.store
+                .save_editor_project(
+                    "proj_corrupt_latest",
+                    "Corrupt Reel",
+                    Some(&canonical_source),
+                    "{not valid json",
+                )
+                .unwrap();
+        }
+
+        // Auto-loading latest project for the source video removes the corrupt row and recovers `proj_valid`.
+        let loaded = load_editor_project_logic(
+            controller.clone(),
+            video_server.clone(),
+            None,
+            Some(canonical_source.clone()),
+        )
+        .await
+        .unwrap()
+        .expect("should fall back to older valid project");
+        assert_eq!(loaded.id, "proj_valid");
+        {
+            let ctrl = controller.lock().await;
+            assert!(ctrl
+                .store
+                .get_editor_project("proj_corrupt_latest")
+                .unwrap()
+                .is_none());
+        }
+
+        // Loading an explicit corrupt project ID removes it and returns Ok(None) cleanly.
+        {
+            let ctrl = controller.lock().await;
+            ctrl.store
+                .save_editor_project("proj_corrupt_explicit", "Broken", None, "{bad")
+                .unwrap();
+        }
+        let explicit = load_editor_project_logic(
+            controller.clone(),
+            video_server,
+            Some("proj_corrupt_explicit".to_string()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(explicit.is_none());
+        let ctrl = controller.lock().await;
+        assert!(ctrl
+            .store
+            .get_editor_project("proj_corrupt_explicit")
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn test_export_nle_video_decodes_png_off_lock_and_cleans_up_on_invalid_png() {
+        let (controller, temp_dir) = create_test_controller();
+        let video_server = create_test_video_server();
+
+        let clip_path = temp_dir.path().join("clip.mp4");
+        create_test_video(&clip_path, 1, "blue").await;
+
+        let prepared = prepare_editor_clip_logic(
+            controller.clone(),
+            video_server,
+            None,
+            Some(clip_path.to_string_lossy().to_string()),
+        )
+        .await
+        .unwrap();
+
+        let out_path = temp_dir.path().join("bad_overlay.mp4");
+        let (tx, _rx) = mpsc::channel::<ExportStatus>(16);
+        let res = export_nle_video_logic(
+            controller.clone(),
+            NleExportRequest {
+                clips: vec![crate::editor::NleClipSpec {
+                    asset_id: prepared.asset_id,
+                    trim_start: 0.0,
+                    trim_end: prepared.duration,
+                    speed: 1.0,
+                    volume: 1.0,
+                    muted: false,
+                    audio_fade_in: 0.0,
+                    audio_fade_out: 0.0,
+                    rotation: 0,
+                    flip_h: false,
+                    flip_v: false,
+                    crop: None,
+                    color: ColorAdjustments::default(),
+                }],
+                transitions: Vec::new(),
+                audio_clips: Vec::new(),
+                overlays: vec![ExportOverlaySpec::RasterizedPng {
+                    start_time: 0.0,
+                    end_time: 0.5,
+                    opacity: 1.0,
+                    png_base64: "data:image/png;base64,not-valid-base64!!!".to_string(),
+                }],
+                preset_id: ExportPresetId::YouTube1080p,
+                framing_mode: FramingMode::Letterbox,
+                custom_export: None,
+                output_path: out_path.to_string_lossy().to_string(),
+            },
+            tx,
+        )
+        .await;
+
+        let err = res.expect_err("invalid overlay base64 must fail");
+        assert!(
+            err.contains("Overlay #1:"),
+            "unexpected error message: {}",
+            err
         );
 
         let ctrl = controller.lock().await;
