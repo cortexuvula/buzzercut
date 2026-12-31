@@ -204,6 +204,34 @@ jobs:
           APPLE_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
 
+      - name: Verify macOS microphone Info.plist and entitlements
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          apps=(src-tauri/target/universal-apple-darwin/release/bundle/macos/*.app)
+          if [ "${#apps[@]}" -ne 1 ]; then
+            echo "Expected one macOS .app bundle, found ${#apps[@]}" >&2
+            exit 1
+          fi
+          app="${apps[0]}"
+          info_plist="$app/Contents/Info.plist"
+          usage_desc="$(plutil -extract NSMicrophoneUsageDescription raw -o - "$info_plist")"
+          if [ -z "$usage_desc" ]; then
+            echo "Error: NSMicrophoneUsageDescription is empty in $info_plist" >&2
+            exit 1
+          fi
+          echo "Verified NSMicrophoneUsageDescription: $usage_desc"
+          entitlements_xml="$(codesign -d --entitlements - --xml "$app")"
+          python3 -c '
+          import plistlib, sys
+          data = plistlib.loads(sys.stdin.buffer.read())
+          if data.get("com.apple.security.device.audio-input") is not True:
+              print("Error: com.apple.security.device.audio-input entitlement is missing or not true", file=sys.stderr)
+              sys.exit(1)
+          print("Verified entitlement: com.apple.security.device.audio-input = true")
+          ' <<< "$entitlements_xml"
+
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
         with:
