@@ -7,12 +7,19 @@ use tokio::task::JoinHandle;
 use tokio::time::Duration;
 
 use crate::clipper::{ClipResult, Clipper};
-use crate::controller::{Controller, RegisteredEditorAsset};
+use crate::controller::{
+    Controller, RegisteredAudioAsset, RegisteredEditorAsset, RegisteredImageAsset,
+    RegisteredThumbnailAsset,
+};
 use crate::converter::{ConversionStatus, Converter};
 use crate::editor::{
-    export_presets, validate_transition_secs, EditorDraft, ExportControl, ExportPresetId,
-    ExportPresetInfo, ExportRequest, ExportResult, ExportStatus, Exporter, FramingMode,
-    ResolvedTimelineClip, MAX_TRANSITION_SECS, MIN_CLIP_DURATION_SECS,
+    decode_overlay_png_base64, export_presets, media_cache, validate_transition_secs,
+    AudioWaveformData, BoundaryTransition, ClipThumbnailStrip, ColorAdjustments,
+    CustomExportSettings, EditorDraft, EditorProject, EditorProjectSummary, ExportControl,
+    ExportOverlaySpec, ExportPresetId, ExportPresetInfo, ExportRequest, ExportResult, ExportStatus,
+    Exporter, FramingMode, NleExportRequest, NormalizedCrop, OverlayItem, OverlayKind,
+    ResolvedAudioClip, ResolvedExportOverlay, ResolvedNleClip, ResolvedTimelineClip,
+    EDITOR_PROJECT_SCHEMA_VERSION, MAX_OVERLAYS, MAX_TRANSITION_SECS, MIN_CLIP_DURATION_SECS,
 };
 use crate::error::AppError;
 use crate::settings::Settings;
@@ -36,6 +43,8 @@ pub struct PreparedEditorClip {
     pub duration: f64,
     pub width: u32,
     pub height: u32,
+    #[serde(default)]
+    pub sample_aspect_ratio: Option<(u32, u32)>,
     pub fps: f64,
     pub has_audio: bool,
     pub missing: bool,
@@ -57,6 +66,91 @@ pub struct LoadedEditorDraft {
     pub preset_id: ExportPresetId,
     pub framing_mode: FramingMode,
     pub transition_secs: f64,
+    pub updated_at: Option<String>,
+}
+
+/// Prepared external audio asset ready for NLE preview and export (`GE4`, `GE6`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PreparedAudioAsset {
+    pub asset_id: String,
+    pub source_path: String,
+    pub file_name: String,
+    pub stream_url: String,
+    pub duration: f64,
+    pub sample_rate: Option<u32>,
+    pub channels: Option<u32>,
+    pub missing: bool,
+}
+
+/// Prepared external image/logo asset ready for NLE preview and export (`GE5`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PreparedImageAsset {
+    pub asset_id: String,
+    pub source_path: String,
+    pub file_name: String,
+    pub stream_url: String,
+    pub width: u32,
+    pub height: u32,
+    pub missing: bool,
+}
+
+/// Hydrated video clip inside a loaded v2 `EditorProject`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct LoadedEditorProjectClip {
+    pub id: String,
+    pub clip: PreparedEditorClip,
+    pub trim_start: f64,
+    pub trim_end: f64,
+    pub speed: f64,
+    pub volume: f64,
+    pub muted: bool,
+    pub audio_fade_in: f64,
+    pub audio_fade_out: f64,
+    pub rotation: i32,
+    pub flip_h: bool,
+    pub flip_v: bool,
+    pub crop: Option<NormalizedCrop>,
+    pub color: ColorAdjustments,
+}
+
+/// Hydrated external audio clip inside a loaded v2 `EditorProject`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct LoadedEditorProjectAudio {
+    pub id: String,
+    pub audio: PreparedAudioAsset,
+    pub track_index: u8,
+    pub timeline_offset: f64,
+    pub trim_start: f64,
+    pub trim_end: f64,
+    pub volume: f64,
+    pub muted: bool,
+    pub fade_in: f64,
+    pub fade_out: f64,
+    pub duck_under_video: bool,
+}
+
+/// Hydrated overlay entry inside a loaded v2 `EditorProject`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct LoadedEditorProjectOverlay {
+    pub item: OverlayItem,
+    pub image_asset: Option<PreparedImageAsset>,
+}
+
+/// Hydrated v2 project returned by `load_editor_project` (`GE7`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct LoadedEditorProject {
+    pub id: String,
+    pub name: String,
+    pub source_video_path: Option<String>,
+    pub schema_version: u32,
+    pub clips: Vec<LoadedEditorProjectClip>,
+    pub transitions: Vec<BoundaryTransition>,
+    pub audio_clips: Vec<LoadedEditorProjectAudio>,
+    pub overlays: Vec<LoadedEditorProjectOverlay>,
+    pub preset_id: ExportPresetId,
+    pub framing_mode: FramingMode,
+    pub custom_export: Option<CustomExportSettings>,
+    pub created_at: Option<String>,
     pub updated_at: Option<String>,
 }
 
@@ -962,6 +1056,7 @@ async fn prepare_editor_clip_for_generation(
         duration: probe.duration,
         width: probe.width,
         height: probe.height,
+        sample_aspect_ratio: probe.sample_aspect_ratio,
         fps: probe.fps,
         has_audio: probe.has_audio,
         missing: false,
@@ -1103,6 +1198,7 @@ pub async fn load_editor_draft_logic(
                         duration: fallback_dur,
                         width: 0,
                         height: 0,
+                        sample_aspect_ratio: None,
                         fps: 0.0,
                         has_audio: false,
                         missing: true,
@@ -1421,6 +1517,1342 @@ pub async fn release_editor_assets(
     video_server: State<'_, Arc<Mutex<VideoServer>>>,
 ) -> Result<(), String> {
     release_editor_assets_logic(state.inner().clone(), video_server.inner().clone()).await
+}
+
+// ---------------------------------------------------------------------------
+// Pro NLE Core Commands (Audio, Image, Media Cache, Projects, Export)
+// ---------------------------------------------------------------------------
+
+/// Core 3-phase logic for preparing an external audio file for NLE preview and export (`GE4`, `GE6`).
+pub async fn prepare_editor_audio_logic(
+    controller: Arc<Mutex<Controller>>,
+    video_server: Arc<Mutex<VideoServer>>,
+    external_path: String,
+) -> Result<PreparedAudioAsset, String> {
+    prepare_editor_audio_for_generation(
+        controller,
+        video_server,
+        external_path,
+        None,
+        CONVERSION_TIMEOUT,
+    )
+    .await
+    .map_err(EditorClipPrepError::into_message)
+}
+
+async fn prepare_editor_audio_for_generation(
+    controller: Arc<Mutex<Controller>>,
+    video_server: Arc<Mutex<VideoServer>>,
+    external_path: String,
+    draft_generation: Option<u64>,
+    conversion_timeout: Duration,
+) -> Result<PreparedAudioAsset, EditorClipPrepError> {
+    if external_path.trim().is_empty() {
+        return Err(EditorClipPrepError::MissingOrInvalidClip(
+            "Audio file path cannot be empty".to_string(),
+        ));
+    }
+
+    let (raw_path, clips_dir, generation) = {
+        let ctrl = controller.lock().await;
+        if draft_generation.is_some_and(|g| g != ctrl.editor_generation) {
+            return Err(EditorClipPrepError::EditorClosed(
+                "Editor closed while preparing audio".to_string(),
+            ));
+        }
+        (
+            PathBuf::from(&external_path),
+            ctrl.clips_dir.clone(),
+            ctrl.editor_generation,
+        )
+    };
+
+    let meta = tokio::fs::metadata(&raw_path).await.map_err(|e| {
+        EditorClipPrepError::MissingOrInvalidClip(format!(
+            "Audio file not accessible '{}': {}",
+            raw_path.display(),
+            e
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(EditorClipPrepError::MissingOrInvalidClip(format!(
+            "Audio path is not a regular file: {}",
+            raw_path.display()
+        )));
+    }
+
+    let source_path = tokio::fs::canonicalize(&raw_path).await.unwrap_or(raw_path);
+    let expected_cache_path = media_cache::audio_preview_cache_path(&clips_dir, &source_path).ok();
+
+    let (mut prep_task, mut prep_guard) = {
+        let mut ctrl = controller.lock().await;
+        if ctrl.editor_generation != generation {
+            return Err(EditorClipPrepError::EditorClosed(
+                "Editor closed while preparing audio".to_string(),
+            ));
+        }
+        let path_lock = expected_cache_path
+            .as_deref()
+            .map(|p| ctrl.conversion_lock_for(p));
+        let in_flight_path = expected_cache_path
+            .as_deref()
+            .map(|p| ctrl.track_in_flight_preview_path(p));
+
+        let source_for_task = source_path.clone();
+        let cache_for_task = expected_cache_path.clone();
+        let prep_task = AbortOnDrop::new(tokio::task::spawn(async move {
+            let probe = Exporter::probe_audio(&source_for_task)
+                .await
+                .map_err(classify_probe_error)?;
+            if probe.duration + 1e-9 < MIN_CLIP_DURATION_SECS {
+                return Err(EditorClipPrepError::MissingOrInvalidClip(
+                    "Audio duration must be at least 0.1s".to_string(),
+                ));
+            }
+            let preview_path = if media_cache::can_play_audio_directly(
+                &source_for_task,
+                probe.audio_codec.as_deref(),
+            ) {
+                source_for_task
+            } else {
+                let cache_path = cache_for_task.ok_or_else(|| {
+                    EditorClipPrepError::Infrastructure(
+                        "Failed to compute audio preview cache path".to_string(),
+                    )
+                })?;
+                let _path_guard = match path_lock {
+                    Some(ref lock) => Some(lock.lock().await),
+                    None => None,
+                };
+                media_cache::ensure_audio_preview(
+                    &source_for_task,
+                    probe.audio_codec.as_deref(),
+                    &cache_path,
+                )
+                .await
+                .map_err(classify_convert_error)?
+            };
+            Ok::<_, EditorClipPrepError>((probe, preview_path))
+        }));
+
+        let prep_id = ctrl.register_editor_prep_abort(prep_task.abort_handle());
+        let prep_guard =
+            EditorPrepGuard::new(Arc::clone(&controller), Some(prep_id), in_flight_path);
+        (prep_task, prep_guard)
+    };
+
+    let (probe, preview_path) =
+        match tokio::time::timeout(conversion_timeout, &mut prep_task.handle).await {
+            Ok(Ok(Ok(result))) => result,
+            Ok(Ok(Err(err))) => {
+                prep_guard.release_async().await;
+                return Err(err);
+            }
+            Ok(Err(join_err)) => {
+                prep_guard.release_async().await;
+                if join_err.is_cancelled() {
+                    return Err(EditorClipPrepError::EditorClosed(
+                        "Editor closed while preparing audio".to_string(),
+                    ));
+                }
+                return Err(EditorClipPrepError::Infrastructure(format!(
+                    "Audio preparation panicked: {:?}",
+                    join_err.into_panic()
+                )));
+            }
+            Err(_) => {
+                drop(prep_task);
+                prep_guard.release_async().await;
+                return Err(EditorClipPrepError::Infrastructure(
+                    "Audio preview conversion timed out".to_string(),
+                ));
+            }
+        };
+
+    // Phase 3: Lock Controller -> VideoServer in strict hierarchy.
+    let mut ctrl = controller.lock().await;
+    if ctrl.editor_generation != generation {
+        prep_guard.release_with_locked(&mut ctrl);
+        return Err(EditorClipPrepError::EditorClosed(
+            "Editor closed while preparing audio".to_string(),
+        ));
+    }
+    let register_res = {
+        let mut server = video_server.lock().await;
+        server.register_asset(preview_path.clone())
+    };
+    let (asset_id, stream_url) = match register_res {
+        Ok(res) => res,
+        Err(e) => {
+            prep_guard.release_with_locked(&mut ctrl);
+            return Err(EditorClipPrepError::Infrastructure(e));
+        }
+    };
+
+    let file_name = source_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| source_path.to_string_lossy().to_string());
+
+    ctrl.registered_audio_assets.insert(
+        asset_id.clone(),
+        RegisteredAudioAsset {
+            asset_id: asset_id.clone(),
+            source_path: source_path.clone(),
+            preview_path,
+            stream_url: stream_url.clone(),
+            probe: probe.clone(),
+        },
+    );
+    prep_guard.release_with_locked(&mut ctrl);
+
+    Ok(PreparedAudioAsset {
+        asset_id,
+        source_path: source_path.to_string_lossy().to_string(),
+        file_name,
+        stream_url,
+        duration: probe.duration,
+        sample_rate: probe.sample_rate,
+        channels: probe.channels,
+        missing: false,
+    })
+}
+
+#[tauri::command]
+pub async fn prepare_editor_audio(
+    state: State<'_, Arc<Mutex<Controller>>>,
+    video_server: State<'_, Arc<Mutex<VideoServer>>>,
+    external_path: String,
+) -> Result<PreparedAudioAsset, String> {
+    prepare_editor_audio_logic(
+        state.inner().clone(),
+        video_server.inner().clone(),
+        external_path,
+    )
+    .await
+}
+
+/// Core 3-phase logic for preparing an external image/logo overlay file (`GE5`).
+pub async fn prepare_editor_image_logic(
+    controller: Arc<Mutex<Controller>>,
+    video_server: Arc<Mutex<VideoServer>>,
+    external_path: String,
+) -> Result<PreparedImageAsset, String> {
+    prepare_editor_image_for_generation(controller, video_server, external_path, None)
+        .await
+        .map_err(EditorClipPrepError::into_message)
+}
+
+async fn prepare_editor_image_for_generation(
+    controller: Arc<Mutex<Controller>>,
+    video_server: Arc<Mutex<VideoServer>>,
+    external_path: String,
+    draft_generation: Option<u64>,
+) -> Result<PreparedImageAsset, EditorClipPrepError> {
+    if external_path.trim().is_empty() {
+        return Err(EditorClipPrepError::MissingOrInvalidClip(
+            "Image file path cannot be empty".to_string(),
+        ));
+    }
+
+    let (raw_path, generation) = {
+        let ctrl = controller.lock().await;
+        if draft_generation.is_some_and(|g| g != ctrl.editor_generation) {
+            return Err(EditorClipPrepError::EditorClosed(
+                "Editor closed while preparing image".to_string(),
+            ));
+        }
+        (PathBuf::from(&external_path), ctrl.editor_generation)
+    };
+
+    let meta = tokio::fs::metadata(&raw_path).await.map_err(|e| {
+        EditorClipPrepError::MissingOrInvalidClip(format!(
+            "Image file not accessible '{}': {}",
+            raw_path.display(),
+            e
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(EditorClipPrepError::MissingOrInvalidClip(format!(
+            "Image path is not a regular file: {}",
+            raw_path.display()
+        )));
+    }
+
+    let source_path = tokio::fs::canonicalize(&raw_path).await.unwrap_or(raw_path);
+    let probe = Exporter::probe_image(&source_path)
+        .await
+        .map_err(classify_probe_error)?;
+
+    // Phase 3: Lock Controller -> VideoServer in strict hierarchy.
+    let mut ctrl = controller.lock().await;
+    if ctrl.editor_generation != generation {
+        return Err(EditorClipPrepError::EditorClosed(
+            "Editor closed while preparing image".to_string(),
+        ));
+    }
+    let (asset_id, stream_url) = {
+        let mut server = video_server.lock().await;
+        server
+            .register_asset(source_path.clone())
+            .map_err(EditorClipPrepError::Infrastructure)?
+    };
+
+    let file_name = source_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| source_path.to_string_lossy().to_string());
+
+    ctrl.registered_image_assets.insert(
+        asset_id.clone(),
+        RegisteredImageAsset {
+            asset_id: asset_id.clone(),
+            source_path: source_path.clone(),
+            stream_url: stream_url.clone(),
+            probe: probe.clone(),
+        },
+    );
+
+    Ok(PreparedImageAsset {
+        asset_id,
+        source_path: source_path.to_string_lossy().to_string(),
+        file_name,
+        stream_url,
+        width: probe.width,
+        height: probe.height,
+        missing: false,
+    })
+}
+
+#[tauri::command]
+pub async fn prepare_editor_image(
+    state: State<'_, Arc<Mutex<Controller>>>,
+    video_server: State<'_, Arc<Mutex<VideoServer>>>,
+    external_path: String,
+) -> Result<PreparedImageAsset, String> {
+    prepare_editor_image_logic(
+        state.inner().clone(),
+        video_server.inner().clone(),
+        external_path,
+    )
+    .await
+}
+
+/// Core 3-phase logic for generating/caching a clip filmstrip thumbnail strip (`GE6`).
+pub async fn get_clip_thumbnails_logic(
+    controller: Arc<Mutex<Controller>>,
+    video_server: Arc<Mutex<VideoServer>>,
+    asset_id: String,
+    count: Option<u32>,
+) -> Result<ClipThumbnailStrip, String> {
+    let req_count = count
+        .unwrap_or(media_cache::DEFAULT_THUMBNAIL_COUNT)
+        .clamp(1, media_cache::MAX_THUMBNAIL_COUNT);
+
+    // Phase 1: Resolve registered video asset and register per-key lock + cleanup protection.
+    let (generation, cache_path, mut thumb_task, mut prep_guard) = {
+        let mut ctrl = controller.lock().await;
+        let asset = ctrl
+            .registered_editor_assets
+            .get(&asset_id)
+            .cloned()
+            .ok_or_else(|| format!("Video asset '{}' is not registered", asset_id))?;
+        let generation = ctrl.editor_generation;
+        let cache_path =
+            media_cache::thumbnail_cache_path(&ctrl.clips_dir, &asset.source_path, req_count)
+                .map_err(|e| e.to_string())?;
+        let path_lock = ctrl.conversion_lock_for(&cache_path);
+        let in_flight = ctrl.track_in_flight_preview_path(&cache_path);
+        let semaphore = Arc::clone(&ctrl.media_analysis_semaphore);
+
+        let cache_for_task = cache_path.clone();
+        let thumb_task = AbortOnDrop::new(tokio::task::spawn(async move {
+            let _permit = semaphore
+                .acquire_owned()
+                .await
+                .map_err(|_| "Media analysis semaphore closed".to_string())?;
+            let _key_guard = path_lock.lock().await;
+            let (display_width, display_height) =
+                crate::editor::model::resolve_target_dimensions_with_sar(
+                    ExportPresetId::DesktopOriginal,
+                    asset.probe.width,
+                    asset.probe.height,
+                    asset.probe.sample_aspect_ratio,
+                )
+                .map_err(|e| e.to_string())?;
+            media_cache::generate_thumbnail_strip(
+                &asset.source_path,
+                asset.probe.duration,
+                display_width,
+                display_height,
+                req_count,
+                &cache_for_task,
+            )
+            .await
+            .map_err(|e| e.to_string())
+        }));
+
+        let prep_id = ctrl.register_editor_prep_abort(thumb_task.abort_handle());
+        let prep_guard =
+            EditorPrepGuard::new(Arc::clone(&controller), Some(prep_id), Some(in_flight));
+        (generation, cache_path, thumb_task, prep_guard)
+    };
+
+    // Phase 2: Await FFmpeg thumbnail generation without holding Controller mutex.
+    let (actual_count, tile_width, tile_height) = match (&mut thumb_task.handle).await {
+        Ok(Ok(dims)) => dims,
+        Ok(Err(err)) => {
+            prep_guard.release_async().await;
+            return Err(err);
+        }
+        Err(join_err) => {
+            prep_guard.release_async().await;
+            if join_err.is_cancelled() {
+                return Err("Editor closed while generating thumbnails".to_string());
+            }
+            return Err(format!(
+                "Thumbnail task panicked: {:?}",
+                join_err.into_panic()
+            ));
+        }
+    };
+
+    // Phase 3: Register thumbnail strip on VideoServer and transfer cleanup protection.
+    let mut ctrl = controller.lock().await;
+    if ctrl.editor_generation != generation {
+        prep_guard.release_with_locked(&mut ctrl);
+        return Err("Editor closed while generating thumbnails".to_string());
+    }
+    let register_res = {
+        let mut server = video_server.lock().await;
+        server.register_asset(cache_path.clone())
+    };
+    let (thumb_asset_id, stream_url) = match register_res {
+        Ok(res) => res,
+        Err(e) => {
+            prep_guard.release_with_locked(&mut ctrl);
+            return Err(e);
+        }
+    };
+
+    ctrl.registered_thumbnail_assets.insert(
+        thumb_asset_id.clone(),
+        RegisteredThumbnailAsset {
+            asset_id: thumb_asset_id,
+            cache_path,
+            stream_url: stream_url.clone(),
+        },
+    );
+    prep_guard.release_with_locked(&mut ctrl);
+
+    Ok(ClipThumbnailStrip {
+        asset_id,
+        stream_url,
+        count: actual_count,
+        tile_width,
+        tile_height,
+    })
+}
+
+#[tauri::command]
+pub async fn get_clip_thumbnails(
+    state: State<'_, Arc<Mutex<Controller>>>,
+    video_server: State<'_, Arc<Mutex<VideoServer>>>,
+    asset_id: String,
+    count: Option<u32>,
+) -> Result<ClipThumbnailStrip, String> {
+    get_clip_thumbnails_logic(
+        state.inner().clone(),
+        video_server.inner().clone(),
+        asset_id,
+        count,
+    )
+    .await
+}
+
+/// Core 3-phase logic for generating/caching normalized audio waveform peaks (`GE6`).
+pub async fn get_audio_waveform_logic(
+    controller: Arc<Mutex<Controller>>,
+    asset_id: String,
+    bins: Option<u32>,
+) -> Result<AudioWaveformData, String> {
+    let req_bins = bins.unwrap_or(media_cache::DEFAULT_WAVEFORM_BINS).clamp(
+        media_cache::MIN_WAVEFORM_BINS,
+        media_cache::MAX_WAVEFORM_BINS,
+    );
+
+    let (generation, duration, mut wave_task, mut prep_guard) = {
+        let mut ctrl = controller.lock().await;
+        let (source_path, duration, has_audio) =
+            if let Some(video) = ctrl.registered_editor_assets.get(&asset_id) {
+                (
+                    video.source_path.clone(),
+                    video.probe.duration,
+                    video.probe.has_audio,
+                )
+            } else if let Some(audio) = ctrl.registered_audio_assets.get(&asset_id) {
+                (audio.source_path.clone(), audio.probe.duration, true)
+            } else {
+                return Err(format!("Media asset '{}' is not registered", asset_id));
+            };
+
+        let generation = ctrl.editor_generation;
+        let cache_path = media_cache::waveform_cache_path(&ctrl.clips_dir, &source_path, req_bins)
+            .map_err(|e| e.to_string())?;
+        let path_lock = ctrl.conversion_lock_for(&cache_path);
+        let in_flight = ctrl.track_in_flight_preview_path(&cache_path);
+        let semaphore = Arc::clone(&ctrl.media_analysis_semaphore);
+
+        let cache_for_task = cache_path.clone();
+        let wave_task = AbortOnDrop::new(tokio::task::spawn(async move {
+            let _permit = semaphore
+                .acquire_owned()
+                .await
+                .map_err(|_| "Media analysis semaphore closed".to_string())?;
+            let _key_guard = path_lock.lock().await;
+            media_cache::generate_waveform_peaks(
+                &source_path,
+                duration,
+                has_audio,
+                req_bins,
+                &cache_for_task,
+            )
+            .await
+            .map_err(|e| e.to_string())
+        }));
+
+        let prep_id = ctrl.register_editor_prep_abort(wave_task.abort_handle());
+        let prep_guard =
+            EditorPrepGuard::new(Arc::clone(&controller), Some(prep_id), Some(in_flight));
+        (generation, duration, wave_task, prep_guard)
+    };
+
+    let peaks = match (&mut wave_task.handle).await {
+        Ok(Ok(peaks)) => peaks,
+        Ok(Err(err)) => {
+            prep_guard.release_async().await;
+            return Err(err);
+        }
+        Err(join_err) => {
+            prep_guard.release_async().await;
+            if join_err.is_cancelled() {
+                return Err("Editor closed while extracting waveform".to_string());
+            }
+            return Err(format!(
+                "Waveform task panicked: {:?}",
+                join_err.into_panic()
+            ));
+        }
+    };
+
+    let mut ctrl = controller.lock().await;
+    prep_guard.release_with_locked(&mut ctrl);
+    if ctrl.editor_generation != generation {
+        return Err("Editor closed while extracting waveform".to_string());
+    }
+
+    Ok(AudioWaveformData {
+        asset_id,
+        peaks,
+        duration,
+    })
+}
+
+#[tauri::command]
+pub async fn get_audio_waveform(
+    state: State<'_, Arc<Mutex<Controller>>>,
+    asset_id: String,
+    bins: Option<u32>,
+) -> Result<AudioWaveformData, String> {
+    get_audio_waveform_logic(state.inner().clone(), asset_id, bins).await
+}
+
+fn normalize_project_source_path(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed == GLOBAL_DRAFT_KEY {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+    Some(canonical.to_string_lossy().to_string())
+}
+
+/// List saved v2 editor projects, optionally filtered by `source_video_path` (`GE7`).
+pub async fn list_editor_projects_logic(
+    controller: Arc<Mutex<Controller>>,
+    source_video_path: Option<String>,
+) -> Result<Vec<EditorProjectSummary>, String> {
+    let norm_src = normalize_project_source_path(source_video_path.as_deref());
+    let ctrl = controller.lock().await;
+    let rows = ctrl
+        .store
+        .list_editor_projects(norm_src.as_deref())
+        .map_err(|e| e.to_string())?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let clip_count = serde_json::from_str::<EditorProject>(&row.project_json)
+                .map(|p| p.clips.len())
+                .unwrap_or(0);
+            EditorProjectSummary {
+                id: row.id,
+                name: row.name,
+                source_video_path: row.source_video_path,
+                clip_count,
+                created_at: row.created_at,
+                updated_at: row.updated_at,
+            }
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub async fn list_editor_projects(
+    state: State<'_, Arc<Mutex<Controller>>>,
+    source_video_path: Option<String>,
+) -> Result<Vec<EditorProjectSummary>, String> {
+    list_editor_projects_logic(state.inner().clone(), source_video_path).await
+}
+
+/// Load a v2 editor project (by `project_id` or latest for `source_video_path`),
+/// auto-migrating any legacy v1 `editor_drafts` row if no v2 project exists yet,
+/// and hydrating video, audio, and image assets independently (`GE7`).
+pub async fn load_editor_project_logic(
+    controller: Arc<Mutex<Controller>>,
+    video_server: Arc<Mutex<VideoServer>>,
+    project_id: Option<String>,
+    source_video_path: Option<String>,
+) -> Result<Option<LoadedEditorProject>, String> {
+    let (project, generation) = {
+        let ctrl = controller.lock().await;
+        let generation = ctrl.editor_generation;
+        let norm_source =
+            normalize_project_source_path(source_video_path.as_deref()).or_else(|| {
+                ctrl.current_video
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string())
+            });
+
+        let row = if let Some(ref pid) = project_id {
+            ctrl.store
+                .get_editor_project(pid)
+                .map_err(|e| e.to_string())?
+        } else {
+            ctrl.store
+                .get_latest_editor_project_for_source(norm_source.as_deref())
+                .map_err(|e| e.to_string())?
+        };
+
+        if let Some(row) = row {
+            let mut parsed: EditorProject = serde_json::from_str(&row.project_json)
+                .map_err(|e| format!("Corrupt editor project '{}': {}", row.id, e))?;
+            parsed.id = row.id;
+            parsed.name = row.name;
+            parsed.source_video_path = row.source_video_path;
+            parsed.created_at = Some(row.created_at);
+            parsed.updated_at = Some(row.updated_at);
+            (Some(parsed), generation)
+        } else if project_id.is_none() {
+            // Auto-migrate legacy v1 `editor_drafts` row on load (`GE7`).
+            let draft_key =
+                normalize_draft_key(source_video_path.as_deref(), ctrl.current_video.as_deref());
+            if let Some((draft_json, updated_at)) = ctrl
+                .store
+                .get_editor_draft(&draft_key)
+                .map_err(|e| e.to_string())?
+            {
+                match serde_json::from_str::<EditorDraft>(&draft_json) {
+                    Ok(mut v1_draft) => {
+                        v1_draft.updated_at = Some(updated_at);
+                        let project_name = norm_source
+                            .as_deref()
+                            .and_then(|s| std::path::Path::new(s).file_stem())
+                            .and_then(|s| s.to_str())
+                            .map(|s| format!("{s} Highlights"))
+                            .unwrap_or_else(|| "Highlight Project".to_string());
+                        let migrated_id = format!(
+                            "migrated_{}",
+                            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+                        );
+                        let mut migrated = EditorProject::from_v1_draft(
+                            migrated_id.clone(),
+                            project_name.clone(),
+                            &v1_draft,
+                        );
+                        migrated.source_video_path = norm_source.clone();
+                        let json = serde_json::to_string(&migrated)
+                            .map_err(|e| format!("Failed to serialize migrated project: {}", e))?;
+                        let (created_at, saved_at) = ctrl
+                            .store
+                            .save_editor_project(
+                                &migrated.id,
+                                &migrated.name,
+                                migrated.source_video_path.as_deref(),
+                                &json,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        migrated.created_at = Some(created_at);
+                        migrated.updated_at = Some(saved_at);
+                        (Some(migrated), generation)
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[commands] Skipping corrupt v1 draft during migration for '{}': {}",
+                            draft_key, e
+                        );
+                        (None, generation)
+                    }
+                }
+            } else {
+                (None, generation)
+            }
+        } else {
+            (None, generation)
+        }
+    };
+
+    let Some(project) = project else {
+        return Ok(None);
+    };
+
+    // Hydrate video clips independently (`GE7`).
+    let mut loaded_clips = Vec::with_capacity(project.clips.len());
+    for (idx, item) in project.clips.into_iter().enumerate() {
+        let prepared = prepare_editor_clip_for_generation(
+            controller.clone(),
+            video_server.clone(),
+            item.clip_id,
+            item.clip_id.is_none().then(|| item.source_path.clone()),
+            Some(generation),
+            CONVERSION_TIMEOUT,
+        )
+        .await;
+        if controller.lock().await.editor_generation != generation {
+            return Err("Editor closed while loading project".to_string());
+        }
+
+        match prepared {
+            Ok(clip) => {
+                let raw_end = if item.trim_end.is_finite() {
+                    item.trim_end
+                } else {
+                    clip.duration
+                };
+                let raw_start = if item.trim_start.is_finite() {
+                    item.trim_start
+                } else {
+                    0.0
+                };
+                let trim_end = raw_end.clamp(0.1_f64.min(clip.duration), clip.duration);
+                let trim_start = raw_start.clamp(0.0, (trim_end - 0.1).max(0.0));
+                loaded_clips.push(LoadedEditorProjectClip {
+                    id: item.id,
+                    clip,
+                    trim_start,
+                    trim_end,
+                    speed: item.speed,
+                    volume: item.volume,
+                    muted: item.muted,
+                    audio_fade_in: item.audio_fade_in,
+                    audio_fade_out: item.audio_fade_out,
+                    rotation: item.rotation,
+                    flip_h: item.flip_h,
+                    flip_v: item.flip_v,
+                    crop: item.crop,
+                    color: item.color,
+                });
+            }
+            Err(EditorClipPrepError::MissingOrInvalidClip(_)) => {
+                let file_name = std::path::Path::new(&item.source_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| item.source_path.clone());
+                let safe_start = if item.trim_start.is_finite() {
+                    item.trim_start.max(0.0)
+                } else {
+                    0.0
+                };
+                let safe_end = if item.trim_end.is_finite() {
+                    item.trim_end.max(safe_start)
+                } else {
+                    safe_start
+                };
+                loaded_clips.push(LoadedEditorProjectClip {
+                    id: item.id,
+                    clip: PreparedEditorClip {
+                        asset_id: format!("missing_clip_{idx}"),
+                        clip_id: item.clip_id,
+                        source_path: item.source_path,
+                        file_name,
+                        stream_url: String::new(),
+                        duration: (safe_end - safe_start).max(0.0),
+                        width: 0,
+                        height: 0,
+                        sample_aspect_ratio: None,
+                        fps: 0.0,
+                        has_audio: false,
+                        missing: true,
+                    },
+                    trim_start: safe_start,
+                    trim_end: safe_end,
+                    speed: item.speed,
+                    volume: item.volume,
+                    muted: item.muted,
+                    audio_fade_in: item.audio_fade_in,
+                    audio_fade_out: item.audio_fade_out,
+                    rotation: item.rotation,
+                    flip_h: item.flip_h,
+                    flip_v: item.flip_v,
+                    crop: item.crop,
+                    color: item.color,
+                });
+            }
+            Err(EditorClipPrepError::EditorClosed(_)) => {
+                return Err("Editor closed while loading project".to_string());
+            }
+            Err(EditorClipPrepError::Infrastructure(msg)) => {
+                return Err(msg);
+            }
+        }
+    }
+
+    // Hydrate external audio clips independently (`GE7`).
+    let mut loaded_audio = Vec::with_capacity(project.audio_clips.len());
+    for (idx, item) in project.audio_clips.into_iter().enumerate() {
+        let prepared = prepare_editor_audio_for_generation(
+            controller.clone(),
+            video_server.clone(),
+            item.source_path.clone(),
+            Some(generation),
+            CONVERSION_TIMEOUT,
+        )
+        .await;
+        if controller.lock().await.editor_generation != generation {
+            return Err("Editor closed while loading project".to_string());
+        }
+
+        match prepared {
+            Ok(audio) => {
+                let raw_end = if item.trim_end.is_finite() {
+                    item.trim_end
+                } else {
+                    audio.duration
+                };
+                let raw_start = if item.trim_start.is_finite() {
+                    item.trim_start
+                } else {
+                    0.0
+                };
+                let trim_end = raw_end.clamp(0.1_f64.min(audio.duration), audio.duration);
+                let trim_start = raw_start.clamp(0.0, (trim_end - 0.1).max(0.0));
+                loaded_audio.push(LoadedEditorProjectAudio {
+                    id: item.id,
+                    audio,
+                    track_index: item.track_index,
+                    timeline_offset: item.timeline_offset.max(0.0),
+                    trim_start,
+                    trim_end,
+                    volume: item.volume,
+                    muted: item.muted,
+                    fade_in: item.fade_in,
+                    fade_out: item.fade_out,
+                    duck_under_video: item.duck_under_video,
+                });
+            }
+            Err(EditorClipPrepError::MissingOrInvalidClip(_)) => {
+                let file_name = std::path::Path::new(&item.source_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| item.source_path.clone());
+                let safe_start = if item.trim_start.is_finite() {
+                    item.trim_start.max(0.0)
+                } else {
+                    0.0
+                };
+                let safe_end = if item.trim_end.is_finite() {
+                    item.trim_end.max(safe_start)
+                } else {
+                    safe_start
+                };
+                loaded_audio.push(LoadedEditorProjectAudio {
+                    id: item.id,
+                    audio: PreparedAudioAsset {
+                        asset_id: format!("missing_audio_{idx}"),
+                        source_path: item.source_path,
+                        file_name,
+                        stream_url: String::new(),
+                        duration: (safe_end - safe_start).max(0.0),
+                        sample_rate: None,
+                        channels: None,
+                        missing: true,
+                    },
+                    track_index: item.track_index,
+                    timeline_offset: item.timeline_offset.max(0.0),
+                    trim_start: safe_start,
+                    trim_end: safe_end,
+                    volume: item.volume,
+                    muted: item.muted,
+                    fade_in: item.fade_in,
+                    fade_out: item.fade_out,
+                    duck_under_video: item.duck_under_video,
+                });
+            }
+            Err(EditorClipPrepError::EditorClosed(_)) => {
+                return Err("Editor closed while loading project".to_string());
+            }
+            Err(EditorClipPrepError::Infrastructure(msg)) => {
+                return Err(msg);
+            }
+        }
+    }
+
+    // Hydrate image overlays independently (`GE7`).
+    let mut loaded_overlays = Vec::with_capacity(project.overlays.len());
+    for (idx, item) in project.overlays.into_iter().enumerate() {
+        let image_asset = if item.kind == OverlayKind::Image {
+            if let Some(ref img_path) = item.image_path {
+                let prepared = prepare_editor_image_for_generation(
+                    controller.clone(),
+                    video_server.clone(),
+                    img_path.clone(),
+                    Some(generation),
+                )
+                .await;
+                if controller.lock().await.editor_generation != generation {
+                    return Err("Editor closed while loading project".to_string());
+                }
+                match prepared {
+                    Ok(asset) => Some(asset),
+                    Err(EditorClipPrepError::MissingOrInvalidClip(_)) => {
+                        let file_name = std::path::Path::new(img_path)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| img_path.clone());
+                        Some(PreparedImageAsset {
+                            asset_id: format!("missing_image_{idx}"),
+                            source_path: img_path.clone(),
+                            file_name,
+                            stream_url: String::new(),
+                            width: 0,
+                            height: 0,
+                            missing: true,
+                        })
+                    }
+                    Err(EditorClipPrepError::EditorClosed(_)) => {
+                        return Err("Editor closed while loading project".to_string());
+                    }
+                    Err(EditorClipPrepError::Infrastructure(msg)) => {
+                        return Err(msg);
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        loaded_overlays.push(LoadedEditorProjectOverlay { item, image_asset });
+    }
+
+    Ok(Some(LoadedEditorProject {
+        id: project.id,
+        name: project.name,
+        source_video_path: project.source_video_path,
+        schema_version: EDITOR_PROJECT_SCHEMA_VERSION,
+        clips: loaded_clips,
+        transitions: project.transitions,
+        audio_clips: loaded_audio,
+        overlays: loaded_overlays,
+        preset_id: project.preset_id,
+        framing_mode: project.framing_mode,
+        custom_export: project.custom_export,
+        created_at: project.created_at,
+        updated_at: project.updated_at,
+    }))
+}
+
+#[tauri::command]
+pub async fn load_editor_project(
+    state: State<'_, Arc<Mutex<Controller>>>,
+    video_server: State<'_, Arc<Mutex<VideoServer>>>,
+    project_id: Option<String>,
+    source_video_path: Option<String>,
+) -> Result<Option<LoadedEditorProject>, String> {
+    load_editor_project_logic(
+        state.inner().clone(),
+        video_server.inner().clone(),
+        project_id,
+        source_video_path,
+    )
+    .await
+}
+
+/// Persist a v2 editor project in SQLite (`GE7`).
+pub async fn save_editor_project_logic(
+    controller: Arc<Mutex<Controller>>,
+    mut project: EditorProject,
+) -> Result<EditorProjectSummary, String> {
+    if project.id.trim().is_empty() {
+        return Err("Project ID cannot be empty".to_string());
+    }
+    if project.name.trim().is_empty() {
+        return Err("Project name cannot be empty".to_string());
+    }
+    project.schema_version = EDITOR_PROJECT_SCHEMA_VERSION;
+    project.source_video_path = normalize_project_source_path(project.source_video_path.as_deref());
+
+    let clip_count = project.clips.len();
+    let json = serde_json::to_string(&project)
+        .map_err(|e| format!("Failed to serialize editor project: {}", e))?;
+
+    let ctrl = controller.lock().await;
+    let (created_at, updated_at) = ctrl
+        .store
+        .save_editor_project(
+            &project.id,
+            project.name.trim(),
+            project.source_video_path.as_deref(),
+            &json,
+        )
+        .map_err(|e| e.to_string())?;
+
+    Ok(EditorProjectSummary {
+        id: project.id,
+        name: project.name.trim().to_string(),
+        source_video_path: project.source_video_path,
+        clip_count,
+        created_at,
+        updated_at,
+    })
+}
+
+#[tauri::command]
+pub async fn save_editor_project(
+    state: State<'_, Arc<Mutex<Controller>>>,
+    project: EditorProject,
+) -> Result<EditorProjectSummary, String> {
+    save_editor_project_logic(state.inner().clone(), project).await
+}
+
+/// Delete a v2 editor project from SQLite (`GE7`).
+pub async fn delete_editor_project_logic(
+    controller: Arc<Mutex<Controller>>,
+    project_id: String,
+) -> Result<(), String> {
+    if project_id.trim().is_empty() {
+        return Err("Project ID cannot be empty".to_string());
+    }
+    let ctrl = controller.lock().await;
+    ctrl.store
+        .delete_editor_project(&project_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn delete_editor_project(
+    state: State<'_, Arc<Mutex<Controller>>>,
+    project_id: String,
+) -> Result<(), String> {
+    delete_editor_project_logic(state.inner().clone(), project_id).await
+}
+
+/// Core 3-phase logic for exporting a Pro NLE Core timeline via FFmpeg (`GE1`–`GE5`, `GE9`).
+pub async fn export_nle_video_logic(
+    controller: Arc<Mutex<Controller>>,
+    request: NleExportRequest,
+    progress_tx: mpsc::Sender<ExportStatus>,
+) -> Result<ExportResult, String> {
+    export_nle_video_logic_with_timeouts(
+        controller,
+        request,
+        progress_tx,
+        EXPORT_TIMEOUT,
+        EXPORT_CANCEL_GRACE,
+    )
+    .await
+}
+
+async fn export_nle_video_logic_with_timeouts(
+    controller: Arc<Mutex<Controller>>,
+    request: NleExportRequest,
+    progress_tx: mpsc::Sender<ExportStatus>,
+    export_timeout: Duration,
+    cancel_grace: Duration,
+) -> Result<ExportResult, String> {
+    if request.clips.is_empty() {
+        return Err("Cannot export an empty timeline — add at least one clip".to_string());
+    }
+    if request.output_path.trim().is_empty() {
+        return Err("Export output path cannot be empty".to_string());
+    }
+    if request.overlays.len() > MAX_OVERLAYS {
+        return Err(format!(
+            "Too many overlays ({}); maximum supported is {}",
+            request.overlays.len(),
+            MAX_OVERLAYS
+        ));
+    }
+
+    let output_path = PathBuf::from(&request.output_path);
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+
+    // Phase 1: Acquire export semaphore and resolve all video, audio, and overlay assets.
+    let (_permit, resolved_clips, resolved_audio, resolved_overlays, active_source_video) = {
+        let mut ctrl = controller.lock().await;
+        let permit = Arc::clone(&ctrl.export_semaphore)
+            .try_acquire_owned()
+            .map_err(|_| "Export already in progress".to_string())?;
+
+        let mut resolved_clips = Vec::with_capacity(request.clips.len());
+        for (idx, spec) in request.clips.iter().enumerate() {
+            if spec.asset_id.starts_with("missing_") {
+                return Err(format!(
+                    "Timeline clip #{} is missing from disk — remove missing clips before exporting",
+                    idx + 1
+                ));
+            }
+            let asset = ctrl
+                .registered_editor_assets
+                .get(&spec.asset_id)
+                .ok_or_else(|| {
+                    format!(
+                        "Timeline clip #{} is not a registered editor asset (reload editor and try again)",
+                        idx + 1
+                    )
+                })?;
+            resolved_clips.push(ResolvedNleClip {
+                source_path: asset.source_path.clone(),
+                trim_start: spec.trim_start,
+                trim_end: spec.trim_end,
+                probe: asset.probe.clone(),
+                speed: spec.speed,
+                volume: spec.volume,
+                muted: spec.muted,
+                audio_fade_in: spec.audio_fade_in,
+                audio_fade_out: spec.audio_fade_out,
+                rotation: spec.rotation,
+                flip_h: spec.flip_h,
+                flip_v: spec.flip_v,
+                crop: spec.crop,
+                color: spec.color,
+            });
+        }
+
+        let mut resolved_audio = Vec::with_capacity(request.audio_clips.len());
+        for (idx, spec) in request.audio_clips.iter().enumerate() {
+            if spec.asset_id.starts_with("missing_") {
+                return Err(format!(
+                    "Audio clip #{} is missing from disk — remove missing audio clips before exporting",
+                    idx + 1
+                ));
+            }
+            let asset = ctrl
+                .registered_audio_assets
+                .get(&spec.asset_id)
+                .ok_or_else(|| {
+                    format!(
+                        "Audio clip #{} is not a registered editor audio asset (reload editor and try again)",
+                        idx + 1
+                    )
+                })?;
+            resolved_audio.push(ResolvedAudioClip {
+                source_path: asset.source_path.clone(),
+                track_index: spec.track_index,
+                timeline_offset: spec.timeline_offset,
+                trim_start: spec.trim_start,
+                trim_end: spec.trim_end,
+                volume: spec.volume,
+                muted: spec.muted,
+                fade_in: spec.fade_in,
+                fade_out: spec.fade_out,
+                duck_under_video: spec.duck_under_video,
+                probe: asset.probe.clone(),
+            });
+        }
+
+        let mut resolved_overlays = Vec::with_capacity(request.overlays.len());
+        for (idx, spec) in request.overlays.iter().enumerate() {
+            match spec {
+                ExportOverlaySpec::RasterizedPng {
+                    start_time,
+                    end_time,
+                    opacity,
+                    png_base64,
+                } => {
+                    let png_bytes = decode_overlay_png_base64(png_base64)
+                        .map_err(|e| format!("Overlay #{}: {}", idx + 1, e))?;
+                    resolved_overlays.push(ResolvedExportOverlay::RasterizedPng {
+                        start_time: *start_time,
+                        end_time: *end_time,
+                        opacity: *opacity,
+                        png_bytes,
+                    });
+                }
+                ExportOverlaySpec::ImageAsset {
+                    asset_id,
+                    start_time,
+                    end_time,
+                    x,
+                    y,
+                    width,
+                    height,
+                    opacity,
+                } => {
+                    if asset_id.starts_with("missing_") {
+                        return Err(format!(
+                            "Overlay #{} image is missing from disk — remove missing overlays before exporting",
+                            idx + 1
+                        ));
+                    }
+                    let asset = ctrl
+                        .registered_image_assets
+                        .get(asset_id)
+                        .ok_or_else(|| {
+                            format!(
+                                "Overlay #{} is not a registered editor image asset (reload editor and try again)",
+                                idx + 1
+                            )
+                        })?;
+                    resolved_overlays.push(ResolvedExportOverlay::ImageAsset {
+                        source_path: asset.source_path.clone(),
+                        start_time: *start_time,
+                        end_time: *end_time,
+                        x: *x,
+                        y: *y,
+                        width: *width,
+                        height: *height,
+                        opacity: *opacity,
+                    });
+                }
+            }
+        }
+
+        let active_source = ctrl.current_video.clone();
+        ctrl.active_export_cancel = Some(cancel_tx.clone());
+        (
+            permit,
+            resolved_clips,
+            resolved_audio,
+            resolved_overlays,
+            active_source,
+        )
+    }; // Controller lock dropped; `_permit` held through Phase 2 & 3
+
+    // Phase 2: Spawn NLE export without holding Controller mutex.
+    let status_tx = progress_tx.clone();
+    let mut export_task = AbortOnDrop::new(tokio::task::spawn({
+        let output_path = output_path.clone();
+        let transitions = request.transitions;
+        let preset_id = request.preset_id;
+        let framing_mode = request.framing_mode;
+        let custom_export = request.custom_export;
+        async move {
+            let mut control = ExportControl {
+                progress: progress_tx,
+                cancel: cancel_rx,
+            };
+            Exporter::export_nle(
+                &resolved_clips,
+                &transitions,
+                &resolved_audio,
+                &resolved_overlays,
+                preset_id,
+                framing_mode,
+                custom_export.as_ref(),
+                &output_path,
+                active_source_video.as_deref(),
+                &mut control,
+            )
+            .await
+        }
+    }));
+
+    let result = match tokio::time::timeout(export_timeout, &mut export_task.handle).await {
+        Ok(Ok(Err(AppError::ExportCancelled))) => {
+            let _ = status_tx.send(ExportStatus::Cancelled).await;
+            Err(AppError::ExportCancelled.to_string())
+        }
+        Ok(Ok(result)) => result.map_err(|e| e.to_string()),
+        Ok(Err(join_err)) => {
+            if join_err.is_cancelled() {
+                let _ = status_tx.send(ExportStatus::Cancelled).await;
+                Err("Export cancelled".to_string())
+            } else {
+                let msg = format!("Export task panicked: {:?}", join_err.into_panic());
+                let _ = status_tx.send(ExportStatus::Failed(msg.clone())).await;
+                Err(msg)
+            }
+        }
+        Err(_) => {
+            let _ = cancel_tx.send(true);
+            match tokio::time::timeout(cancel_grace, &mut export_task.handle).await {
+                Ok(Ok(Ok(res))) => Ok(res),
+                grace_outcome => {
+                    if grace_outcome.is_err() {
+                        drop(export_task);
+                    }
+                    let msg = "Export timed out after 4 hours".to_string();
+                    let _ = status_tx.send(ExportStatus::Failed(msg.clone())).await;
+                    Err(msg)
+                }
+            }
+        }
+    };
+    drop(status_tx);
+
+    // Phase 3: Clear cancellation state before releasing permit.
+    {
+        let mut ctrl = controller.lock().await;
+        ctrl.active_export_cancel = None;
+    }
+
+    result
+}
+
+#[tauri::command]
+pub async fn export_nle_video(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<Mutex<Controller>>>,
+    request: NleExportRequest,
+) -> Result<ExportResult, String> {
+    let (progress_tx, mut progress_rx) = mpsc::channel::<ExportStatus>(100);
+
+    let app_clone = app.clone();
+    let forwarder = tokio::spawn(async move {
+        while let Some(status) = progress_rx.recv().await {
+            match status {
+                ExportStatus::Started { total_duration } => {
+                    let _ = app_clone.emit("export-started", total_duration);
+                }
+                ExportStatus::Progress(percent) => {
+                    let _ = app_clone.emit("export-progress", percent);
+                }
+                ExportStatus::Completed(result) => {
+                    let _ = app_clone.emit("export-completed", result);
+                }
+                ExportStatus::Failed(error) => {
+                    let _ = app_clone.emit("export-failed", error);
+                }
+                ExportStatus::Cancelled => {
+                    let _ = app_clone.emit("export-cancelled", ());
+                }
+            }
+        }
+    });
+
+    let result = export_nle_video_logic(state.inner().clone(), request, progress_tx).await;
+
+    if let Err(e) = forwarder.await {
+        eprintln!("[commands] NLE export event forwarder task panicked: {}", e);
+    }
+
+    result
 }
 
 #[cfg(test)]

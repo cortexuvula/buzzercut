@@ -1,22 +1,18 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-  import { confirm, save } from '@tauri-apps/plugin-dialog';
+  import { confirm, open as openFileDialog, save } from '@tauri-apps/plugin-dialog';
   import { api } from '$lib/api';
+  import { EditorStore } from '$lib/stores/editorStore.svelte';
+  import { buildExportOverlaySpecs } from '$lib/editor/overlayRenderer';
+  import { MIN_CLIP_DURATION, resolveReelTime } from '$lib/editor/timelineMath';
   import EditorPreview from './EditorPreview.svelte';
-  import ClipTimeline from './ClipTimeline.svelte';
+  import TimelineWorkspace from './TimelineWorkspace.svelte';
+  import InspectorPanel from './InspectorPanel.svelte';
   import ExportPanel from './ExportPanel.svelte';
   import AddClipsModal from './AddClipsModal.svelte';
-  import type {
-    Clip,
-    EditorDraft,
-    ExportPresetId,
-    ExportPresetInfo,
-    ExportResult,
-    FramingMode,
-    PreparedEditorClip,
-    TimelineItem,
-  } from '$lib/types';
+  import ProjectManagerModal from './ProjectManagerModal.svelte';
+  import type { Clip, ExportResult } from '$lib/types';
 
   interface Props {
     sourceVideoPath: string;
@@ -36,24 +32,15 @@
     onToast,
   }: Props = $props();
 
-  let uidCounter = 0;
-  function nextUid(): string {
-    uidCounter += 1;
-    return `item_${uidCounter}_${Date.now()}`;
-  }
-
-  let presets = $state<ExportPresetInfo[]>([]);
-  let presetId = $state<ExportPresetId>('youtube_1080p');
-  let framingMode = $state<FramingMode>('letterbox');
-  let transitionSecs = $state(0);
-
-  let items = $state<TimelineItem[]>([]);
-  let selectedIndex = $state(0);
-  let activeClipTime = $state(0);
+  const store = new EditorStore();
 
   let isInitializing = $state(true);
+  let initializationError = $state<string | null>(null);
   let addClipsOpen = $state(false);
+  let projectsOpen = $state(false);
   let addClipsOpener: HTMLButtonElement | null = null;
+  let rightTab = $state<'inspector' | 'export'>('inspector');
+
   let exportProgress = $state(0);
   let exportError = $state<string | null>(null);
   let lastExportResult = $state<ExportResult | null>(null);
@@ -61,12 +48,6 @@
   let isLeaving = $state(false);
   let exportTask: Promise<void> | null = null;
   let assetsReleased = false;
-
-  let draftLoaded = false;
-  let draftSaveTimer: ReturnType<typeof setTimeout> | null = null;
-  let pendingDraft: EditorDraft | null = null;
-  let latestDraft: EditorDraft | null = null;
-  let draftWrite = Promise.resolve();
 
   function stripVerbatimPrefix(path: string): string {
     if (path.startsWith('\\\\?\\UNC\\') || path.startsWith('\\\\?\\unc\\')) {
@@ -78,82 +59,21 @@
     return path;
   }
 
-  const activePreset = $derived(
-    presets.find((p) => p.id === presetId) ?? null
-  );
-
-  const hasMissingClips = $derived(items.some((item) => item.clip.missing));
-
   const existingPaths = $derived(
-    new Set(items.map((item) => stripVerbatimPrefix(item.clip.source_path)))
+    new Set(store.clips.map((item) => stripVerbatimPrefix(item.clip.source_path)))
   );
 
   const existingClipIds = $derived(
     new Set(
-      items
+      store.clips
         .map((item) => item.clip.clip_id)
         .filter((id): id is number => id !== null)
     )
   );
 
-  // Mirror backend `GE2` clamped transition math for accurate UI duration preview
-  const estimatedTotalDuration = $derived.by(() => {
-    const playable = items
-      .filter((i) => !i.clip.missing)
-      .map((i) => Math.max(0, i.trim_end - i.trim_start));
-    if (playable.length === 0) return 0;
-    let sum = playable.reduce((a, b) => a + b, 0);
-    if (playable.length > 1 && transitionSecs >= 0.1) {
-      for (let i = 0; i < playable.length - 1; i++) {
-        const eff = Math.min(transitionSecs, playable[i] * 0.4, playable[i + 1] * 0.4);
-        if (eff >= 0.1) {
-          sum -= eff;
-        }
-      }
-    }
-    return Math.max(0, sum);
-  });
-
-  function scheduleDraftSave() {
-    if (!draftLoaded) return;
-    pendingDraft = {
-      source_video_path: sourceVideoPath || '__global__',
-      items: items.map((item) => ({
-        clip_id: item.clip.clip_id,
-        source_path: item.clip.source_path,
-        trim_start: item.trim_start,
-        trim_end: item.trim_end,
-      })),
-      preset_id: presetId,
-      framing_mode: framingMode,
-      transition_secs: transitionSecs,
-    };
-    latestDraft = pendingDraft;
-    if (draftSaveTimer) clearTimeout(draftSaveTimer);
-    draftSaveTimer = setTimeout(() => {
-      flushDraft().catch((err) => {
-        console.error('Failed to auto-save editor draft:', err);
-      });
-    }, 350);
-  }
-
-  function flushDraft(): Promise<void> {
-    if (draftSaveTimer) clearTimeout(draftSaveTimer);
-    draftSaveTimer = null;
-    const draft = pendingDraft;
-    if (draft) {
-      pendingDraft = null;
-      draftWrite = draftWrite.catch(() => {}).then(async () => {
-        try {
-          await api.saveEditorDraft(draft);
-        } catch (err) {
-          if (latestDraft === draft) pendingDraft = draft;
-          throw err;
-        }
-      });
-    }
-    return draftWrite;
-  }
+  const modalOrBusy = $derived(
+    addClipsOpen || projectsOpen || isExporting || isChoosingOutput || isLeaving
+  );
 
   onMount(() => {
     let mounted = true;
@@ -177,78 +97,36 @@
     };
 
     registerListener<number>('export-started', () => {
-      if (!mounted || !isExporting) return;
       exportProgress = 0;
       exportError = null;
     });
 
     registerListener<number>('export-progress', (pct) => {
-      if (!mounted || !isExporting) return;
       if (Number.isFinite(pct)) {
         exportProgress = Math.max(0, Math.min(100, pct));
       }
     });
 
     registerListener<ExportResult>('export-completed', () => {
-      if (!mounted || !isExporting) return;
       exportProgress = 100;
     });
 
-    registerListener<string>('export-failed', () => {
-      if (!mounted || !isExporting) return;
-    });
+    registerListener<string>('export-failed', () => {});
 
     registerListener<void>('export-cancelled', () => {
-      if (!mounted || !isExporting) return;
       exportProgress = 0;
     });
 
     (async () => {
       try {
-        const loadedPresets = await api.getExportPresets();
-        if (!mounted || isLeaving) return;
-        presets = loadedPresets;
-
-        const savedDraft = await api.loadEditorDraft(sourceVideoPath || null);
-        if (!mounted || isLeaving) return;
-
-        if (savedDraft) {
-          presetId = savedDraft.preset_id;
-          framingMode = savedDraft.framing_mode;
-          transitionSecs = savedDraft.transition_secs;
-          items = savedDraft.items.map((entry) => ({
-            uid: nextUid(),
-            clip: entry.clip,
-            trim_start: entry.trim_start,
-            trim_end: entry.trim_end,
-          }));
-        } else if (currentVideoClips.length > 0) {
-          // Pre-populate chronologically (oldest clip first -> newest clip last)
-          const chronological = [...currentVideoClips].reverse();
-          const preparedItems: TimelineItem[] = [];
-          for (const clip of chronological) {
-            try {
-              const prepared = await api.prepareEditorClip(clip.id, null);
-              if (!mounted || isLeaving) return;
-              preparedItems.push({
-                uid: nextUid(),
-                clip: prepared,
-                trim_start: 0,
-                trim_end: prepared.duration,
-              });
-            } catch (e) {
-              if (!mounted || isLeaving) return;
-              console.warn('Skipping unavailable clip during editor init:', clip.clip_path, e);
-            }
-          }
-          items = preparedItems;
-        }
-
-        selectedIndex = items.length > 0 ? 0 : -1;
-        draftLoaded = true;
+        await store.initialize(sourceVideoPath, currentVideoClips, () => !mounted || isLeaving);
       } catch (e) {
         if (mounted && !isLeaving) {
-          onToast('Failed to initialize editor: ' + (e instanceof Error ? e.message : String(e)), 'error');
+          initializationError = e instanceof Error ? e.message : String(e);
+          onToast(
+            'Failed to initialize editor: ' + initializationError,
+            'error'
+          );
         }
       } finally {
         if (mounted) {
@@ -257,11 +135,99 @@
       }
     })();
 
+    // Guarded NLE keyboard shortcuts (`GE8`): strictly disabled in inputs, modals, or active exports
+    const handleKeydown = (e: KeyboardEvent) => {
+      if (modalOrBusy) return;
+      const target = e.target;
+      if (
+        target instanceof HTMLElement &&
+        (target instanceof HTMLInputElement ||
+          target instanceof HTMLTextAreaElement ||
+          target instanceof HTMLSelectElement ||
+          target.isContentEditable ||
+          target.closest('[contenteditable="true"], [contenteditable=""]'))
+      ) {
+        return;
+      }
+
+      const mod = e.metaKey || e.ctrlKey;
+      if (mod && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) {
+          store.redo();
+        } else {
+          store.undo();
+        }
+        return;
+      }
+
+      if (mod || e.altKey) return;
+      const key = e.key.toLowerCase();
+
+      if (e.key === ' ') {
+        e.preventDefault();
+        if (store.isPlaying) {
+          store.isPlaying = false;
+          store.shuttleRate = 1;
+        } else if (store.clips.length > 0) {
+          if (store.reelTime >= store.totalDuration - 0.02) store.reelTime = 0;
+          store.shuttleRate = 1;
+          store.isPlaying = true;
+        }
+      } else if (key === 'j') {
+        e.preventDefault();
+        if (store.clips.length > 0) {
+          store.shuttleRate = store.isPlaying && store.shuttleRate < 0 ? Math.max(-4, store.shuttleRate * 2) : -1;
+          store.isPlaying = true;
+        }
+      } else if (key === 'k') {
+        e.preventDefault();
+        store.isPlaying = false;
+        store.shuttleRate = 1;
+      } else if (key === 'l') {
+        e.preventDefault();
+        if (store.clips.length > 0) {
+          store.shuttleRate = store.isPlaying && store.shuttleRate > 0 ? Math.min(4, store.shuttleRate * 2) : 1;
+          store.isPlaying = true;
+        }
+      } else if (key === 's') {
+        e.preventDefault();
+        if (store.canSplitAtPlayhead) {
+          store.splitAtPlayhead();
+        }
+      } else if (key === 'i' || key === 'o') {
+        const clip = store.selectedClip;
+        if (!clip || clip.clip.missing) return;
+        const resolved = resolveReelTime(store.layout, store.reelTime);
+        if (resolved.primarySegment?.uid !== clip.uid) return;
+        e.preventDefault();
+        if (key === 'i') {
+          const nextIn = Math.max(0, Math.min(clip.trim_end - MIN_CLIP_DURATION, resolved.primaryClipTime));
+          store.updateClip(clip.uid, { trim_start: Math.round(nextIn * 100) / 100 });
+        } else {
+          const nextOut = Math.min(clip.clip.duration, Math.max(clip.trim_start + MIN_CLIP_DURATION, resolved.primaryClipTime));
+          store.updateClip(clip.uid, { trim_end: Math.round(nextOut * 100) / 100 });
+        }
+      } else if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (store.selection) {
+          e.preventDefault();
+          store.deleteSelection();
+        }
+      } else if (e.key === '+' || e.key === '=') {
+        e.preventDefault();
+        store.zoom = Math.min(4, Math.round((store.zoom + 0.25) * 100) / 100);
+      } else if (e.key === '-') {
+        e.preventDefault();
+        store.zoom = Math.max(0.25, Math.round((store.zoom - 0.25) * 100) / 100);
+      }
+    };
+
+    window.addEventListener('keydown', handleKeydown);
+
     return () => {
       mounted = false;
-      if (draftSaveTimer || pendingDraft) {
-        flushDraft().catch((err) => console.error('Failed to auto-save editor draft:', err));
-      }
+      window.removeEventListener('keydown', handleKeydown);
+      store.flushSave().catch((err) => console.error('Failed to auto-save project on exit:', err));
       if (!assetsReleased && !isExporting) {
         api.releaseEditorAssets().catch((err) => {
           console.error('Failed to release editor preview assets:', err);
@@ -273,85 +239,60 @@
     };
   });
 
-  function handleSelectPreset(preset: ExportPresetInfo) {
-    presetId = preset.id;
-    framingMode = preset.default_framing;
-    scheduleDraftSave();
-  }
-
-  function handleSelectFraming(mode: FramingMode) {
-    framingMode = mode;
-    scheduleDraftSave();
-  }
-
-  function handleSelectTransition(secs: number) {
-    transitionSecs = secs;
-    scheduleDraftSave();
-  }
-
-  function handleAddClip(clip: PreparedEditorClip) {
-    items = [
-      ...items,
-      {
-        uid: nextUid(),
-        clip,
-        trim_start: 0,
-        trim_end: clip.duration,
-      },
-    ];
-    if (selectedIndex < 0) {
-      selectedIndex = 0;
+  async function handleAddAudio(trackIndex: 0 | 1) {
+    if (modalOrBusy) return;
+    isChoosingOutput = true;
+    try {
+      const selected = await openFileDialog({
+        multiple: false,
+        filters: [
+          { name: 'Audio', extensions: ['mp3', 'wav', 'm4a', 'aac', 'flac', 'ogg', 'opus'] },
+        ],
+      });
+      if (typeof selected !== 'string') return;
+      const prepared = await api.prepareEditorAudio(selected);
+      store.addAudioClip(prepared, trackIndex);
+      rightTab = 'inspector';
+      onToast(`Added audio "${prepared.file_name}" to A${trackIndex + 1}`, 'success');
+    } catch (e) {
+      onToast(`Failed to import audio: ${e instanceof Error ? e.message : String(e)}`, 'error');
+    } finally {
+      isChoosingOutput = false;
     }
-    scheduleDraftSave();
   }
 
-  function handleMoveClip(fromIndex: number, toIndex: number) {
-    if (toIndex < 0 || toIndex >= items.length || fromIndex === toIndex) return;
-    const next = [...items];
-    const [moved] = next.splice(fromIndex, 1);
-    next.splice(toIndex, 0, moved);
-    items = next;
-    if (selectedIndex === fromIndex) {
-      selectedIndex = toIndex;
-    } else if (fromIndex < selectedIndex && toIndex >= selectedIndex) {
-      selectedIndex -= 1;
-    } else if (fromIndex > selectedIndex && toIndex <= selectedIndex) {
-      selectedIndex += 1;
+  async function handleAddImageOverlay() {
+    if (modalOrBusy) return;
+    isChoosingOutput = true;
+    try {
+      const selected = await openFileDialog({
+        multiple: false,
+        filters: [{ name: 'Image', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif'] }],
+      });
+      if (typeof selected !== 'string') return;
+      const prepared = await api.prepareEditorImage(selected);
+      store.addOverlay('image', prepared);
+      rightTab = 'inspector';
+      onToast(`Added logo overlay "${prepared.file_name}"`, 'success');
+    } catch (e) {
+      onToast(`Failed to import image: ${e instanceof Error ? e.message : String(e)}`, 'error');
+    } finally {
+      isChoosingOutput = false;
     }
-    scheduleDraftSave();
   }
 
-  function handleRemoveClip(uid: string) {
-    const idx = items.findIndex((i) => i.uid === uid);
-    if (idx === -1) return;
-    items = items.filter((i) => i.uid !== uid);
-    if (items.length === 0) {
-      selectedIndex = -1;
-    } else if (selectedIndex >= items.length) {
-      selectedIndex = items.length - 1;
-    } else if (idx < selectedIndex) {
-      selectedIndex -= 1;
-    }
-    scheduleDraftSave();
-  }
-
-  function handleUpdateTrim(uid: string, trimStart: number, trimEnd: number) {
-    items = items.map((item) =>
-      item.uid === uid ? { ...item, trim_start: trimStart, trim_end: trimEnd } : item
+  function computeDefaultSavePath(ext: 'mp4' | 'webm'): string {
+    const suffix = store.activePreset?.filename_suffix ?? 'highlights';
+    const rawBase = stripVerbatimPrefix(
+      sourceVideoPath || store.clips[0]?.clip.source_path || 'highlights.mp4'
     );
-    scheduleDraftSave();
-  }
-
-  function computeDefaultSavePath(): string {
-    const suffix = activePreset?.filename_suffix ?? 'highlights';
-    const rawBase = stripVerbatimPrefix(sourceVideoPath || items[0]?.clip.source_path || 'highlights.mp4');
     const fileName = rawBase.split(/[\\/]/).pop() ?? 'highlights.mp4';
     const stem = fileName.replace(/\.[^.]+$/, '') || 'highlights';
-    const suggestedFile = `${stem}_highlights_${suffix}.mp4`;
+    const suggestedFile = `${stem}_highlights_${suffix}.${ext}`;
 
     let baseDir = stripVerbatimPrefix(outputDir?.trim() || '');
     if (!baseDir) {
-      const refPath = stripVerbatimPrefix(sourceVideoPath || items[0]?.clip.source_path || '');
+      const refPath = stripVerbatimPrefix(sourceVideoPath || store.clips[0]?.clip.source_path || '');
       const lastSep = Math.max(refPath.lastIndexOf('/'), refPath.lastIndexOf('\\'));
       if (lastSep > 0) {
         baseDir = refPath.slice(0, lastSep);
@@ -370,37 +311,76 @@
   }
 
   function handleStartExport() {
-    if (exportTask || isLeaving || items.length === 0 || hasMissingClips) return;
-    exportTask = runExport().finally(() => { exportTask = null; });
+    if (exportTask || isLeaving || store.clips.length === 0 || store.hasMissingAssets) return;
+    exportTask = runExport().finally(() => {
+      exportTask = null;
+    });
   }
 
   async function runExport() {
     exportError = null;
     lastExportResult = null;
+    store.isPlaying = false;
+
+    const ext: 'mp4' | 'webm' =
+      store.customExportEnabled && store.customExport.container === 'webm' ? 'webm' : 'mp4';
 
     isChoosingOutput = true;
     try {
       const targetPath = await save({
         title: 'Export Highlight Video',
-        defaultPath: computeDefaultSavePath(),
-        filters: [{ name: 'MP4 Video', extensions: ['mp4'] }],
+        defaultPath: computeDefaultSavePath(ext),
+        filters: [
+          ext === 'webm'
+            ? { name: 'WebM Video', extensions: ['webm'] }
+            : { name: 'MP4 Video', extensions: ['mp4'] },
+        ],
       });
-      if (!targetPath || items.length === 0 || hasMissingClips) return;
+      if (!targetPath || store.clips.length === 0 || store.hasMissingAssets) return;
 
       isChoosingOutput = false;
       isExporting = true;
       exportProgress = 0;
-      const result = await api.exportVideo({
-        clips: items.map((item) => ({
+
+      const dims = store.getEstimatedExportDimensions();
+      const overlaySpecs = await buildExportOverlaySpecs(store.overlays, dims.width, dims.height);
+
+      const result = await api.exportNleVideo({
+        clips: store.clips.map((item) => ({
           asset_id: item.clip.asset_id,
           trim_start: item.trim_start,
           trim_end: item.trim_end,
+          speed: item.speed,
+          volume: item.volume,
+          muted: item.muted,
+          audio_fade_in: item.audio_fade_in,
+          audio_fade_out: item.audio_fade_out,
+          rotation: item.rotation,
+          flip_h: item.flip_h,
+          flip_v: item.flip_v,
+          crop: item.crop,
+          color: item.color,
         })),
-        preset_id: presetId,
-        framing_mode: framingMode,
-        transition_secs: transitionSecs,
+        transitions: store.transitions,
+        audio_clips: store.audioClips.map((a) => ({
+          asset_id: a.audio.asset_id,
+          track_index: a.track_index,
+          timeline_offset: a.timeline_offset,
+          trim_start: a.trim_start,
+          trim_end: a.trim_end,
+          volume: a.volume,
+          muted: a.muted,
+          fade_in: a.fade_in,
+          fade_out: a.fade_out,
+          duck_under_video: a.duck_under_video,
+        })),
+        overlays: overlaySpecs,
+        preset_id: store.presetId,
+        framing_mode: store.framingMode,
+        custom_export: store.customExportEnabled ? store.customExport : null,
         output_path: targetPath,
       });
+
       exportProgress = 100;
       lastExportResult = result;
       onToast('Highlight video exported successfully!', 'success');
@@ -431,6 +411,7 @@
     if (isLeaving || isChoosingOutput) return;
     isLeaving = true;
     try {
+      store.isPlaying = false;
       if (isExporting) {
         const proceed = await confirm(
           'An export is currently in progress. Cancel the export and return to Clipping?',
@@ -440,7 +421,7 @@
         await api.cancelExport();
         await exportTask;
       }
-      await flushDraft();
+      await store.flushSave();
       await api.releaseEditorAssets();
       assetsReleased = true;
       onBack();
@@ -453,71 +434,113 @@
 </script>
 
 <div class="editor-shell">
-  <header class="editor-header" inert={addClipsOpen}>
-    <button type="button" class="back-btn" onclick={handleBackClick} disabled={isLeaving || isChoosingOutput}>
-      ← Back to Clipping
+  <header class="editor-header" inert={addClipsOpen || projectsOpen}>
+    <button
+      type="button"
+      class="back-btn"
+      onclick={handleBackClick}
+      disabled={isLeaving || isChoosingOutput}
+    >
+      ← Clipping
     </button>
+
     <div class="header-title-group">
-      <h1>Highlight Editor</h1>
+      <h1>Video Editor</h1>
+      <button
+        type="button"
+        class="project-btn"
+        onclick={() => { projectsOpen = true; }}
+        disabled={isInitializing || Boolean(initializationError) || isExporting || isChoosingOutput || isLeaving}
+        title="Switch, rename, duplicate, or create projects"
+      >
+        {store.projectName} ▾
+      </button>
       {#if sourceVideoPath}
         <span class="source-label">{sourceVideoPath.split(/[\\/]/).pop()}</span>
       {/if}
     </div>
+
     <div class="header-spacer"></div>
+
+    <div class="sidebar-toggle" role="tablist" aria-label="Right panel mode">
+      <button
+        type="button"
+        role="tab"
+        aria-selected={rightTab === 'inspector'}
+        class="mode-tab"
+        class:active={rightTab === 'inspector'}
+        onclick={() => { rightTab = 'inspector'; }}
+      >
+        Inspector
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={rightTab === 'export'}
+        class="mode-tab"
+        class:active={rightTab === 'export'}
+        onclick={() => { rightTab = 'export'; }}
+      >
+        Export{isExporting ? ` (${exportProgress.toFixed(0)}%)` : ''}
+      </button>
+    </div>
   </header>
 
   {#if isInitializing}
     <div class="loading-state" role="status">
-      Preparing clips for editor...
+      Preparing project and media assets...
+    </div>
+  {:else if initializationError}
+    <div class="loading-state" role="alert">
+      Could not open the editor: {initializationError}. Return to Clipping and reopen the editor to retry.
     </div>
   {:else}
-    <div class="editor-body" inert={addClipsOpen || isLeaving || isChoosingOutput}>
+    <div class="editor-body" inert={addClipsOpen || projectsOpen || isLeaving || isChoosingOutput}>
       <div class="workspace-col">
         <div class="preview-slot">
-          <EditorPreview
-            {items}
-            {selectedIndex}
-            onSelectIndex={(idx) => { selectedIndex = idx; }}
-            preset={activePreset}
-            {framingMode}
-            {transitionSecs}
-            onPlayheadChange={(t) => { activeClipTime = t; }}
-          />
+          <EditorPreview {store} />
         </div>
-        <ClipTimeline
-          {items}
-          {selectedIndex}
-          {activeClipTime}
+        <TimelineWorkspace
+          {store}
           disabled={isExporting || isChoosingOutput || isLeaving}
-          onSelect={(idx) => { selectedIndex = idx; }}
-          onMove={handleMoveClip}
-          onRemove={handleRemoveClip}
-          onUpdateTrim={handleUpdateTrim}
           onOpenAddClips={(opener) => {
             addClipsOpener = opener;
             addClipsOpen = true;
           }}
+          onAddAudio={handleAddAudio}
+          onAddImageOverlay={handleAddImageOverlay}
         />
       </div>
 
-      <ExportPanel
-        {presets}
-        {presetId}
-        {framingMode}
-        {transitionSecs}
-        totalDuration={estimatedTotalDuration}
-        {hasMissingClips}
-        clipCount={items.length}
-        {isExporting}
-        {exportProgress}
-        {lastExportResult}
-        {exportError}
-        onSelectPreset={handleSelectPreset}
-        onSelectFraming={handleSelectFraming}
-        onSelectTransition={handleSelectTransition}
-        onStartExport={handleStartExport}
-        onCancelExport={handleCancelExport}
-      />
+      <div class="side-col">
+        {#if rightTab === 'inspector'}
+          <InspectorPanel
+            {store}
+            disabled={isExporting || isChoosingOutput || isLeaving}
+          />
+        {:else}
+          <ExportPanel
+            presets={store.presets}
+            presetId={store.presetId}
+            framingMode={store.framingMode}
+            customExportEnabled={store.customExportEnabled}
+            customExport={store.customExport}
+            totalDuration={store.totalDuration}
+            hasMissingClips={store.hasMissingAssets}
+            clipCount={store.clips.length}
+            {isExporting}
+            {exportProgress}
+            {lastExportResult}
+            {exportError}
+            onSelectPreset={(p) => store.selectPreset(p)}
+            onSelectFraming={(m) => store.selectFraming(m)}
+            onToggleCustomExport={(en) => store.setCustomExportEnabled(en)}
+            onUpdateCustomExport={(patch) => store.updateCustomExport(patch)}
+            onStartExport={handleStartExport}
+            onCancelExport={handleCancelExport}
+          />
+        {/if}
+      </div>
     </div>
   {/if}
 
@@ -525,12 +548,22 @@
     bind:open={addClipsOpen}
     {existingPaths}
     {existingClipIds}
-    onAddClip={handleAddClip}
+    onAddClip={(clip) => {
+      store.addClip(clip);
+      rightTab = 'inspector';
+    }}
     onClose={async () => {
       addClipsOpen = false;
       await tick();
       if (!addClipsOpen) addClipsOpener?.focus();
     }}
+  />
+
+  <ProjectManagerModal
+    bind:open={projectsOpen}
+    {store}
+    onClose={() => { projectsOpen = false; }}
+    {onToast}
   />
 </div>
 
@@ -540,7 +573,7 @@
     grid-row: 1 / -1;
     display: flex;
     flex-direction: column;
-    gap: 0.75rem;
+    gap: 0.55rem;
     min-height: 0;
     height: 100%;
     overflow: hidden;
@@ -549,48 +582,50 @@
   .editor-header {
     display: flex;
     align-items: center;
-    gap: 1rem;
-    padding: 0.45rem 0.75rem;
+    gap: 0.75rem;
+    padding: 0.4rem 0.65rem;
     background: var(--bg-secondary);
     border: 1px solid var(--border);
     border-radius: 8px;
     flex-shrink: 0;
   }
 
-  .back-btn {
-    padding: 0.4rem 0.85rem;
-    min-height: 2.2rem;
+  .back-btn,
+  .project-btn {
+    padding: 0.34rem 0.72rem;
+    min-height: 2rem;
     background: var(--bg-tertiary);
     color: var(--text-primary);
     border: 1px solid var(--border-control);
     border-radius: 6px;
-    font-size: 0.88rem;
+    font-size: 0.82rem;
     font-weight: 700;
     cursor: pointer;
     flex-shrink: 0;
   }
 
-  .back-btn:hover {
+  .back-btn:hover:not(:disabled),
+  .project-btn:hover:not(:disabled) {
     background: var(--bg-hover);
     border-color: var(--accent-text);
   }
 
   .header-title-group {
     display: flex;
-    align-items: baseline;
-    gap: 0.65rem;
+    align-items: center;
+    gap: 0.55rem;
     min-width: 0;
   }
 
   .header-title-group h1 {
     margin: 0;
-    font-size: 1.1rem;
+    font-size: 1rem;
     color: var(--accent-text);
     white-space: nowrap;
   }
 
   .source-label {
-    font-size: 0.82rem;
+    font-size: 0.76rem;
     color: var(--text-secondary);
     overflow: hidden;
     text-overflow: ellipsis;
@@ -601,28 +636,54 @@
     flex: 1;
   }
 
+  .sidebar-toggle {
+    display: flex;
+    gap: 0.25rem;
+    background: var(--bg-primary);
+    padding: 0.18rem;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+  }
+
+  .mode-tab {
+    padding: 0.28rem 0.7rem;
+    min-height: 1.75rem;
+    font-size: 0.78rem;
+    font-weight: 700;
+    background: transparent;
+    color: var(--text-secondary);
+    border: none;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+
+  .mode-tab.active {
+    background: var(--accent);
+    color: var(--accent-ink);
+  }
+
   .loading-state {
     flex: 1;
     display: flex;
     align-items: center;
     justify-content: center;
     color: var(--text-secondary);
-    font-size: 0.95rem;
+    font-size: 0.92rem;
   }
 
   .editor-body {
     flex: 1;
     min-height: 0;
     display: grid;
-    grid-template-columns: minmax(0, 1.65fr) minmax(17rem, 1fr);
-    gap: 0.75rem;
+    grid-template-columns: minmax(0, 1.85fr) minmax(17.5rem, 21rem);
+    gap: 0.6rem;
     overflow: hidden;
   }
 
   .workspace-col {
     display: flex;
     flex-direction: column;
-    gap: 0.75rem;
+    gap: 0.55rem;
     min-width: 0;
     min-height: 0;
     overflow: hidden;
@@ -634,7 +695,20 @@
     overflow: hidden;
   }
 
-  @media (max-width: 56rem) {
+  .side-col {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .side-col > :global(*) {
+    flex: 1;
+    min-height: 0;
+  }
+
+  @media (max-width: 58rem) {
     .editor-body {
       grid-template-columns: minmax(0, 1fr);
       overflow-y: auto;

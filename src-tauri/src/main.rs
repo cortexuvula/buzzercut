@@ -41,6 +41,12 @@ async fn run() {
 
     let video_server = Arc::new(Mutex::new(video_server::VideoServer::new()));
 
+    let mut context = tauri::generate_context!();
+    configure_profile_webviews(
+        context.config_mut(),
+        std::env::var_os("BUZZERCUT_PROFILE_DIR").is_some(),
+    );
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
@@ -75,12 +81,47 @@ async fn run() {
             commands::get_export_presets,
             commands::get_all_clips,
             commands::prepare_editor_clip,
+            commands::prepare_editor_audio,
+            commands::prepare_editor_image,
+            commands::get_clip_thumbnails,
+            commands::get_audio_waveform,
             commands::load_editor_draft,
             commands::save_editor_draft,
+            commands::list_editor_projects,
+            commands::load_editor_project,
+            commands::save_editor_project,
+            commands::delete_editor_project,
             commands::export_video,
+            commands::export_nle_video,
             commands::cancel_export,
             commands::release_editor_assets,
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running tauri application");
+}
+
+/// Keep browser storage out of the user's normal WebKit/WebView profile during
+/// an explicitly isolated native session. Settings/history/cache still persist
+/// in BUZZERCUT_PROFILE_DIR through the controller.
+fn configure_profile_webviews(config: &mut tauri::Config, isolated: bool) {
+    if isolated {
+        for window in &mut config.app.windows {
+            window.incognito = true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn isolated_profile_uses_nonpersistent_webviews_only_when_requested() {
+        let mut config = tauri::Config::default();
+        config.app.windows.push(Default::default());
+        configure_profile_webviews(&mut config, false);
+        assert!(!config.app.windows[0].incognito);
+        configure_profile_webviews(&mut config, true);
+        assert!(config.app.windows.iter().all(|window| window.incognito));
+    }
 }

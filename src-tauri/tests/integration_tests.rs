@@ -2,8 +2,12 @@ use buzzercut::{
     cleanup, commands,
     controller::Controller,
     editor::{
-        EditorDraft, EditorDraftItem, ExportPresetId, ExportRequest, ExportStatus, Exporter,
-        FramingMode, TimelineClipSpec,
+        AudioTrackClipSpec, BoundaryTransition, ColorAdjustments, CustomExportSettings,
+        EditorDraft, EditorDraftItem, EditorProject, EditorProjectAudioItem, EditorProjectClipItem,
+        ExportContainer, ExportOverlaySpec, ExportPresetId, ExportRequest, ExportStatus,
+        ExportVideoCodec, Exporter, FramingMode, NleClipSpec, NleExportRequest, NormalizedCrop,
+        OverlayItem, OverlayKind, TimelineClipSpec, TransitionKind, EDITOR_CACHE_SUBDIR,
+        EDITOR_PROJECT_SCHEMA_VERSION,
     },
     settings::{Settings, Theme},
     video_server::VideoServer,
@@ -1719,5 +1723,2172 @@ async fn test_editor_probe_mkv_prefers_stream_tags_duration_over_format_duration
         (probed.duration - 1.0).abs() < 0.15,
         "expected ~1.0s video stream tags.DURATION instead of ~3.0s format.duration, got {}s",
         probed.duration
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Pro NLE Core Integration Tests (GE1–GE7, GE9)
+// ---------------------------------------------------------------------------
+
+fn encode_base64_test(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+async fn create_solid_video_fixture(
+    path: &Path,
+    width: u32,
+    height: u32,
+    fps: u32,
+    duration_secs: f64,
+    color: &str,
+    audio_freq: Option<u32>,
+) {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        &format!("color=c={color}:s={width}x{height}:r={fps}:d={duration_secs}"),
+    ]);
+    if let Some(freq) = audio_freq {
+        cmd.args([
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("sine=f={freq}:r=48000:d={duration_secs}"),
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+        ]);
+    }
+    cmd.args([
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-preset",
+        "ultrafast",
+        "-y",
+    ])
+    .arg(path);
+    let out = cmd.output().await.unwrap();
+    assert!(
+        out.status.success(),
+        "Failed to create video fixture {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+async fn create_audio_tone_fixture(path: &Path, freq: u32, duration_secs: f64) {
+    let out = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("sine=f={freq}:r=48000:d={duration_secs}"),
+            "-c:a",
+            "pcm_s16le",
+            "-y",
+        ])
+        .arg(path)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "Failed to create audio fixture {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+async fn create_solid_png_fixture(path: &Path, width: u32, height: u32, color: &str) {
+    let out = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c={color}:s={width}x{height}:d=0.1"),
+            "-frames:v",
+            "1",
+            "-y",
+        ])
+        .arg(path)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "Failed to create PNG fixture {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+async fn sample_rgb_at(video_path: &Path, time_secs: f64) -> (u8, u8, u8) {
+    let out = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-ss",
+            &format!("{time_secs:.3}"),
+            "-i",
+            video_path.to_str().unwrap(),
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=1:1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success() && out.stdout.len() >= 3,
+        "Failed to sample RGB at {time_secs}s from {}: {}",
+        video_path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.stdout[0], out.stdout[1], out.stdout[2])
+}
+
+async fn sample_audio_rms(video_path: &Path, start_secs: f64, dur_secs: f64) -> f64 {
+    sample_audio_band_rms(video_path, start_secs, dur_secs, None).await
+}
+
+async fn sample_audio_band_rms(
+    video_path: &Path,
+    start_secs: f64,
+    dur_secs: f64,
+    audio_filter: Option<&str>,
+) -> f64 {
+    let mut args = vec![
+        "-v".to_string(),
+        "error".to_string(),
+        "-ss".to_string(),
+        format!("{start_secs:.3}"),
+        "-t".to_string(),
+        format!("{dur_secs:.3}"),
+        "-i".to_string(),
+        video_path.to_str().unwrap().to_string(),
+        "-vn".to_string(),
+        "-ac".to_string(),
+        "1".to_string(),
+        "-ar".to_string(),
+        if audio_filter.is_some() {
+            "48000".to_string()
+        } else {
+            "8000".to_string()
+        },
+    ];
+    if let Some(af) = audio_filter {
+        args.push("-af".to_string());
+        args.push(af.to_string());
+    }
+    args.extend(["-f".to_string(), "f32le".to_string(), "pipe:1".to_string()]);
+    let out = Command::new("ffmpeg").args(&args).output().await.unwrap();
+    assert!(
+        out.status.success(),
+        "Failed to sample audio RMS from {}: {}",
+        video_path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut sum_sq = 0.0_f64;
+    let mut count = 0usize;
+    for &chunk in out.stdout.as_chunks::<4>().0 {
+        let s = f32::from_le_bytes(chunk) as f64;
+        if s.is_finite() {
+            sum_sq += s * s;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        0.0
+    } else {
+        (sum_sq / count as f64).sqrt()
+    }
+}
+
+fn default_nle_clip_spec(asset_id: String, trim_start: f64, trim_end: f64) -> NleClipSpec {
+    NleClipSpec {
+        asset_id,
+        trim_start,
+        trim_end,
+        speed: 1.0,
+        volume: 1.0,
+        muted: false,
+        audio_fade_in: 0.0,
+        audio_fade_out: 0.0,
+        rotation: 0,
+        flip_h: false,
+        flip_v: false,
+        crop: None,
+        color: ColorAdjustments::default(),
+    }
+}
+
+#[tokio::test]
+async fn test_nle_ge1_preserves_source_audio_delay_through_trim_and_speed() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+    let source = temp_dir.path().join("source.mp4");
+    let delayed = temp_dir.path().join("delayed.mp4");
+    create_solid_video_fixture(&source, 160, 90, 30, 1.5, "blue", Some(440)).await;
+    let remux = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(&source)
+        .args(["-itsoffset", "0.6", "-i"])
+        .arg(&source)
+        .args(["-map", "0:v", "-map", "1:a", "-c", "copy", "-t", "1.5"])
+        .arg(&delayed)
+        .output()
+        .await
+        .unwrap();
+    assert!(remux.status.success(), "{:?}", remux.stderr);
+    let prepared = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server,
+        None,
+        Some(delayed.to_string_lossy().into_owned()),
+    )
+    .await
+    .unwrap();
+
+    for (index, start, end, speed, audible_at) in [
+        (0, 0.0, 1.5, 1.0, Some(0.85)),
+        (1, 0.2, 1.4, 2.0, Some(0.35)),
+        (2, 0.0, 0.4, 1.0, None),
+    ] {
+        let mut clip = default_nle_clip_spec(prepared.asset_id.clone(), start, end);
+        clip.speed = speed;
+        let output = temp_dir.path().join(format!("delay_{index}.mp4"));
+        let (tx, _rx) = export_channel();
+        commands::export_nle_video_logic(
+            ctrl.clone(),
+            NleExportRequest {
+                clips: vec![clip],
+                transitions: vec![],
+                audio_clips: vec![],
+                overlays: vec![],
+                preset_id: ExportPresetId::DesktopOriginal,
+                framing_mode: FramingMode::Letterbox,
+                custom_export: Some(CustomExportSettings {
+                    width: Some(160),
+                    height: Some(90),
+                    ..CustomExportSettings::default()
+                }),
+                output_path: output.to_string_lossy().into_owned(),
+            },
+            tx,
+        )
+        .await
+        .unwrap();
+        let probe = Exporter::probe_media(&output).await.unwrap();
+        assert!(probe.has_audio);
+        assert!((probe.duration - (end - start) / speed).abs() < 0.04);
+        let before = sample_audio_rms(&output, 0.03, 0.1).await;
+        assert!(
+            before < 0.001,
+            "case {index}: source delay erased, early RMS={before}"
+        );
+        if let Some(time) = audible_at {
+            let during = sample_audio_rms(&output, time, 0.1).await;
+            assert!(
+                during > 0.03,
+                "case {index}: delayed tone missing, RMS={during}"
+            );
+        } else {
+            assert!(sample_audio_rms(&output, 0.2, 0.1).await < 0.001);
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_nle_ge9_lossless_crf_zero_exports_h264() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+    let source = temp_dir.path().join("source.mp4");
+    create_solid_video_fixture(&source, 160, 90, 30, 0.5, "red", None).await;
+    let prepared = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server,
+        None,
+        Some(source.to_string_lossy().into_owned()),
+    )
+    .await
+    .unwrap();
+    let output = temp_dir.path().join("lossless.mp4");
+    let (tx, _rx) = export_channel();
+    commands::export_nle_video_logic(
+        ctrl,
+        NleExportRequest {
+            clips: vec![default_nle_clip_spec(
+                prepared.asset_id,
+                0.0,
+                prepared.duration,
+            )],
+            transitions: vec![],
+            audio_clips: vec![],
+            overlays: vec![],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            custom_export: Some(CustomExportSettings {
+                crf: Some(0),
+                ..CustomExportSettings::default()
+            }),
+            output_path: output.to_string_lossy().into_owned(),
+        },
+        tx,
+    )
+    .await
+    .unwrap();
+    let probe = Exporter::probe_media(&output).await.unwrap();
+    assert_eq!(probe.video_codec.as_deref(), Some("h264"));
+    let (r, g, b) = sample_rgb_at(&output, 0.2).await;
+    assert!(r > 200 && g < 30 && b < 30, "RGB={r},{g},{b}");
+}
+
+#[tokio::test]
+async fn test_nle_ge1_speed_audio_fades_and_per_boundary_xfade() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+
+    let c1_path = temp_dir.path().join("c1.mp4");
+    let c2_path = temp_dir.path().join("c2.mp4");
+    let c3_path = temp_dir.path().join("c3.mp4");
+    create_solid_video_fixture(&c1_path, 320, 180, 30, 1.0, "red", Some(440)).await;
+    create_solid_video_fixture(&c2_path, 320, 180, 30, 2.5, "green", Some(660)).await;
+    create_solid_video_fixture(&c3_path, 320, 180, 30, 2.0, "blue", Some(880)).await;
+
+    let p1 = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(c1_path.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+    let p2 = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(c2_path.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+    let p3 = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(c3_path.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+
+    // Clip 1: 0.5s at 0.25x -> 2.0s (muted)
+    let mut s1 = default_nle_clip_spec(p1.asset_id, 0.0, 0.5);
+    s1.speed = 0.25;
+    s1.muted = true;
+
+    // Clip 2: 2.5s at 2.5x -> 1.0s (boosted 1.5x, fade in/out 0.25s)
+    let mut s2 = default_nle_clip_spec(p2.asset_id, 0.0, 2.5);
+    s2.speed = 2.5;
+    s2.volume = 1.5;
+    s2.audio_fade_in = 0.25;
+    s2.audio_fade_out = 0.25;
+
+    // Clip 3: 2.0s at 1.0x -> 2.0s (normal volume 0.5)
+    let mut s3 = default_nle_clip_spec(p3.asset_id, 0.0, 2.0);
+    s3.volume = 0.5;
+
+    let out_path = temp_dir.path().join("ge1_out.mp4");
+    let (tx, _rx) = export_channel();
+    let res = commands::export_nle_video_logic(
+        ctrl,
+        NleExportRequest {
+            clips: vec![s1, s2, s3],
+            transitions: vec![
+                BoundaryTransition {
+                    kind: TransitionKind::Fade,
+                    duration: 0.3,
+                },
+                BoundaryTransition {
+                    kind: TransitionKind::WipeLeft,
+                    duration: 0.3,
+                },
+            ],
+            audio_clips: vec![],
+            overlays: vec![],
+            preset_id: ExportPresetId::YouTube1080p,
+            framing_mode: FramingMode::Letterbox,
+            custom_export: Some(CustomExportSettings {
+                width: Some(320),
+                height: Some(180),
+                fps: Some(30.0),
+                ..CustomExportSettings::default()
+            }),
+            output_path: out_path.to_string_lossy().to_string(),
+        },
+        tx,
+    )
+    .await
+    .unwrap();
+
+    assert!(!res.used_stream_copy);
+    let probed = Exporter::probe_media(&out_path).await.unwrap();
+    assert!(probed.has_audio);
+    // Expected: 2.0 + 1.0 + 2.0 - 0.3 - 0.3 = 4.4s
+    assert!(
+        (probed.duration - 4.4).abs() < 0.2,
+        "expected ~4.4s post-speed xfade duration, got {}s",
+        probed.duration
+    );
+
+    // Muted Clip 1 interior should be silent, Clip 2 interior loud (> Clip 3 at 0.5 vol)
+    let rms_muted = sample_audio_rms(&out_path, 0.2, 1.2).await;
+    let rms_boosted = sample_audio_rms(&out_path, 2.05, 0.3).await;
+    let rms_half = sample_audio_rms(&out_path, 3.2, 0.8).await;
+    assert!(
+        rms_muted < 0.01,
+        "muted clip 1 should be silent, got rms={rms_muted}"
+    );
+    assert!(
+        rms_boosted > 0.1 && rms_boosted > rms_half * 2.0,
+        "boosted clip 2 (rms={rms_boosted}) should exceed 0.5-vol clip 3 (rms={rms_half})"
+    );
+    assert!(
+        rms_half > 0.03,
+        "clip 3 should be audible, got rms={rms_half}"
+    );
+}
+
+#[tokio::test]
+async fn test_nle_ge5_gif_logo_with_literal_filename() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+    let source = temp_dir.path().join("source.mp4");
+    create_solid_video_fixture(&source, 160, 90, 30, 1.5, "blue", None).await;
+    let prepared = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(source.to_string_lossy().into_owned()),
+    )
+    .await
+    .unwrap();
+    let image = temp_dir.path().join("logo%03d.gif");
+    let image_result = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=lime:s=160x90:d=0.1",
+            "-frames:v",
+            "1",
+        ])
+        .arg(&image)
+        .output()
+        .await
+        .unwrap();
+    assert!(image_result.status.success(), "{:?}", image_result.stderr);
+    let image_asset = commands::prepare_editor_image_logic(
+        ctrl.clone(),
+        server,
+        image.to_string_lossy().into_owned(),
+    )
+    .await
+    .unwrap();
+    let output = temp_dir.path().join("gif_overlay.mp4");
+    let (tx, _rx) = export_channel();
+    commands::export_nle_video_logic(
+        ctrl,
+        NleExportRequest {
+            clips: vec![default_nle_clip_spec(
+                prepared.asset_id,
+                0.0,
+                prepared.duration,
+            )],
+            transitions: vec![],
+            audio_clips: vec![],
+            overlays: vec![ExportOverlaySpec::ImageAsset {
+                asset_id: image_asset.asset_id,
+                start_time: 0.3,
+                end_time: 1.0,
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+                opacity: 1.0,
+            }],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            custom_export: None,
+            output_path: output.to_string_lossy().into_owned(),
+        },
+        tx,
+    )
+    .await
+    .unwrap();
+    for (time, green) in [(0.1, false), (0.6, true), (1.2, false)] {
+        let (r, g, b) = sample_rgb_at(&output, time).await;
+        assert!(
+            if green {
+                g > 200 && b < 30
+            } else {
+                b > 200 && g < 30
+            },
+            "t={time}: RGB={r},{g},{b}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_nle_cancel_preserves_destination_and_cleans_staged_overlays() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+    let source = temp_dir.path().join("source.mp4");
+    create_solid_video_fixture(&source, 640, 360, 30, 8.0, "blue", Some(440)).await;
+    let prepared = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server,
+        None,
+        Some(source.to_string_lossy().into_owned()),
+    )
+    .await
+    .unwrap();
+    let png = temp_dir.path().join("overlay.png");
+    create_solid_png_fixture(&png, 64, 64, "lime").await;
+    let output_dir = temp_dir.path().join("exports");
+    std::fs::create_dir(&output_dir).unwrap();
+    let output = output_dir.join("cancelled.mp4");
+    std::fs::write(&output, b"previous export").unwrap();
+    let request = NleExportRequest {
+        clips: vec![default_nle_clip_spec(
+            prepared.asset_id,
+            0.0,
+            prepared.duration,
+        )],
+        transitions: vec![],
+        audio_clips: vec![],
+        overlays: vec![ExportOverlaySpec::RasterizedPng {
+            start_time: 0.0,
+            end_time: 8.0,
+            opacity: 0.5,
+            png_base64: encode_base64_test(&std::fs::read(png).unwrap()),
+        }],
+        preset_id: ExportPresetId::YouTube1080p,
+        framing_mode: FramingMode::BlurFill,
+        custom_export: None,
+        output_path: output.to_string_lossy().into_owned(),
+    };
+    let (tx, mut rx) = export_channel();
+    let handle = tokio::spawn(commands::export_nle_video_logic(
+        ctrl.clone(),
+        request.clone(),
+        tx,
+    ));
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while let Some(status) = rx.recv().await {
+            if matches!(status, ExportStatus::Progress(pct) if pct < 100.0) {
+                return;
+            }
+        }
+        panic!("NLE export finished without an in-progress event");
+    })
+    .await
+    .unwrap();
+    assert!(commands::cancel_export_logic(ctrl.clone()).await.unwrap());
+    let error = tokio::time::timeout(std::time::Duration::from_secs(10), handle)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(error.contains("cancel"), "{error}");
+    assert_eq!(std::fs::read(&output).unwrap(), b"previous export");
+    assert!(std::fs::read_dir(&output_dir).unwrap().all(|entry| !entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with(".buzzercut.")));
+    {
+        let guard = ctrl.lock().await;
+        assert!(!guard.is_exporting());
+        assert!(guard.active_export_cancel.is_none());
+    }
+    let mut followup = request;
+    followup.clips[0].trim_end = 0.3;
+    followup.custom_export = Some(CustomExportSettings {
+        width: Some(320),
+        height: Some(180),
+        ..CustomExportSettings::default()
+    });
+    followup.output_path = output_dir
+        .join("followup.mp4")
+        .to_string_lossy()
+        .into_owned();
+    let (tx, _rx) = export_channel();
+    assert!(commands::export_nle_video_logic(ctrl, followup, tx)
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
+async fn test_nle_ge2_stream_copy_disabled_when_nle_edits_active() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+
+    let black_path = temp_dir.path().join("black.mp4");
+    create_solid_video_fixture(&black_path, 320, 180, 30, 1.5, "black", Some(440)).await;
+
+    let prep = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(black_path.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+
+    // Untrimmed DesktopOriginal clip with additive brightness edit must NOT stream-copy
+    let mut spec = default_nle_clip_spec(prep.asset_id, 0.0, prep.duration);
+    spec.color.brightness = 0.25;
+
+    let out_path = temp_dir.path().join("ge2_bright.mp4");
+    let (tx, _rx) = export_channel();
+    let res = commands::export_nle_video_logic(
+        ctrl,
+        NleExportRequest {
+            clips: vec![spec],
+            transitions: vec![],
+            audio_clips: vec![],
+            overlays: vec![],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            custom_export: None,
+            output_path: out_path.to_string_lossy().to_string(),
+        },
+        tx,
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        !res.used_stream_copy,
+        "color edit must disable stream-copy fast path"
+    );
+    let (r, g, b) = sample_rgb_at(&out_path, 0.5).await;
+    assert!(
+        r > 40 && g > 40 && b > 40,
+        "expected brightness edit to lift black frame above 40, got ({r}, {g}, {b})"
+    );
+}
+
+#[tokio::test]
+async fn test_nle_ge3_rotate_flip_crop_color_and_even_dimensions() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+
+    // Left half red (160x180), right half blue (160x180) -> 320x180 split frame
+    let split_path = temp_dir.path().join("split.mp4");
+    let out = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=160x180:r=30:d=1.5",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=160x180:r=30:d=1.5",
+            "-filter_complex",
+            "[0:v][1:v]hstack=inputs=2[v]",
+            "-map",
+            "[v]",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-preset",
+            "ultrafast",
+            "-y",
+        ])
+        .arg(&split_path)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let prep = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(split_path.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+
+    // Rotate 90° CW -> red becomes top half, blue becomes bottom half;
+    // flip_v swaps top/bottom -> blue is now top half; crop top 45% -> pure blue frame!
+    let mut spec = default_nle_clip_spec(prep.asset_id, 0.0, prep.duration);
+    spec.rotation = 90;
+    spec.flip_v = true;
+    spec.crop = Some(NormalizedCrop {
+        x: 0.01,
+        y: 0.01,
+        width: 0.98,
+        height: 0.45,
+    });
+    spec.color = ColorAdjustments {
+        brightness: 0.05,
+        contrast: 1.1,
+        saturation: 1.2,
+        gamma: 1.0,
+    };
+
+    // 1. DesktopOriginal should produce post-rotation portrait even dimensions (180x320)
+    let desktop_out = temp_dir.path().join("ge3_desktop.mp4");
+    let (tx, _rx) = export_channel();
+    commands::export_nle_video_logic(
+        ctrl.clone(),
+        NleExportRequest {
+            clips: vec![spec.clone()],
+            transitions: vec![],
+            audio_clips: vec![],
+            overlays: vec![],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::CenterCrop,
+            custom_export: None,
+            output_path: desktop_out.to_string_lossy().to_string(),
+        },
+        tx,
+    )
+    .await
+    .unwrap();
+
+    let desktop_probe = Exporter::probe_media(&desktop_out).await.unwrap();
+    assert_eq!((desktop_probe.width, desktop_probe.height), (180, 320));
+    assert_eq!(desktop_probe.width % 2, 0);
+    assert_eq!(desktop_probe.height % 2, 0);
+    let (r, _g, b) = sample_rgb_at(&desktop_out, 0.5).await;
+    assert!(
+        u16::from(b) > u16::from(r) + 80,
+        "rotated+flipped+cropped frame should be predominantly blue, got rgb=({r}, {_g}, {b})"
+    );
+
+    // 2. Vertical9x16 preset -> 1080x1920
+    let vert_out = temp_dir.path().join("ge3_vertical.mp4");
+    let (tx2, _rx2) = export_channel();
+    commands::export_nle_video_logic(
+        ctrl.clone(),
+        NleExportRequest {
+            clips: vec![spec],
+            transitions: vec![],
+            audio_clips: vec![],
+            overlays: vec![],
+            preset_id: ExportPresetId::Vertical9x16,
+            framing_mode: FramingMode::BlurFill,
+            custom_export: None,
+            output_path: vert_out.to_string_lossy().to_string(),
+        },
+        tx2,
+    )
+    .await
+    .unwrap();
+    let vert_probe = Exporter::probe_media(&vert_out).await.unwrap();
+    assert_eq!((vert_probe.width, vert_probe.height), (1080, 1920));
+
+    // 3. Full-Range BT.709 YUV color/gamma parity between export `eq` and preview SVG filter (`B6`)
+    fn preview_svg_bt709_yuv_eq(rgb: (u8, u8, u8), color: &ColorAdjustments) -> (u8, u8, u8) {
+        let r = rgb.0 as f64 / 255.0;
+        let g = rgb.1 as f64 / 255.0;
+        let b = rgb.2 as f64 / 255.0;
+        let mut y = 0.212600 * r + 0.715200 * g + 0.072200 * b;
+        let mut cb = -0.114572 * r - 0.385428 * g + 0.500000 * b + 0.5;
+        let mut cr = 0.500000 * r - 0.454153 * g - 0.045847 * b + 0.5;
+        y = (y * color.contrast + 0.5 * (1.0 - color.contrast) + color.brightness).clamp(0.0, 1.0);
+        cb = (cb * color.saturation + 0.5 * (1.0 - color.saturation)).clamp(0.0, 1.0);
+        cr = (cr * color.saturation + 0.5 * (1.0 - color.saturation)).clamp(0.0, 1.0);
+        y = if y > 0.0 {
+            y.powf(1.0 / color.gamma.max(0.1)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let ro = (y + 1.574800 * (cr - 0.5)).clamp(0.0, 1.0);
+        let go = (y - 0.187324 * (cb - 0.5) - 0.468124 * (cr - 0.5)).clamp(0.0, 1.0);
+        let bo = (y + 1.855600 * (cb - 0.5)).clamp(0.0, 1.0);
+        (
+            (ro * 255.0).round() as u8,
+            (go * 255.0).round() as u8,
+            (bo * 255.0).round() as u8,
+        )
+    }
+
+    let parity_cases: [(&str, &str, ColorAdjustments); 4] = [
+        (
+            "black_gamma2",
+            "0x000000",
+            ColorAdjustments {
+                brightness: 0.0,
+                contrast: 1.0,
+                saturation: 1.0,
+                gamma: 2.0,
+            },
+        ),
+        (
+            "black_bright025",
+            "0x000000",
+            ColorAdjustments {
+                brightness: 0.25,
+                contrast: 1.0,
+                saturation: 1.0,
+                gamma: 1.0,
+            },
+        ),
+        (
+            "gray_combined",
+            "0x808080",
+            ColorAdjustments {
+                brightness: 0.15,
+                contrast: 1.3,
+                saturation: 1.0,
+                gamma: 1.4,
+            },
+        ),
+        (
+            "red_sat_gamma",
+            "0xdc2828",
+            ColorAdjustments {
+                brightness: 0.0,
+                contrast: 1.0,
+                saturation: 1.5,
+                gamma: 1.5,
+            },
+        ),
+    ];
+
+    for (label, hex_color, color) in parity_cases {
+        let src_clip = temp_dir.path().join(format!("parity_src_{label}.mp4"));
+        create_solid_video_fixture(&src_clip, 64, 64, 30, 0.5, hex_color, None).await;
+        let src_rgb = sample_rgb_at(&src_clip, 0.2).await;
+        let prep_p = commands::prepare_editor_clip_logic(
+            ctrl.clone(),
+            server.clone(),
+            None,
+            Some(src_clip.to_string_lossy().to_string()),
+        )
+        .await
+        .unwrap();
+        let mut pspec = default_nle_clip_spec(prep_p.asset_id, 0.0, prep_p.duration);
+        pspec.color = color;
+        let dst_clip = temp_dir.path().join(format!("parity_out_{label}.mp4"));
+        let (tx_p, _rx_p) = export_channel();
+        commands::export_nle_video_logic(
+            ctrl.clone(),
+            NleExportRequest {
+                clips: vec![pspec],
+                transitions: vec![],
+                audio_clips: vec![],
+                overlays: vec![],
+                preset_id: ExportPresetId::DesktopOriginal,
+                framing_mode: FramingMode::Letterbox,
+                custom_export: Some(CustomExportSettings {
+                    width: Some(64),
+                    height: Some(64),
+                    crf: Some(16),
+                    ..CustomExportSettings::default()
+                }),
+                output_path: dst_clip.to_string_lossy().to_string(),
+            },
+            tx_p,
+        )
+        .await
+        .unwrap();
+        let exp_rgb = sample_rgb_at(&dst_clip, 0.2).await;
+        let svg_rgb = preview_svg_bt709_yuv_eq(src_rgb, &color);
+        let max_diff = [
+            exp_rgb.0.abs_diff(svg_rgb.0),
+            exp_rgb.1.abs_diff(svg_rgb.1),
+            exp_rgb.2.abs_diff(svg_rgb.2),
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+        assert!(
+            max_diff <= 6,
+            "BT.709 YUV color/gamma parity failed for {label}: src={src_rgb:?}, export={exp_rgb:?}, svg_yuv={svg_rgb:?}, max_diff={max_diff}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_nle_ge4_multitrack_audio_trim_offset_ducking_loudnorm_and_video_only() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+
+    // Silent 4s video
+    let silent_path = temp_dir.path().join("silent.mp4");
+    create_solid_video_fixture(&silent_path, 320, 180, 30, 4.0, "navy", None).await;
+    let silent_prep = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(silent_path.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+
+    // Part A: Silent-only video with NO external audio remains video-only (`audio_out_label = None`)
+    let vo_out = temp_dir.path().join("ge4_video_only.mp4");
+    let (tx, _rx) = export_channel();
+    commands::export_nle_video_logic(
+        ctrl.clone(),
+        NleExportRequest {
+            clips: vec![default_nle_clip_spec(
+                silent_prep.asset_id.clone(),
+                0.0,
+                silent_prep.duration,
+            )],
+            transitions: vec![],
+            audio_clips: vec![],
+            overlays: vec![],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            custom_export: Some(CustomExportSettings {
+                width: Some(320),
+                height: Some(180),
+                ..CustomExportSettings::default()
+            }),
+            output_path: vo_out.to_string_lossy().to_string(),
+        },
+        tx,
+    )
+    .await
+    .unwrap();
+    let vo_probe = Exporter::probe_media(&vo_out).await.unwrap();
+    assert!(
+        !vo_probe.has_audio,
+        "silent video with no external audio must emit video-only output"
+    );
+
+    // Part B: Silent video + 6s external audio (2400 Hz tone for clean frequency separation in Part C)
+    // with nonzero trim_start=2.0, trim_end=4.0, offset=1.5s, duck=true, loudnorm=true
+    let music_path = temp_dir.path().join("music.wav");
+    create_audio_tone_fixture(&music_path, 2400, 6.0).await;
+    let music_prep = commands::prepare_editor_audio_logic(
+        ctrl.clone(),
+        server.clone(),
+        music_path.to_string_lossy().to_string(),
+    )
+    .await
+    .unwrap();
+
+    let trimmed_out = temp_dir.path().join("ge4_trimmed_offset.mp4");
+    let (tx2, _rx2) = export_channel();
+    commands::export_nle_video_logic(
+        ctrl.clone(),
+        NleExportRequest {
+            clips: vec![default_nle_clip_spec(
+                silent_prep.asset_id,
+                0.0,
+                silent_prep.duration,
+            )],
+            transitions: vec![],
+            audio_clips: vec![AudioTrackClipSpec {
+                asset_id: music_prep.asset_id.clone(),
+                track_index: 0,
+                timeline_offset: 1.5,
+                trim_start: 2.0,
+                trim_end: 4.0,
+                volume: 0.9,
+                muted: false,
+                fade_in: 0.1,
+                fade_out: 0.1,
+                duck_under_video: true,
+            }],
+            overlays: vec![],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            custom_export: Some(CustomExportSettings {
+                width: Some(320),
+                height: Some(180),
+                loudnorm: true,
+                ..CustomExportSettings::default()
+            }),
+            output_path: trimmed_out.to_string_lossy().to_string(),
+        },
+        tx2,
+    )
+    .await
+    .unwrap();
+
+    let trimmed_probe = Exporter::probe_media(&trimmed_out).await.unwrap();
+    assert!(trimmed_probe.has_audio);
+    assert!(
+        (trimmed_probe.duration - 4.0).abs() < 0.2,
+        "output duration must match video (4.0s), got {}s",
+        trimmed_probe.duration
+    );
+    let rms_before = sample_audio_rms(&trimmed_out, 0.2, 1.0).await;
+    let rms_during = sample_audio_rms(&trimmed_out, 1.8, 1.4).await;
+    let rms_after = sample_audio_rms(&trimmed_out, 3.65, 0.25).await;
+    assert!(
+        rms_before < 0.02,
+        "expected silence before 1.5s offset, got rms={rms_before}"
+    );
+    assert!(
+        rms_during > 0.08,
+        "expected audible trimmed audio during [1.5s, 3.5s], got rms={rms_during}"
+    );
+    assert!(
+        rms_after < 0.02,
+        "expected silence after 3.5s audio end, got rms={rms_after}"
+    );
+
+    // Part C: Audio-bearing video clip with loud [0..1.5s], silent [1.5..3.5s], loud [3.5..5.0s]
+    // Verify signal-dependent `sidechaincompress` ducks during loud main audio and releases during silent interval!
+    let burst_video = temp_dir.path().join("burst.mp4");
+    let burst_cmd = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=gray:s=320x180:r=30:d=5",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=200:r=48000:d=5",
+            "-filter_complex",
+            "[1:a]volume='if(between(t,1.5,3.5),0,4.0)':eval=frame[a]",
+            "-map",
+            "0:v",
+            "-map",
+            "[a]",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-preset",
+            "ultrafast",
+            "-c:a",
+            "aac",
+            "-y",
+        ])
+        .arg(&burst_video)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        burst_cmd.status.success(),
+        "{}",
+        String::from_utf8_lossy(&burst_cmd.stderr)
+    );
+
+    let burst_prep = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server,
+        None,
+        Some(burst_video.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+
+    // Export with ducked music AND compare silent-video-interval energy (where music must be full/released)
+    let duck_out = temp_dir.path().join("ge4_ducked.mp4");
+    let (tx3, _rx3) = export_channel();
+    commands::export_nle_video_logic(
+        ctrl,
+        NleExportRequest {
+            clips: vec![default_nle_clip_spec(
+                burst_prep.asset_id,
+                0.0,
+                burst_prep.duration,
+            )],
+            transitions: vec![],
+            audio_clips: vec![AudioTrackClipSpec {
+                asset_id: music_prep.asset_id,
+                track_index: 0,
+                timeline_offset: 0.0,
+                trim_start: 0.0,
+                trim_end: 5.0,
+                volume: 0.6,
+                muted: false,
+                fade_in: 0.0,
+                fade_out: 0.0,
+                duck_under_video: true,
+            }],
+            overlays: vec![],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            custom_export: Some(CustomExportSettings {
+                width: Some(320),
+                height: Some(180),
+                ..CustomExportSettings::default()
+            }),
+            output_path: duck_out.to_string_lossy().to_string(),
+        },
+        tx3,
+    )
+    .await
+    .unwrap();
+
+    let duck_probe = Exporter::probe_media(&duck_out).await.unwrap();
+    assert!((duck_probe.duration - 5.0).abs() < 0.2);
+    // During [0.4s..1.3s], loud 200 Hz main video audio triggers sidechain ducking on the 2400 Hz music;
+    // during [2.0s..3.2s], main video is silent so music releases cleanly back to full level.
+    let rms_loud_burst = sample_audio_rms(&duck_out, 0.4, 0.9).await;
+    let music_rms_ducked =
+        sample_audio_band_rms(&duck_out, 0.4, 0.9, Some("highpass=f=1500,highpass=f=1500")).await;
+    let music_rms_released =
+        sample_audio_band_rms(&duck_out, 2.0, 1.2, Some("highpass=f=1500,highpass=f=1500")).await;
+    assert!(
+        rms_loud_burst > 0.2,
+        "loud burst interval [0.4..1.3s] should carry strong main audio, got rms={rms_loud_burst}"
+    );
+    assert!(
+        music_rms_released > 0.04,
+        "music must release from sidechain ducking during quiet interval [2.0..3.2s], got highpass rms={music_rms_released}"
+    );
+    assert!(
+        music_rms_ducked < music_rms_released * 0.65,
+        "music must be attenuated by sidechaincompress during loud main audio: ducked={music_rms_ducked}, released={music_rms_released}"
+    );
+}
+
+#[tokio::test]
+async fn test_nle_ge5_delayed_overlays_temp_cleanup_and_input_collision_protection() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+
+    let base_video = temp_dir.path().join("blue.mp4");
+    create_solid_video_fixture(&base_video, 320, 180, 30, 4.0, "blue", None).await;
+    let video_prep = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(base_video.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+
+    let audio_file = temp_dir.path().join("bgm.wav");
+    create_audio_tone_fixture(&audio_file, 440, 2.0).await;
+    let audio_orig_bytes = std::fs::read(&audio_file).unwrap();
+    let audio_prep = commands::prepare_editor_audio_logic(
+        ctrl.clone(),
+        server.clone(),
+        audio_file.to_string_lossy().to_string(),
+    )
+    .await
+    .unwrap();
+
+    let logo_png = temp_dir.path().join("logo_green.png");
+    create_solid_png_fixture(&logo_png, 320, 180, "lime").await;
+    let logo_orig_bytes = std::fs::read(&logo_png).unwrap();
+    let logo_prep = commands::prepare_editor_image_logic(
+        ctrl.clone(),
+        server,
+        logo_png.to_string_lossy().to_string(),
+    )
+    .await
+    .unwrap();
+
+    let raster_png = temp_dir.path().join("raster_red.png");
+    create_solid_png_fixture(&raster_png, 320, 180, "red").await;
+    let raster_b64 = format!(
+        "data:image/png;base64,{}",
+        encode_base64_test(&std::fs::read(&raster_png).unwrap())
+    );
+
+    // 1. Delayed overlays [1.0s..2.5s] on 4.0s blue video (raster red + full-frame green logo on top)
+    let out_dir = temp_dir.path().join("exports");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let out_path = out_dir.join("ge5_overlay.mp4");
+    let (tx, _rx) = export_channel();
+    commands::export_nle_video_logic(
+        ctrl.clone(),
+        NleExportRequest {
+            clips: vec![default_nle_clip_spec(
+                video_prep.asset_id.clone(),
+                0.0,
+                video_prep.duration,
+            )],
+            transitions: vec![],
+            audio_clips: vec![],
+            overlays: vec![
+                ExportOverlaySpec::RasterizedPng {
+                    start_time: 1.0,
+                    end_time: 2.5,
+                    opacity: 1.0,
+                    png_base64: raster_b64,
+                },
+                ExportOverlaySpec::ImageAsset {
+                    asset_id: logo_prep.asset_id.clone(),
+                    start_time: 1.0,
+                    end_time: 2.5,
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1.0,
+                    height: 1.0,
+                    opacity: 1.0,
+                },
+            ],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            custom_export: Some(CustomExportSettings {
+                width: Some(320),
+                height: Some(180),
+                ..CustomExportSettings::default()
+            }),
+            output_path: out_path.to_string_lossy().to_string(),
+        },
+        tx,
+    )
+    .await
+    .unwrap();
+
+    // Assert before (0.3s -> blue), during (1.7s -> green overlay visible), after (3.2s -> blue)
+    let (r0, g0, b0) = sample_rgb_at(&out_path, 0.3).await;
+    let (r1, g1, b1) = sample_rgb_at(&out_path, 1.7).await;
+    let (r2, g2, b2) = sample_rgb_at(&out_path, 3.2).await;
+    assert!(
+        u16::from(b0) > u16::from(r0) + 80 && u16::from(b0) > u16::from(g0) + 80,
+        "t=0.3s should be blue, got ({r0},{g0},{b0})"
+    );
+    assert!(
+        u16::from(g1) > u16::from(b1) + 80,
+        "t=1.7s delayed overlay must be visible (green), got ({r1},{g1},{b1})"
+    );
+    assert!(
+        u16::from(b2) > u16::from(r2) + 80 && u16::from(b2) > u16::from(g2) + 80,
+        "t=3.2s should return to blue, got ({r2},{g2},{b2})"
+    );
+
+    // Verify zero temp files leaked in export directory
+    let leftover: Vec<String> = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|name| name.starts_with(".buzzercut."))
+        .collect();
+    assert!(leftover.is_empty(), "leaked temp files: {:?}", leftover);
+
+    // 2. Reject invalid PNG payload
+    let (tx_bad, _rx_bad) = export_channel();
+    let bad_res = commands::export_nle_video_logic(
+        ctrl.clone(),
+        NleExportRequest {
+            clips: vec![default_nle_clip_spec(
+                video_prep.asset_id.clone(),
+                0.0,
+                video_prep.duration,
+            )],
+            transitions: vec![],
+            audio_clips: vec![],
+            overlays: vec![ExportOverlaySpec::RasterizedPng {
+                start_time: 0.0,
+                end_time: 1.0,
+                opacity: 1.0,
+                png_base64: encode_base64_test(b"NOT_A_PNG_HEADER_AT_ALL"),
+            }],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            custom_export: None,
+            output_path: out_dir.join("bad_png.mp4").to_string_lossy().to_string(),
+        },
+        tx_bad,
+    )
+    .await;
+    assert!(bad_res.is_err(), "non-PNG payload must be rejected");
+
+    // 3. Destination collision against input audio file and input logo image must fail & preserve bytes
+    let (tx_col_a, _rx_col_a) = export_channel();
+    let col_a = commands::export_nle_video_logic(
+        ctrl.clone(),
+        NleExportRequest {
+            clips: vec![default_nle_clip_spec(
+                video_prep.asset_id.clone(),
+                0.0,
+                video_prep.duration,
+            )],
+            transitions: vec![],
+            audio_clips: vec![AudioTrackClipSpec {
+                asset_id: audio_prep.asset_id,
+                track_index: 0,
+                timeline_offset: 0.0,
+                trim_start: 0.0,
+                trim_end: 1.0,
+                volume: 1.0,
+                muted: false,
+                fade_in: 0.0,
+                fade_out: 0.0,
+                duck_under_video: false,
+            }],
+            overlays: vec![],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            custom_export: None,
+            output_path: audio_file.to_string_lossy().to_string(),
+        },
+        tx_col_a,
+    )
+    .await;
+    assert!(col_a.is_err(), "colliding with input audio must fail");
+    assert_eq!(
+        std::fs::read(&audio_file).unwrap(),
+        audio_orig_bytes,
+        "input audio bytes must remain untouched"
+    );
+
+    let (tx_col_i, _rx_col_i) = export_channel();
+    let col_i = commands::export_nle_video_logic(
+        ctrl,
+        NleExportRequest {
+            clips: vec![default_nle_clip_spec(
+                video_prep.asset_id,
+                0.0,
+                video_prep.duration,
+            )],
+            transitions: vec![],
+            audio_clips: vec![],
+            overlays: vec![ExportOverlaySpec::ImageAsset {
+                asset_id: logo_prep.asset_id,
+                start_time: 0.0,
+                end_time: 1.0,
+                x: 0.0,
+                y: 0.0,
+                width: 0.2,
+                height: 0.2,
+                opacity: 1.0,
+            }],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            custom_export: None,
+            output_path: logo_png.to_string_lossy().to_string(),
+        },
+        tx_col_i,
+    )
+    .await;
+    assert!(
+        col_i.is_err(),
+        "colliding with input overlay image must fail"
+    );
+    assert_eq!(
+        std::fs::read(&logo_png).unwrap(),
+        logo_orig_bytes,
+        "input image bytes must remain untouched"
+    );
+}
+
+#[tokio::test]
+async fn test_nle_ge6_thumbnails_waveforms_concurrent_cache_auth_and_cleanup() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+
+    let clip_path = temp_dir.path().join("media.mp4");
+    create_solid_video_fixture(&clip_path, 320, 180, 30, 2.0, "orange", Some(440)).await;
+    let prep = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(clip_path.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+
+    // Concurrent thumbnail & waveform requests for the same asset must serialize cleanly
+    let (t1, t2, t3) = tokio::join!(
+        commands::get_clip_thumbnails_logic(
+            ctrl.clone(),
+            server.clone(),
+            prep.asset_id.clone(),
+            Some(4)
+        ),
+        commands::get_clip_thumbnails_logic(
+            ctrl.clone(),
+            server.clone(),
+            prep.asset_id.clone(),
+            Some(4)
+        ),
+        commands::get_clip_thumbnails_logic(
+            ctrl.clone(),
+            server.clone(),
+            prep.asset_id.clone(),
+            Some(4)
+        ),
+    );
+    let strip = t1.unwrap();
+    assert_eq!(strip.count, 4);
+    assert_eq!(strip.stream_url, t2.unwrap().stream_url);
+    assert_eq!(strip.stream_url, t3.unwrap().stream_url);
+
+    let (w1, w2) = tokio::join!(
+        commands::get_audio_waveform_logic(ctrl.clone(), prep.asset_id.clone(), Some(32)),
+        commands::get_audio_waveform_logic(ctrl.clone(), prep.asset_id.clone(), Some(32)),
+    );
+    let wave = w1.unwrap();
+    assert_eq!(wave.peaks.len(), 32);
+    assert_eq!(wave.peaks, w2.unwrap().peaks);
+    assert!(
+        wave.peaks.iter().any(|&p| p > 0.1),
+        "audio clip waveform should contain non-zero peaks"
+    );
+
+    // Verify VideoServer serves thumbnail with 200 + image/jpeg and rejects bad token with 403
+    let url_stripped = strip.stream_url.strip_prefix("http://").unwrap();
+    let (host_port, req_path) = url_stripped.split_once('/').unwrap();
+    let req_path = format!("/{req_path}");
+
+    let mut ok_stream = TcpStream::connect(host_port).unwrap();
+    write!(
+        ok_stream,
+        "GET {req_path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut ok_buf = Vec::new();
+    ok_stream.read_to_end(&mut ok_buf).unwrap();
+    let ok_head = String::from_utf8_lossy(&ok_buf[..ok_buf.len().min(512)]);
+    assert!(ok_head.starts_with("HTTP/1.1 200 OK"), "head={ok_head}");
+    assert!(
+        ok_head
+            .to_ascii_lowercase()
+            .contains("content-type: image/jpeg"),
+        "expected image/jpeg MIME, got {ok_head}"
+    );
+
+    let mut bad_stream = TcpStream::connect(host_port).unwrap();
+    write!(
+        bad_stream,
+        "GET /badtoken/asset/a1 HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut bad_buf = String::new();
+    bad_stream.read_to_string(&mut bad_buf).unwrap();
+    assert!(bad_buf.starts_with("HTTP/1.1 403"), "bad_buf={bad_buf}");
+
+    // Backdate editor_cache files to 10 days ago: active thumbnail must survive cleanup while open,
+    // and be removed after `release_editor_assets_logic`!
+    let clips_dir = ctrl.lock().await.clips_dir.clone();
+    let cache_dir = clips_dir.join(EDITOR_CACHE_SUBDIR);
+    let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(10 * 24 * 3600);
+    let mut thumb_cache_file = None;
+    for entry in std::fs::read_dir(&cache_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) == Some("jpg") {
+            thumb_cache_file = Some(path.clone());
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+    }
+    let thumb_file = thumb_cache_file.expect("thumbnail jpg must exist in editor_cache");
+
+    cleanup::cleanup_old_files_for_controller(&clips_dir, 7, &ctrl).await;
+    assert!(
+        thumb_file.exists(),
+        "active registered thumbnail cache file must be protected during editor session"
+    );
+
+    commands::release_editor_assets_logic(ctrl.clone(), server)
+        .await
+        .unwrap();
+    cleanup::cleanup_old_files_for_controller(&clips_dir, 7, &ctrl).await;
+    assert!(
+        !thumb_file.exists(),
+        "expired thumbnail cache file must be pruned after release_editor_assets"
+    );
+}
+
+#[tokio::test]
+async fn test_nle_ge7_v1_draft_migration_multiproject_crud_and_missing_assets() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+
+    let src_video = temp_dir.path().join("game.mp4");
+    let clip_path = temp_dir.path().join("clip1.mp4");
+    let audio_path = temp_dir.path().join("song.wav");
+    let logo_path = temp_dir.path().join("logo.png");
+    std::fs::write(&src_video, b"source").unwrap();
+    create_solid_video_fixture(&clip_path, 320, 180, 30, 2.0, "purple", None).await;
+    create_audio_tone_fixture(&audio_path, 440, 2.0).await;
+    create_solid_png_fixture(&logo_path, 64, 64, "yellow").await;
+
+    // 1. Save a legacy v1 draft and verify lossless v1 -> v2 auto-migration on `load_editor_project_logic`
+    commands::save_editor_draft_logic(
+        ctrl.clone(),
+        EditorDraft {
+            source_video_path: src_video.to_string_lossy().to_string(),
+            items: vec![EditorDraftItem {
+                clip_id: None,
+                source_path: clip_path.to_string_lossy().to_string(),
+                trim_start: 0.2,
+                trim_end: 1.5,
+            }],
+            preset_id: ExportPresetId::Vertical9x16,
+            framing_mode: FramingMode::BlurFill,
+            transition_secs: 0.5,
+            updated_at: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let migrated = commands::load_editor_project_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(src_video.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap()
+    .expect("legacy v1 draft must migrate into v2 project");
+    assert_eq!(migrated.schema_version, EDITOR_PROJECT_SCHEMA_VERSION);
+    assert_eq!(migrated.preset_id, ExportPresetId::Vertical9x16);
+    assert_eq!(migrated.framing_mode, FramingMode::BlurFill);
+    assert_eq!(migrated.clips.len(), 1);
+    assert!((migrated.clips[0].trim_start - 0.2).abs() < 1e-6);
+    assert!((migrated.clips[0].trim_end - 1.5).abs() < 1e-6);
+    assert!(!migrated.clips[0].clip.missing);
+
+    // 2. Multi-project CRUD with video, audio, and image overlay
+    let proj2 = EditorProject {
+        id: "proj_custom_2".to_string(),
+        name: "Finals Cut".to_string(),
+        source_video_path: Some(src_video.to_string_lossy().to_string()),
+        schema_version: EDITOR_PROJECT_SCHEMA_VERSION,
+        clips: vec![EditorProjectClipItem {
+            id: "c1".to_string(),
+            clip_id: None,
+            source_path: clip_path.to_string_lossy().to_string(),
+            trim_start: 0.0,
+            trim_end: 2.0,
+            speed: 1.5,
+            volume: 1.0,
+            muted: false,
+            audio_fade_in: 0.0,
+            audio_fade_out: 0.0,
+            rotation: 0,
+            flip_h: false,
+            flip_v: false,
+            crop: None,
+            color: ColorAdjustments::default(),
+        }],
+        transitions: vec![],
+        audio_clips: vec![EditorProjectAudioItem {
+            id: "a1".to_string(),
+            source_path: audio_path.to_string_lossy().to_string(),
+            track_index: 0,
+            timeline_offset: 0.0,
+            trim_start: 0.0,
+            trim_end: 1.5,
+            volume: 0.8,
+            muted: false,
+            fade_in: 0.0,
+            fade_out: 0.0,
+            duck_under_video: true,
+        }],
+        overlays: vec![OverlayItem {
+            id: "ov1".to_string(),
+            kind: OverlayKind::Image,
+            start_time: 0.0,
+            end_time: 1.0,
+            x: 0.1,
+            y: 0.1,
+            width: 0.2,
+            height: 0.2,
+            opacity: 1.0,
+            text: String::new(),
+            subtitle: String::new(),
+            font_family: String::new(),
+            font_size: 24.0,
+            color: "#ffffff".to_string(),
+            background_color: "transparent".to_string(),
+            accent_color: "#ff6b1a".to_string(),
+            text_align: "center".to_string(),
+            home_team: String::new(),
+            away_team: String::new(),
+            home_score: String::new(),
+            away_score: String::new(),
+            period_label: String::new(),
+            image_path: Some(logo_path.to_string_lossy().to_string()),
+        }],
+        preset_id: ExportPresetId::YouTube1080p,
+        framing_mode: FramingMode::Letterbox,
+        custom_export: None,
+        created_at: None,
+        updated_at: None,
+    };
+
+    let summary = commands::save_editor_project_logic(ctrl.clone(), proj2)
+        .await
+        .unwrap();
+    assert_eq!(summary.id, "proj_custom_2");
+    assert_eq!(summary.clip_count, 1);
+
+    let list = commands::list_editor_projects_logic(ctrl.clone(), None)
+        .await
+        .unwrap();
+    assert!(list.len() >= 2);
+
+    // 3. Delete video, audio, and logo from disk -> each independently marked missing: true
+    std::fs::remove_file(&clip_path).unwrap();
+    std::fs::remove_file(&audio_path).unwrap();
+    std::fs::remove_file(&logo_path).unwrap();
+
+    let reloaded = commands::load_editor_project_logic(
+        ctrl.clone(),
+        server,
+        Some("proj_custom_2".to_string()),
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(reloaded.clips[0].clip.missing);
+    assert!(reloaded.audio_clips[0].audio.missing);
+    assert!(reloaded.overlays[0]
+        .image_asset
+        .as_ref()
+        .is_some_and(|img| img.missing));
+
+    // Export must reject missing assets
+    let (tx, _rx) = export_channel();
+    let export_err = commands::export_nle_video_logic(
+        ctrl.clone(),
+        NleExportRequest {
+            clips: vec![default_nle_clip_spec(
+                reloaded.clips[0].clip.asset_id.clone(),
+                0.0,
+                1.0,
+            )],
+            transitions: vec![],
+            audio_clips: vec![],
+            overlays: vec![],
+            preset_id: ExportPresetId::YouTube1080p,
+            framing_mode: FramingMode::Letterbox,
+            custom_export: None,
+            output_path: temp_dir
+                .path()
+                .join("blocked.mp4")
+                .to_string_lossy()
+                .to_string(),
+        },
+        tx,
+    )
+    .await;
+    assert!(export_err.is_err());
+
+    commands::delete_editor_project_logic(ctrl.clone(), "proj_custom_2".to_string())
+        .await
+        .unwrap();
+    let after_del = commands::list_editor_projects_logic(ctrl, None)
+        .await
+        .unwrap();
+    assert!(!after_del.iter().any(|p| p.id == "proj_custom_2"));
+}
+
+#[tokio::test]
+async fn test_nle_ge9_custom_mp4_webm_export_and_validation() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+
+    let clip_path = temp_dir.path().join("src.mp4");
+    create_solid_video_fixture(&clip_path, 320, 180, 30, 1.5, "teal", Some(440)).await;
+    let prep = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server,
+        None,
+        Some(clip_path.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+
+    // 1. Custom MP4 (H.264 + AAC, 640x360, 24fps, CRF 26)
+    let mp4_out = temp_dir.path().join("custom.mp4");
+    let (tx1, _rx1) = export_channel();
+    commands::export_nle_video_logic(
+        ctrl.clone(),
+        NleExportRequest {
+            clips: vec![default_nle_clip_spec(
+                prep.asset_id.clone(),
+                0.0,
+                prep.duration,
+            )],
+            transitions: vec![],
+            audio_clips: vec![],
+            overlays: vec![],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            custom_export: Some(CustomExportSettings {
+                container: ExportContainer::Mp4,
+                video_codec: ExportVideoCodec::H264,
+                width: Some(640),
+                height: Some(360),
+                fps: Some(24.0),
+                crf: Some(26),
+                video_bitrate_kbps: None,
+                loudnorm: false,
+            }),
+            output_path: mp4_out.to_string_lossy().to_string(),
+        },
+        tx1,
+    )
+    .await
+    .unwrap();
+    let mp4_probe = Exporter::probe_media(&mp4_out).await.unwrap();
+    assert_eq!((mp4_probe.width, mp4_probe.height), (640, 360));
+    assert_eq!(mp4_probe.video_codec.as_deref(), Some("h264"));
+    assert_eq!(mp4_probe.audio_codec.as_deref(), Some("aac"));
+
+    // 2. Custom WebM (VP9 + Opus, 480x272, 24fps, CRF 34)
+    let webm_out = temp_dir.path().join("custom.webm");
+    let (tx2, _rx2) = export_channel();
+    commands::export_nle_video_logic(
+        ctrl.clone(),
+        NleExportRequest {
+            clips: vec![default_nle_clip_spec(
+                prep.asset_id.clone(),
+                0.0,
+                prep.duration,
+            )],
+            transitions: vec![],
+            audio_clips: vec![],
+            overlays: vec![],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            custom_export: Some(CustomExportSettings {
+                container: ExportContainer::Webm,
+                video_codec: ExportVideoCodec::Vp9,
+                width: Some(480),
+                height: Some(272),
+                fps: Some(24.0),
+                crf: Some(34),
+                video_bitrate_kbps: None,
+                loudnorm: false,
+            }),
+            output_path: webm_out.to_string_lossy().to_string(),
+        },
+        tx2,
+    )
+    .await
+    .unwrap();
+    let webm_probe = Exporter::probe_media(&webm_out).await.unwrap();
+    assert_eq!((webm_probe.width, webm_probe.height), (480, 272));
+    assert_eq!(webm_probe.video_codec.as_deref(), Some("vp9"));
+    assert_eq!(webm_probe.audio_codec.as_deref(), Some("opus"));
+
+    // 3. Invalid custom export configs rejected up front
+    let invalid_cases = [
+        CustomExportSettings {
+            width: Some(641),
+            height: Some(360),
+            ..CustomExportSettings::default()
+        },
+        CustomExportSettings {
+            fps: Some(0.0),
+            ..CustomExportSettings::default()
+        },
+        CustomExportSettings {
+            crf: Some(60),
+            ..CustomExportSettings::default()
+        },
+        CustomExportSettings {
+            container: ExportContainer::Webm,
+            video_codec: ExportVideoCodec::H264,
+            ..CustomExportSettings::default()
+        },
+    ];
+    for (idx, bad) in invalid_cases.into_iter().enumerate() {
+        let (tx_bad, _rx_bad) = export_channel();
+        let res = commands::export_nle_video_logic(
+            ctrl.clone(),
+            NleExportRequest {
+                clips: vec![default_nle_clip_spec(
+                    prep.asset_id.clone(),
+                    0.0,
+                    prep.duration,
+                )],
+                transitions: vec![],
+                audio_clips: vec![],
+                overlays: vec![],
+                preset_id: ExportPresetId::DesktopOriginal,
+                framing_mode: FramingMode::Letterbox,
+                custom_export: Some(bad),
+                output_path: temp_dir
+                    .path()
+                    .join(format!("invalid_{idx}.mp4"))
+                    .to_string_lossy()
+                    .to_string(),
+            },
+            tx_bad,
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "invalid custom export case #{idx} must be rejected"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_nle_ge1_fractional_frame_transitions_keep_video_audio_and_layout_in_sync() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+    let source = temp_dir.path().join("source.mp4");
+    create_solid_video_fixture(&source, 160, 90, 30, 1.0, "blue", Some(440)).await;
+    let prepared = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server,
+        None,
+        Some(source.to_string_lossy().into_owned()),
+    )
+    .await
+    .unwrap();
+    let output = temp_dir.path().join("fractional_transitions.mp4");
+    let (tx, _rx) = export_channel();
+    let result = commands::export_nle_video_logic(
+        ctrl,
+        NleExportRequest {
+            clips: (0..8)
+                .map(|_| default_nle_clip_spec(prepared.asset_id.clone(), 0.0, 0.5))
+                .collect(),
+            transitions: vec![
+                BoundaryTransition {
+                    kind: TransitionKind::Fade,
+                    duration: 0.15
+                };
+                7
+            ],
+            audio_clips: vec![],
+            overlays: vec![],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            custom_export: Some(CustomExportSettings {
+                width: Some(160),
+                height: Some(90),
+                fps: Some(30.0),
+                ..CustomExportSettings::default()
+            }),
+            output_path: output.to_string_lossy().into_owned(),
+        },
+        tx,
+    )
+    .await
+    .unwrap();
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-show_streams", "-of", "json"])
+        .arg(&output)
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success());
+    let root: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let duration = |kind: &str| {
+        root["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["codec_type"] == kind)
+            .unwrap()["duration"]
+            .as_str()
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+    };
+    let video = duration("video");
+    let audio = duration("audio");
+    assert!(
+        (video - result.duration).abs() < 0.01 && (video - audio).abs() < 0.025,
+        "fractional transitions drift: video={video}, audio={audio}, reported={}",
+        result.duration
+    );
+}
+
+#[tokio::test]
+async fn test_nle_ge6_thumbnail_samples_the_whole_long_source() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+    let source = temp_dir.path().join("long_source.mp4");
+    let out = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:s=32x32:r=1:d=200",
+            "-vf",
+            "drawbox=color=blue:t=fill:enable='gte(t,75)'",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+        ])
+        .arg(&source)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let prepared = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(source.to_string_lossy().into_owned()),
+    )
+    .await
+    .unwrap();
+    let strip =
+        commands::get_clip_thumbnails_logic(ctrl.clone(), server, prepared.asset_id, Some(1))
+            .await
+            .unwrap();
+    let cache_path = ctrl
+        .lock()
+        .await
+        .registered_thumbnail_assets
+        .values()
+        .find(|t| t.stream_url == strip.stream_url)
+        .unwrap()
+        .cache_path
+        .clone();
+    let (r, g, b) = sample_rgb_at(&cache_path, 0.0).await;
+    assert!(
+        b > 200 && r < 30,
+        "thumbnail must sample at 100s (blue), not 50s (red): RGB={r},{g},{b}"
+    );
+}
+
+#[tokio::test]
+async fn test_nle_ge6_waveform_preserves_delayed_audio_and_video_duration() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+    let source = temp_dir.path().join("source.mp4");
+    let delayed = temp_dir.path().join("delayed.mp4");
+    create_solid_video_fixture(&source, 160, 90, 30, 1.5, "blue", Some(440)).await;
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(&source)
+        .args(["-itsoffset", "0.6", "-i"])
+        .arg(&source)
+        .args(["-map", "0:v", "-map", "1:a", "-c", "copy", "-t", "1.5"])
+        .arg(&delayed)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let prepared = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server,
+        None,
+        Some(delayed.to_string_lossy().into_owned()),
+    )
+    .await
+    .unwrap();
+    let wave = commands::get_audio_waveform_logic(ctrl, prepared.asset_id, Some(32))
+        .await
+        .unwrap();
+    assert!(
+        wave.peaks[..8].iter().all(|&p| p < 0.001),
+        "delayed audio must leave the first 0.375s of the waveform silent: {:?}",
+        wave.peaks
+    );
+    assert!(
+        wave.peaks[16..24].iter().any(|&p| p > 0.05),
+        "delayed tone missing from waveform: {:?}",
+        wave.peaks
+    );
+}
+
+#[tokio::test]
+async fn test_nle_ge3_prepared_anamorphic_dimensions_match_export() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+    let source = temp_dir.path().join("anamorphic.mp4");
+    let out = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=blue:s=720x480:r=30:d=0.5",
+            "-vf",
+            "setsar=32/27",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+        ])
+        .arg(&source)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let prepared = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server.clone(),
+        None,
+        Some(source.to_string_lossy().into_owned()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(prepared.sample_aspect_ratio, Some((32, 27)));
+    let strip = commands::get_clip_thumbnails_logic(
+        ctrl.clone(),
+        server,
+        prepared.asset_id.clone(),
+        Some(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!((strip.tile_width, strip.tile_height), (160, 90));
+    let output = temp_dir.path().join("anamorphic_export.mp4");
+    let (tx, _rx) = export_channel();
+    commands::export_nle_video_logic(
+        ctrl,
+        NleExportRequest {
+            clips: vec![default_nle_clip_spec(
+                prepared.asset_id,
+                0.0,
+                prepared.duration,
+            )],
+            transitions: vec![],
+            audio_clips: vec![],
+            overlays: vec![],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            custom_export: None,
+            output_path: output.to_string_lossy().into_owned(),
+        },
+        tx,
+    )
+    .await
+    .unwrap();
+    let probe = Exporter::probe_media(&output).await.unwrap();
+    assert_eq!((probe.width, probe.height), (854, 480));
+    let (r, g, b) = sample_rgb_at(&output, 0.2).await;
+    assert!(b > 200 && r < 30 && g < 30, "RGB={r},{g},{b}");
+}
+
+#[tokio::test]
+async fn test_nle_ge3_letterbox_bars_bypass_color_adjustments() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+    let source = temp_dir.path().join("black.mp4");
+    create_solid_video_fixture(&source, 64, 32, 30, 0.5, "black", None).await;
+    let prepared = commands::prepare_editor_clip_logic(
+        ctrl.clone(),
+        server,
+        None,
+        Some(source.to_string_lossy().into_owned()),
+    )
+    .await
+    .unwrap();
+    let mut clip = default_nle_clip_spec(prepared.asset_id, 0.0, prepared.duration);
+    clip.color.brightness = 0.25;
+    let output = temp_dir.path().join("letterbox.mp4");
+    let (tx, _rx) = export_channel();
+    commands::export_nle_video_logic(
+        ctrl,
+        NleExportRequest {
+            clips: vec![clip],
+            transitions: vec![],
+            audio_clips: vec![],
+            overlays: vec![],
+            preset_id: ExportPresetId::DesktopOriginal,
+            framing_mode: FramingMode::Letterbox,
+            custom_export: Some(CustomExportSettings {
+                width: Some(64),
+                height: Some(64),
+                crf: Some(0),
+                ..CustomExportSettings::default()
+            }),
+            output_path: output.to_string_lossy().into_owned(),
+        },
+        tx,
+    )
+    .await
+    .unwrap();
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-ss", "0.2", "-i"])
+        .arg(&output)
+        .args([
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success() && out.stdout.len() == 64 * 64 * 3);
+    let bar = &out.stdout[..3];
+    let center = &out.stdout[(32 * 64 + 32) * 3..(32 * 64 + 32) * 3 + 3];
+    assert!(
+        bar.iter().all(|&channel| channel <= 2),
+        "letterbox bars must stay black: {bar:?}"
+    );
+    assert!(
+        center.iter().all(|&channel| (60..=68).contains(&channel)),
+        "content brightness must still apply: {center:?}"
     );
 }

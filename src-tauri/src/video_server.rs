@@ -339,6 +339,17 @@ fn mime_type_for_path(video_path: &Path) -> &'static str {
         Some("avi") => "video/x-msvideo",
         Some("mov") => "video/quicktime",
         Some("ts") => "video/mp2t",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("m4a") => "audio/mp4",
+        Some("aac") => "audio/aac",
+        Some("flac") => "audio/flac",
+        Some("oga") => "audio/ogg",
+        Some("opus") => "audio/opus",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
         _ => "application/octet-stream",
     }
 }
@@ -1353,22 +1364,62 @@ mod tests {
         let temp_file = NamedTempFile::new().unwrap();
         std::fs::write(temp_file.path(), b"test").unwrap();
 
-        let port = {
+        let (port, token) = {
             let mut server = VideoServer::new();
             let port = server.start(temp_file.path().to_path_buf()).unwrap();
-            let resp = send_request_full(port, &authed_get(server.token(), ""));
+            let token = server.token().to_string();
+            let resp = send_request_full(port, &authed_get(&token, ""));
             assert!(resp.status.contains("200"));
-            port
+            (port, token)
         }; // server dropped here — listener + accept thread must shut down
 
-        // Connecting after Drop should fail with connection refused
-        let connect_result = TcpStream::connect_timeout(
+        // Connecting after Drop should fail with connection refused. Under parallel
+        // test execution the OS may immediately reassign the freed ephemeral port to
+        // another test's listener, in which case our dropped server's unique session
+        // token must NOT be served with 200 OK.
+        if let Ok(mut stream) = TcpStream::connect_timeout(
             &SocketAddr::from(([127, 0, 0, 1], port)),
             Duration::from_millis(200),
-        );
-        assert!(
-            connect_result.is_err(),
-            "listener should be closed after VideoServer is dropped"
-        );
+        ) {
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+            if stream.write_all(authed_get(&token, "").as_bytes()).is_ok() {
+                let mut buf = [0u8; 256];
+                if let Ok(n) = stream.read(&mut buf) {
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    assert!(
+                        !head.contains("200 OK"),
+                        "dropped VideoServer listener is still serving its session token on port {port}: {head}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_audio_assets_keep_raw_aac_and_mp4_mime_types_distinct() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut server = VideoServer::new();
+        for (name, mime) in [("RAW.AAC", "audio/aac"), ("track.m4a", "audio/mp4")] {
+            let path = temp_dir.path().join(name);
+            std::fs::write(&path, b"audio bytes").unwrap();
+            let (_, url) = server.register_asset(path).unwrap();
+            let port = server.port;
+            let (_, request_path) = url
+                .strip_prefix("http://")
+                .unwrap()
+                .split_once('/')
+                .unwrap();
+            let response = send_request_full(
+                port,
+                &format!("GET /{request_path} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+            );
+            assert!(response.status.contains("200"));
+            assert_eq!(
+                response.headers.get("content-type").map(String::as_str),
+                Some(mime)
+            );
+            assert_eq!(response.body, b"audio bytes");
+        }
     }
 }

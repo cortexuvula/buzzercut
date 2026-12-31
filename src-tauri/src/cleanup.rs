@@ -7,6 +7,7 @@ use tokio::sync::Mutex;
 use tokio::time::interval;
 
 use crate::controller::Controller;
+use crate::editor::EDITOR_CACHE_SUBDIR;
 
 /// Compute the cutoff timestamp for file expiration without panicking on
 /// overflow or clock skew (e.g. system clock near `UNIX_EPOCH`).
@@ -216,6 +217,61 @@ async fn cleanup_old_files_with_remover<F, Fut>(
             }
         };
 
+        if modified >= cutoff {
+            continue;
+        }
+
+        try_remove_expired(path, cutoff).await;
+    }
+
+    // Also prune expired files in `<clips_dir>/editor_cache/` (thumbnails, waveform peaks,
+    // transcoded audio previews) while skipping symlinks/directories and honoring
+    // `Controller::protected_cache_paths()` (`GE6`).
+    let editor_cache = clips_dir.join(EDITOR_CACHE_SUBDIR);
+    let mut cache_entries = match tokio::fs::read_dir(&editor_cache).await {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            eprintln!("[cleanup] Failed to read editor_cache directory: {}", e);
+            return;
+        }
+    };
+
+    let mut cache_errors = 0u32;
+    loop {
+        let entry = match cache_entries.next_entry().await {
+            Ok(Some(entry)) => {
+                cache_errors = 0;
+                entry
+            }
+            Ok(None) => break,
+            Err(e) => {
+                cache_errors += 1;
+                eprintln!("[cleanup] Failed to read editor_cache entry: {}", e);
+                if cache_errors >= MAX_CONSECUTIVE_ERRORS {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let file_type = match entry.file_type().await {
+            Ok(ft) => ft,
+            Err(_) => continue,
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+
+        let path = entry.path();
+        let metadata = match tokio::fs::symlink_metadata(&path).await {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let modified = match metadata.modified() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
         if modified >= cutoff {
             continue;
         }

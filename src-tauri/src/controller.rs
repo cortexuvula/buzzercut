@@ -10,7 +10,7 @@ use tokio::sync::{watch, Mutex, Semaphore};
 use tokio::task::AbortHandle;
 
 use crate::clipper::Clipper;
-use crate::editor::MediaProbeInfo;
+use crate::editor::{AudioProbeInfo, ImageProbeInfo, MediaProbeInfo};
 use crate::error::{AppError, AppResult};
 use crate::settings::Settings;
 use crate::storage::{Clip, ClipStore};
@@ -24,6 +24,33 @@ pub struct RegisteredEditorAsset {
     pub preview_path: PathBuf,
     pub stream_url: String,
     pub probe: MediaProbeInfo,
+}
+
+/// Backend-verified external audio asset registered for the Video Editor (`GE4`, `GE6`).
+#[derive(Debug, Clone)]
+pub struct RegisteredAudioAsset {
+    pub asset_id: String,
+    pub source_path: PathBuf,
+    pub preview_path: PathBuf,
+    pub stream_url: String,
+    pub probe: AudioProbeInfo,
+}
+
+/// Backend-verified external image/logo overlay asset registered for the Video Editor (`GE5`).
+#[derive(Debug, Clone)]
+pub struct RegisteredImageAsset {
+    pub asset_id: String,
+    pub source_path: PathBuf,
+    pub stream_url: String,
+    pub probe: ImageProbeInfo,
+}
+
+/// Backend-verified cached thumbnail strip registered for `VideoServer` streaming (`GE6`).
+#[derive(Debug, Clone)]
+pub struct RegisteredThumbnailAsset {
+    pub asset_id: String,
+    pub cache_path: PathBuf,
+    pub stream_url: String,
 }
 
 static WRITE_PROBE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -76,13 +103,36 @@ pub struct Controller {
     /// Backend-authoritative registry mapping opaque `asset_id`s to clip paths
     /// and probed metadata for editor preview and export.
     pub registered_editor_assets: HashMap<String, RegisteredEditorAsset>,
+    /// Bounded semaphore limiting concurrent FFmpeg media-analysis workers
+    /// (thumbnail strips & waveform peak extraction) (`GE6`).
+    pub media_analysis_semaphore: Arc<Semaphore>,
+    /// Backend-authoritative registry for external audio track assets (`GE4`).
+    pub registered_audio_assets: HashMap<String, RegisteredAudioAsset>,
+    /// Backend-authoritative registry for external image/logo overlay assets (`GE5`).
+    pub registered_image_assets: HashMap<String, RegisteredImageAsset>,
+    /// Backend-authoritative registry for active thumbnail strip cache assets (`GE6`).
+    pub registered_thumbnail_assets: HashMap<String, RegisteredThumbnailAsset>,
 }
 
 impl Controller {
-    /// Create a new controller using the platform application config directory,
-    /// loading persisted settings and initializing the clip database.
+    /// Load the normal profile, or an explicitly isolated profile for native QA.
+    /// `BUZZERCUT_PROFILE_DIR` must be an absolute path and takes precedence over
+    /// legacy-profile discovery. An invalid override never falls back to real data.
     pub fn new() -> AppResult<Self> {
-        Self::from_config_dir(&crate::util::app_config_dir()?)
+        Self::from_profile_override(std::env::var_os("BUZZERCUT_PROFILE_DIR").map(PathBuf::from))
+    }
+
+    fn from_profile_override(profile_dir: Option<PathBuf>) -> AppResult<Self> {
+        let base_dir = match profile_dir {
+            Some(path) if path.is_absolute() => path,
+            Some(_) => {
+                return Err(AppError::Validation(
+                    "BUZZERCUT_PROFILE_DIR must be an absolute, non-empty directory path".into(),
+                ));
+            }
+            None => crate::util::app_config_dir()?,
+        };
+        Self::from_config_dir(&base_dir)
     }
 
     pub(crate) fn from_config_dir(base_dir: &Path) -> AppResult<Self> {
@@ -129,6 +179,10 @@ impl Controller {
             in_flight_preview_paths: HashMap::new(),
             conversion_locks: HashMap::new(),
             registered_editor_assets: HashMap::new(),
+            media_analysis_semaphore: Arc::new(Semaphore::new(3)),
+            registered_audio_assets: HashMap::new(),
+            registered_image_assets: HashMap::new(),
+            registered_thumbnail_assets: HashMap::new(),
         })
     }
 
@@ -147,13 +201,22 @@ impl Controller {
     /// conversions so background cleanup never deletes them mid-use.
     pub fn protected_cache_paths(&self) -> Vec<PathBuf> {
         let mut paths = Vec::with_capacity(
-            1 + self.registered_editor_assets.len() + self.in_flight_preview_paths.len(),
+            1 + self.registered_editor_assets.len()
+                + self.registered_audio_assets.len()
+                + self.registered_thumbnail_assets.len()
+                + self.in_flight_preview_paths.len(),
         );
         if let Some(ref play_path) = self.last_play_path {
             paths.push(play_path.clone());
         }
         for asset in self.registered_editor_assets.values() {
             paths.push(asset.preview_path.clone());
+        }
+        for audio in self.registered_audio_assets.values() {
+            paths.push(audio.preview_path.clone());
+        }
+        for thumb in self.registered_thumbnail_assets.values() {
+            paths.push(thumb.cache_path.clone());
         }
         for path in self.in_flight_preview_paths.keys() {
             paths.push(path.clone());
@@ -218,6 +281,9 @@ impl Controller {
             abort.abort();
         }
         self.registered_editor_assets.clear();
+        self.registered_audio_assets.clear();
+        self.registered_image_assets.clear();
+        self.registered_thumbnail_assets.clear();
     }
 
     /// Update application settings with validation.
@@ -424,15 +490,28 @@ impl Controller {
 }
 
 /// Normalize a cache file path for consistent map keys even before the target
-/// file exists on disk by canonicalizing its parent directory when possible.
+/// file or intermediate cache subdirectories exist on disk by canonicalizing the
+/// deepest existing ancestor directory and re-attaching the remaining suffix.
 pub(crate) fn normalize_cache_path(path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
     }
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
-            return canon_parent.join(name);
+    let mut suffix_parts = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            suffix_parts.push(name.to_os_string());
         }
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(mut canon_ancestor) = std::fs::canonicalize(parent) {
+            for part in suffix_parts.into_iter().rev() {
+                canon_ancestor.push(part);
+            }
+            return canon_ancestor;
+        }
+        cur = parent;
     }
     path.to_path_buf()
 }
@@ -495,6 +574,68 @@ fn verify_dir_writable(output_dir: &Path) -> AppResult<()> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn test_profile_override_rejects_invalid_paths_without_fallback() {
+        for path in [PathBuf::new(), PathBuf::from("relative-profile")] {
+            let result = Controller::from_profile_override(Some(path));
+            assert!(matches!(result, Err(AppError::Validation(ref message))
+                if message.contains("BUZZERCUT_PROFILE_DIR")));
+        }
+        let temp = TempDir::new().unwrap();
+        let file = temp.path().join("file");
+        std::fs::write(&file, b"sentinel").unwrap();
+        assert!(Controller::from_profile_override(Some(file.clone())).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"sentinel");
+    }
+
+    #[test]
+    fn test_profile_override_native_entrypoint_keeps_all_state_in_one_root() {
+        // Exercise the actual environment-reading constructor in a child process
+        // so parallel tests never mutate the process-wide environment.
+        if std::env::var_os("BUZZERCUT_PROFILE_TEST_CHILD").is_some() {
+            let profile = PathBuf::from(std::env::var_os("BUZZERCUT_PROFILE_DIR").unwrap());
+            let mut controller = Controller::new().unwrap();
+            assert_eq!(controller.config_path, profile.join("config.json"));
+            assert_eq!(controller.clips_dir, profile.join("clips"));
+            assert!(profile.join("clips.db").is_file());
+            let settings = Settings {
+                clip_key: "v".into(),
+                ..Settings::default()
+            };
+            controller.update_settings(settings.clone()).unwrap();
+            controller
+                .store
+                .save_editor_project("qa", "Isolated QA", None, "{}")
+                .unwrap();
+            let cache = crate::editor::media_cache::editor_cache_dir(&controller.clips_dir);
+            std::fs::create_dir_all(&cache).unwrap();
+            std::fs::write(cache.join("probe.peaks.json"), b"[0]").unwrap();
+            drop(controller);
+            let reopened = Controller::new().unwrap();
+            assert_eq!(reopened.settings, settings);
+            assert!(reopened.store.get_editor_project("qa").unwrap().is_some());
+            println!("ISOLATED_PROFILE_OK {}", profile.display());
+            return;
+        }
+        let temp = TempDir::new().unwrap();
+        let profile = temp.path().join("isolated profile");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "controller::tests::test_profile_override_native_entrypoint_keeps_all_state_in_one_root", "--nocapture"])
+            .env("BUZZERCUT_PROFILE_DIR", &profile)
+            .env("BUZZERCUT_PROFILE_TEST_CHILD", "1")
+            .output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("ISOLATED_PROFILE_OK"));
+        assert!(profile
+            .join("clips/editor_cache/probe.peaks.json")
+            .is_file());
+    }
 
     fn create_test_controller() -> (Controller, TempDir) {
         let temp_dir = TempDir::new().unwrap();
