@@ -1,6 +1,6 @@
 [package]
 name = "buzzercut"
-version = "0.10.1"
+version = "0.10.2"
 description = "Watch the game. Keep the moments."
 homepage = "https://buzzercut.me/"
 repository = "https://github.com/cortexuvula/buzzercut"
