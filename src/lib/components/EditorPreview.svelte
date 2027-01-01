@@ -37,20 +37,23 @@
   const DUCK_ATTACK_SECS = 0.02;
   const DUCK_RELEASE_SECS = 0.25;
 
-  // Sync tolerances & cooldowns tuned to avoid play/pause/seek thrashing on WebKitGTK/GStreamer
-  const VIDEO_HARD_SEEK_TOLERANCE = 0.6;
-  const VIDEO_RECORDING_HARD_SEEK_TOLERANCE = 0.75;
-  const VIDEO_SEEK_COOLDOWN_MS = 1500;
-  const VIDEO_RECORDING_SEEK_COOLDOWN_MS = 1500;
-  const VIDEO_PLAY_GRACE_MS = 400;
-  const VIDEO_RECORDING_PLAY_GRACE_MS = 500;
+  // Sync tolerances & cooldowns tuned to avoid play/pause/seek thrashing on WebKitGTK/GStreamer.
+  // During steady single-clip forward playback, primaryDeck is unconditionally the master clock
+  // and never receives mid-playback drift seeks; these thresholds only apply to secondary layers,
+  // transitions, or extreme recording drift.
+  const VIDEO_HARD_SEEK_TOLERANCE = 1.2;
+  const VIDEO_RECORDING_HARD_SEEK_TOLERANCE = 1.5;
+  const VIDEO_SEEK_COOLDOWN_MS = 3000;
+  const VIDEO_RECORDING_SEEK_COOLDOWN_MS = 4000;
+  const VIDEO_PLAY_GRACE_MS = 500;
+  const VIDEO_RECORDING_PLAY_GRACE_MS = 800;
+  const VIDEO_INITIAL_SEEK_TOLERANCE = 0.08;
   const VIDEO_PAUSED_TOLERANCE = 0.03;
-  const DECK_STALL_TIMEOUT_MS = 400;
 
   const AUDIO_INITIAL_SEEK_TOLERANCE = 0.06;
-  const AUDIO_HARD_SEEK_TOLERANCE = 0.6;
-  const AUDIO_SEEK_COOLDOWN_MS = 1500;
-  const AUDIO_PLAY_GRACE_MS = 400;
+  const AUDIO_HARD_SEEK_TOLERANCE = 0.8;
+  const AUDIO_SEEK_COOLDOWN_MS = 3000;
+  const AUDIO_PLAY_GRACE_MS = 500;
   const AUDIO_PAUSED_TOLERANCE = 0.02;
   const PREROLL_MAX_WAIT_MS = 1200;
 
@@ -534,6 +537,22 @@
       return;
     }
 
+    const clampedTarget = clampMediaSeekTarget(el, targetTime);
+
+    // If starting playback from a paused deck at the wrong offset (e.g. trimmed clip or
+    // mid-clip play before preroll seek settled), seek once before calling play() so we
+    // never start playing from 0.0s or immediately diverge from the timeline.
+    if (el.paused) {
+      if (el.readyState < 1) {
+        if (clampedTarget > VIDEO_INITIAL_SEEK_TOLERANCE) return;
+      } else if (
+        !el.seeking &&
+        Math.abs((el.currentTime || 0) - clampedTarget) > VIDEO_INITIAL_SEEK_TOLERANCE
+      ) {
+        safeSeek(el, clampedTarget, nowMs, pausedTol, true);
+      }
+    }
+
     safePlay(el, nowMs);
     if (el.readyState < 1) return;
 
@@ -547,7 +566,6 @@
       return;
     }
 
-    const clampedTarget = clampMediaSeekTarget(el, targetTime);
     const drift = clampedTarget - (el.currentTime || 0);
     const absDrift = Math.abs(drift);
     const inGrace = st.playStartedAtMs > 0 && nowMs - st.playStartedAtMs < playGrace;
@@ -836,15 +854,6 @@
     let playbackEngaged = false;
     let prerollStartedAtMs = 0;
     let lastTickReelTime = -1;
-    let lastDeckClockKey: string | null = null;
-    let lastDeckClockTime = -1;
-    let lastDeckAdvanceAtMs = 0;
-
-    const resetDeckClockTracker = () => {
-      lastDeckClockKey = null;
-      lastDeckClockTime = -1;
-      lastDeckAdvanceAtMs = 0;
-    };
 
     const tick = (now: number) => {
       const dt = Math.min(0.1, Math.max(0.001, (now - lastTs) / 1000));
@@ -855,7 +864,6 @@
         if (trimPreview) {
           playbackEngaged = false;
           prerollStartedAtMs = 0;
-          resetDeckClockTracker();
           const targetASrc = trimPreview.item.clip.stream_url;
           const standbySrc = primaryDeckIsB ? deckASrc : deckBSrc;
           if (primaryUid !== trimPreview.item.uid) {
@@ -912,14 +920,12 @@
           if (!store.isPlaying || recording || store.shuttleRate <= 0 || externalJump) {
             playbackEngaged = false;
             prerollStartedAtMs = 0;
-            resetDeckClockTracker();
           }
 
           const rawNextTime = store.reelTime + dt * store.shuttleRate;
           const candidateTime = resolveCandidateStepTime(store.reelTime, dt, store.shuttleRate);
 
           let playbackReady = true;
-          let playbackJustEngaged = false;
           if (!recording && store.isPlaying && store.shuttleRate > 0) {
             if (!playbackEngaged) {
               if (prerollStartedAtMs === 0) prerollStartedAtMs = now;
@@ -928,16 +934,14 @@
                 now - prerollStartedAtMs >= PREROLL_MAX_WAIT_MS;
               if (readyNow) {
                 playbackEngaged = true;
-                playbackJustEngaged = true;
                 prerollStartedAtMs = 0;
-                resetDeckClockTracker();
               } else {
                 playbackReady = false;
               }
             }
           }
 
-          let usedPrimaryDeckClock = false;
+          let primaryDeckIsMaster = false;
 
           if (recording) {
             const targetTime = store.voiceoverStartTime + store.getVoiceoverCaptureElapsed(now);
@@ -953,8 +957,10 @@
               const desiredRate = prevItem ? prevItem.speed * store.shuttleRate : 1;
               const rateInRange = desiredRate >= 0.25 && desiredRate <= 4;
 
-              // Master-clock reelTime from primaryDeck.currentTime during steady single-segment playback
-              // so WebKitGTK/GStreamer preroll & hardware audio clock never fight wall-clock dt.
+              // During steady single-segment forward playback, primaryDeck is unconditionally
+              // the sole master clock (matching Clipping-mode VideoPlayer): never race ahead on
+              // wall-clock dt while the deck is seeking/buffering/prerolling, and never fight
+              // the deck with periodic drift-recovery seeks.
               if (
                 prevSeg &&
                 prevItem &&
@@ -962,60 +968,40 @@
                 !prevState.activeTransition &&
                 rateInRange &&
                 activeDeck &&
-                activeDeck.currentSrc === prevItem.clip.stream_url &&
-                activeDeck.readyState >= 2 &&
-                !activeDeck.seeking &&
-                !activeDeck.ended
+                !activeDeck.error &&
+                activeDeck.currentSrc === prevItem.clip.stream_url
               ) {
+                primaryDeckIsMaster = true;
                 const st = getSyncState(activeDeck);
                 const deckTime = activeDeck.currentTime;
                 const deckReelTime =
                   prevSeg.startTime + (deckTime - prevSeg.trimStart) / prevSeg.speed;
-                const inGrace =
-                  st.playStartedAtMs > 0 && now - st.playStartedAtMs < VIDEO_PLAY_GRACE_MS;
 
-                if (!activeDeck.paused && Math.abs(deckReelTime - store.reelTime) <= 0.5) {
-                  const clockKey = `${prevSeg.uid}|${primaryDeckIsB ? 'B' : 'A'}`;
-                  if (lastDeckClockKey !== clockKey || lastDeckAdvanceAtMs === 0) {
-                    lastDeckClockKey = clockKey;
-                    lastDeckClockTime = deckTime;
-                    lastDeckAdvanceAtMs = now;
-                  } else if (deckTime > lastDeckClockTime + 1e-4) {
-                    lastDeckClockTime = deckTime;
-                    lastDeckAdvanceAtMs = now;
+                if (
+                  !activeDeck.seeking &&
+                  st.playStartedAtMs > 0 &&
+                  (activeDeck.ended || deckReelTime >= prevSeg.endTime - 0.002)
+                ) {
+                  if (prevSeg.endTime >= store.totalDuration - 0.002) {
+                    store.reelTime = store.totalDuration;
+                    store.isPlaying = false;
+                    store.shuttleRate = 1;
+                  } else {
+                    store.reelTime = Math.min(store.totalDuration, prevSeg.endTime);
                   }
-
-                  const deckStalled = !inGrace && now - lastDeckAdvanceAtMs > DECK_STALL_TIMEOUT_MS;
-
-                  if (deckReelTime >= prevSeg.endTime - 0.002) {
-                    if (prevSeg.endTime >= store.totalDuration - 0.002) {
-                      store.reelTime = store.totalDuration;
-                      store.isPlaying = false;
-                      store.shuttleRate = 1;
-                    } else {
-                      store.reelTime = Math.min(store.totalDuration, prevSeg.endTime);
-                    }
-                    usedPrimaryDeckClock = true;
-                  } else if (!deckStalled) {
-                    // Hold reelTime monotonically against primaryDeck between video frames
-                    // (e.g. 30fps video on 60Hz/120Hz displays) unless the deck genuinely stalls.
-                    const monotonic = Math.min(store.totalDuration, Math.max(store.reelTime, deckReelTime));
-                    if (monotonic > store.reelTime + 1e-5) {
-                      store.reelTime = monotonic;
-                    }
-                    usedPrimaryDeckClock = true;
-                  }
-                } else {
-                  resetDeckClockTracker();
-                  if (inGrace || st.playPending || playbackJustEngaged) {
-                    usedPrimaryDeckClock = true;
+                } else if (!activeDeck.paused && !activeDeck.seeking && activeDeck.readyState >= 2) {
+                  const clamped = Math.max(
+                    prevSeg.startTime,
+                    Math.min(prevSeg.endTime, deckReelTime)
+                  );
+                  const monotonic = Math.min(store.totalDuration, Math.max(store.reelTime, clamped));
+                  if (monotonic > store.reelTime + 1e-5) {
+                    store.reelTime = monotonic;
                   }
                 }
-              } else {
-                resetDeckClockTracker();
               }
 
-              if (!usedPrimaryDeckClock) {
+              if (!primaryDeckIsMaster) {
                 if (candidateTime >= store.totalDuration) {
                   store.reelTime = store.totalDuration;
                   store.isPlaying = false;
@@ -1061,7 +1047,6 @@
           const targetASrc = outItem && !outItem.clip.missing ? outItem.clip.stream_url : '';
           const standbySrc = primaryDeckIsB ? deckASrc : deckBSrc;
           if (outSeg && primaryUid !== outSeg.uid) {
-            resetDeckClockTracker();
             if (primaryUid !== null && targetASrc && standbySrc === targetASrc) {
               primaryDeckIsB = !primaryDeckIsB;
             } else if (!recording && store.isPlaying) {
@@ -1093,11 +1078,13 @@
           const absShuttle = Math.max(0.25, Math.abs(store.shuttleRate));
 
           if (outItem && outSeg && !outItem.clip.missing) {
+            const primaryDesiredRate = outItem.speed * absShuttle;
+            const primaryRateInRange = primaryDesiredRate >= 0.25 && primaryDesiredRate <= 4;
             syncVideoElement(
               primaryDeck,
               targetASrc,
               state.primaryClipTime,
-              outItem.speed * absShuttle,
+              primaryDesiredRate,
               forwardPlay,
               now,
               {
@@ -1108,23 +1095,29 @@
                 seekCooldownMs: recording ? VIDEO_RECORDING_SEEK_COOLDOWN_MS : VIDEO_SEEK_COOLDOWN_MS,
                 playGraceMs: recording ? VIDEO_RECORDING_PLAY_GRACE_MS : VIDEO_PLAY_GRACE_MS,
                 recording,
-                skipDriftCorrection: usedPrimaryDeckClock && !recording && !tr,
+                skipDriftCorrection: !recording && primaryRateInRange,
               }
             );
             if (primaryBackground && store.framingMode === 'blur_fill') {
+              const bgTargetTime =
+                forwardPlay &&
+                primaryDeck &&
+                !primaryDeck.paused &&
+                !primaryDeck.seeking &&
+                primaryDeck.readyState >= 1
+                  ? primaryDeck.currentTime
+                  : state.primaryClipTime;
               syncVideoElement(
                 primaryBackground,
                 targetASrc,
-                state.primaryClipTime,
-                outItem.speed * absShuttle,
+                bgTargetTime,
+                primaryDesiredRate,
                 forwardPlay,
                 now,
                 {
                   pausedTolerance: VIDEO_PAUSED_TOLERANCE,
-                  hardSeekTolerance: recording
-                    ? VIDEO_RECORDING_HARD_SEEK_TOLERANCE
-                    : VIDEO_HARD_SEEK_TOLERANCE + 0.1,
-                  seekCooldownMs: recording ? VIDEO_RECORDING_SEEK_COOLDOWN_MS : VIDEO_SEEK_COOLDOWN_MS,
+                  hardSeekTolerance: 1.5,
+                  seekCooldownMs: 4000,
                   playGraceMs: recording ? VIDEO_RECORDING_PLAY_GRACE_MS : VIDEO_PLAY_GRACE_MS,
                   recording,
                 }
@@ -1778,7 +1771,6 @@
     justify-content: center;
     isolation: isolate;
     contain: layout paint;
-    transform: translateZ(0);
   }
 
   .blurred-layer {
