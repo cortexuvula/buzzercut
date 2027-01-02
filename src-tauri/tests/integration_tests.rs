@@ -5849,3 +5849,111 @@ async fn test_editor_global_resume_and_explicit_entry() {
         .len();
     assert_eq!(count_before, count_after);
 }
+
+#[tokio::test]
+async fn test_startup_overview_session_failure_preserves_stream() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+    let first = temp_dir.path().join("first.mp4");
+    let second = temp_dir.path().join("second.mp4");
+    for (path, color) in [(&first, "red"), (&second, "blue")] {
+        make_fixture_video(path, 160, 120, 30, 3.0, color, false, "yuv420p", "libx264").await;
+    }
+    let (tx, _rx) = mpsc::channel(16);
+    let opened = commands::open_video_logic(ctrl.clone(), server.clone(), first.clone(), tx)
+        .await
+        .unwrap();
+    // A real SQLite failure after probing must not switch the active HTTP stream.
+    let conn = rusqlite::Connection::open(temp_dir.path().join("test.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER reject_session BEFORE INSERT ON video_sessions
+         BEGIN SELECT RAISE(FAIL, 'session write rejected'); END;",
+    )
+    .unwrap();
+    let (tx, _rx) = mpsc::channel(16);
+    let error = commands::open_video_logic(ctrl.clone(), server.clone(), second, tx)
+        .await
+        .unwrap_err();
+    assert!(error.contains("session write rejected"), "{error}");
+    assert_eq!(
+        ctrl.lock().await.current_video,
+        Some(std::fs::canonicalize(&first).unwrap())
+    );
+
+    let (addr, route) = opened
+        .stream_url
+        .strip_prefix("http://")
+        .unwrap()
+        .split_once('/')
+        .unwrap();
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    write!(
+        stream,
+        "GET /{route} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    let body_start = response
+        .windows(4)
+        .position(|bytes| bytes == b"\r\n\r\n")
+        .unwrap()
+        + 4;
+    assert!(
+        response[body_start..] == std::fs::read(first).unwrap(),
+        "failed open must preserve both controller and HTTP playback source"
+    );
+}
+
+#[tokio::test]
+async fn test_startup_overview_preserves_unavailable_source_history() {
+    let (ctrl, temp_dir) = create_test_controller();
+    // An unmounted volume can leave its mount point directory present.
+    let mount_point = temp_dir.path().join("volume");
+    std::fs::create_dir(&mount_point).unwrap();
+    let source = mount_point.join("game.mp4");
+    let clip = mount_point.join("highlight.mp4");
+    let source_str = source.to_str().unwrap();
+    let id = {
+        let c = ctrl.lock().await;
+        c.store.upsert_video_session(source_str, 100.0).unwrap();
+        c.store
+            .add_clip(source_str, clip.to_str().unwrap(), 1.0, 5.0)
+            .unwrap()
+            .id
+    };
+    let overview = commands::get_startup_overview_logic(ctrl.clone())
+        .await
+        .unwrap();
+    assert!(!overview.recent_videos[0].exists);
+    assert_eq!(
+        overview.clips.len(),
+        1,
+        "unavailable sources must preserve clip history even when the mount point exists"
+    );
+    assert_eq!(overview.recent_videos[0].clip_count, 1);
+    assert_eq!(
+        commands::get_all_clips_logic(ctrl.clone())
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "the editor clip picker must also preserve unavailable source history"
+    );
+    ctrl.lock().await.current_video = Some(source);
+    assert_eq!(
+        commands::get_clips_logic(ctrl.clone()).await.unwrap().len(),
+        1,
+        "an active video refresh after unmount must preserve unavailable source history"
+    );
+    assert!(ctrl
+        .lock()
+        .await
+        .store
+        .get_clip_by_id(id)
+        .unwrap()
+        .is_some());
+}

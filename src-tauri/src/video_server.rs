@@ -167,15 +167,15 @@ impl VideoServer {
 
     /// Start (or update) the local video server and return the listening port.
     pub fn start(&mut self, video_path: PathBuf) -> Result<u16, String> {
-        self.version = self.version.wrapping_add(1);
+        let port = self.ensure_started()?;
 
         // Always update the video path (for both new and existing servers)
         *self
             .video_path
             .lock()
             .map_err(|e| format!("Mutex poisoned: {}", e))? = Some(video_path);
-
-        self.ensure_started()
+        self.version = self.version.wrapping_add(1);
+        Ok(port)
     }
 
     /// Start (or update) the local video server and return a ready authenticated

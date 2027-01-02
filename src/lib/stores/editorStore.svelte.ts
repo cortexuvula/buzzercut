@@ -1288,7 +1288,7 @@ export class EditorStore {
     await this.refreshProjects();
   }
 
-  async createNewProject(name: string) {
+  async createNewProject(name: string, persist = true) {
     await this.flushSave();
     this.saveReady = false;
     this.projectId = nextUid('proj');
@@ -1305,10 +1305,12 @@ export class EditorStore {
     this.undoStack = [];
     this.redoStack = [];
     this.resetTransientState();
-    this.isPersisted = true;
+    this.isPersisted = persist;
     this.saveReady = true;
-    this.pendingProject = this.buildProjectPayload();
-    await this.flushSave();
+    if (persist) {
+      this.pendingProject = this.buildProjectPayload();
+      await this.flushSave();
+    }
     await this.refreshProjects();
   }
 
@@ -1344,7 +1346,8 @@ export class EditorStore {
       if (this.projects.length > 0) {
         await this.switchProject(this.projects[0].id);
       } else {
-        await this.createNewProject('Highlight Project');
+        this.sourceVideoPath = null;
+        await this.createNewProject('Highlight Project', false);
       }
     }
   }

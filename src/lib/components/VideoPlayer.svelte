@@ -40,6 +40,7 @@
   let metadataLoaded = $state(false);
   let initialSeekApplied = $state(false);
   let metadataLoadId = $state(-1);
+  let pendingSeekTime = 0;
   let lastAppliedSeekSeq = 0;
   let activeStreamUrl = $state('');
   let playbackError = $state<string | null>(null);
@@ -64,7 +65,9 @@
     const currentStreamUrl = streamUrl;
     const currentPath = videoPath;
 
-    currentTime = untrack(() => initialSeekTime > 0 ? initialSeekTime : 0);
+    const initialPosition = untrack(() => initialSeekTime > 0 ? initialSeekTime : 0);
+    currentTime = initialPosition;
+    pendingSeekTime = initialPosition;
     duration = 0;
     paused = true;
     metadataLoaded = false;
@@ -114,7 +117,7 @@
 
   // Never report the pre-metadata zero or overwrite the saved initial resume point.
   $effect(() => {
-    if (videoPath && metadataLoaded && initialSeekApplied && metadataLoadId === loadId) {
+    if (videoPath && metadataLoaded && initialSeekApplied && metadataLoadId === loadId && !isOpening && !isConverting) {
       const effectiveDuration = Number.isFinite(duration) && duration > 0 ? duration : probedDuration;
       const time = currentTime;
       const eventLoadId = loadId;
@@ -260,9 +263,9 @@
     metadataLoadId = loadId;
     playbackError = null;
     paused = videoElement.paused;
-    if (!initialSeekApplied && initialSeekTime > 0 && effectiveDuration > 0 && initialSeekTime <= effectiveDuration - 0.5) {
-      videoElement.currentTime = initialSeekTime;
-      currentTime = initialSeekTime;
+    if (!initialSeekApplied && pendingSeekTime > 0 && effectiveDuration > 0 && pendingSeekTime <= effectiveDuration - 0.5) {
+      videoElement.currentTime = pendingSeekTime;
+      currentTime = pendingSeekTime;
       initialSeekApplied = true;
     } else {
       currentTime = Number.isFinite(videoElement.currentTime) ? videoElement.currentTime : 0;
@@ -303,11 +306,16 @@
   async function retryPlayback() {
     if (isRetrying || isOpening || isConverting || !videoPath) return;
     const expectedLoadId = loadId;
+    const retryPosition = currentTime;
     isRetrying = true;
     playbackError = null;
     try {
       const freshUrl = await api.startVideoServer();
       if (loadId !== expectedLoadId) return;
+      metadataLoaded = false;
+      initialSeekApplied = false;
+      metadataLoadId = -1;
+      pendingSeekTime = retryPosition;
       retryCount += 1;
       activeStreamUrl = withCacheBuster(freshUrl, `${loadId}-${retryCount}`);
       await tick();

@@ -497,18 +497,6 @@ async fn open_video_logic_with_timeout(
         }
     };
 
-    let server_res = {
-        let mut server = video_server.lock().await;
-        server.start_with_url(play_path.clone())
-    };
-    let stream_url = match server_res {
-        Ok(url) => url,
-        Err(e) => {
-            cache_guard.release_with_locked(&mut ctrl);
-            return Err(e);
-        }
-    };
-
     let source_path_str = match source_path.to_str() {
         Some(s) => s.to_string(),
         None => {
@@ -533,6 +521,20 @@ async fn open_video_logic_with_timeout(
         session.last_position
     } else {
         0.0
+    };
+
+    // Persist the session before publishing a new HTTP playback source. A failed
+    // SQLite write must leave the previous player's stream intact.
+    let server_res = {
+        let mut server = video_server.lock().await;
+        server.start_with_url(play_path.clone())
+    };
+    let stream_url = match server_res {
+        Ok(url) => url,
+        Err(e) => {
+            cache_guard.release_with_locked(&mut ctrl);
+            return Err(e);
+        }
     };
 
     // Commit state atomically only after every fallible step succeeded.
@@ -788,8 +790,26 @@ pub async fn save_clip(
 
 /// Core logic for getting clips, separated from Tauri wrapper for testability
 pub async fn get_clips_logic(controller: Arc<Mutex<Controller>>) -> Result<Vec<Clip>, String> {
+    let (source, saved_clips) = {
+        let ctrl = controller.lock().await;
+        let Some(source) = ctrl.current_video.clone() else {
+            return Ok(Vec::new());
+        };
+        let source_str = source
+            .to_str()
+            .ok_or_else(|| "Video path contains non-UTF8 characters".to_string())?;
+        let clips = ctrl
+            .store
+            .get_clips_for_video(source_str)
+            .map_err(|e| e.to_string())?;
+        (source, clips)
+    };
+    let clips = inspect_saved_clips(&controller, saved_clips).await;
     let mut ctrl = controller.lock().await;
-    ctrl.get_clips().map_err(|e| e.to_string())
+    if ctrl.current_video.as_ref() == Some(&source) {
+        ctrl.clip_count = clips.len() as i32;
+    }
+    Ok(clips)
 }
 
 /// Return all saved clips for the currently loaded video.
@@ -816,12 +836,13 @@ pub async fn start_video_server_logic(
     controller: Arc<Mutex<Controller>>,
     video_server: Arc<Mutex<VideoServer>>,
 ) -> Result<String, String> {
-    let play_path = {
-        let ctrl = controller.lock().await;
-        ctrl.last_play_path
-            .clone()
-            .ok_or_else(|| "No video loaded".to_string())?
-    };
+    // Serialize retries with open/close under the Controller -> VideoServer
+    // lock order so a captured old path cannot restore a closed/switched video.
+    let ctrl = controller.lock().await;
+    let play_path = ctrl
+        .last_play_path
+        .clone()
+        .ok_or_else(|| "No video loaded".to_string())?;
     let mut server = video_server.lock().await;
     server.start_with_url(play_path)
 }
@@ -850,6 +871,64 @@ fn summarize_project_row(row: crate::storage::StoredEditorProjectRow) -> EditorP
     }
 }
 
+/// Inspect saved clip files off-lock. Only prune missing clips when both their
+/// source and parent directory are accessible; unavailable media retains history.
+async fn inspect_saved_clips(
+    controller: &Arc<Mutex<Controller>>,
+    all_clips: Vec<Clip>,
+) -> Vec<Clip> {
+    let mut source_exists = std::collections::HashMap::new();
+    for path in all_clips.iter().map(|clip| &clip.video_path) {
+        if let std::collections::hash_map::Entry::Vacant(entry) = source_exists.entry(path.clone())
+        {
+            let exists = tokio::fs::metadata(path)
+                .await
+                .map(|meta| meta.is_file())
+                .unwrap_or(false);
+            entry.insert(exists);
+        }
+    }
+
+    let mut valid_clips = Vec::with_capacity(all_clips.len());
+    let mut stale_ids = Vec::new();
+    for clip in all_clips {
+        let clip_path = std::path::Path::new(&clip.clip_path);
+        match tokio::fs::metadata(clip_path).await {
+            Ok(meta) if meta.is_file() => valid_clips.push(clip),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let parent_exists = match clip_path.parent() {
+                    Some(parent) => tokio::fs::try_exists(parent).await.unwrap_or(false),
+                    None => false,
+                };
+                if parent_exists && source_exists.get(&clip.video_path) == Some(&true) {
+                    stale_ids.push(clip.id);
+                } else {
+                    // An unmounted source may leave an empty mount point directory.
+                    // Preserve history until both source and clip parent are accessible.
+                    valid_clips.push(clip);
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "[commands] Could not inspect clip {}: {}",
+                    clip_path.display(),
+                    e
+                );
+                valid_clips.push(clip);
+            }
+        }
+    }
+
+    if !stale_ids.is_empty() {
+        let ctrl = controller.lock().await;
+        if let Err(e) = ctrl.store.delete_clips(&stale_ids) {
+            eprintln!("[commands] Failed to prune stale clip entries: {}", e);
+        }
+    }
+    valid_clips
+}
+
 /// Core logic for loading the adaptive Start Hub overview.
 ///
 /// Follows the 3-phase lock discipline:
@@ -875,35 +954,7 @@ pub async fn get_startup_overview_logic(
         (clips, sessions, project_rows)
     };
 
-    let mut valid_clips = Vec::with_capacity(all_clips.len());
-    let mut stale_ids = Vec::new();
-    for clip in all_clips {
-        let clip_path = std::path::Path::new(&clip.clip_path);
-        match tokio::fs::metadata(clip_path).await {
-            Ok(meta) if meta.is_file() => valid_clips.push(clip),
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let parent_exists = match clip_path.parent() {
-                    Some(parent) => tokio::fs::try_exists(parent).await.unwrap_or(false),
-                    None => false,
-                };
-                if parent_exists {
-                    stale_ids.push(clip.id);
-                } else {
-                    // Unmounted drive / missing parent directory: preserve DB history.
-                    valid_clips.push(clip);
-                }
-            }
-            Err(e) => {
-                eprintln!(
-                    "[commands] Could not inspect clip {}: {}",
-                    clip_path.display(),
-                    e
-                );
-                valid_clips.push(clip);
-            }
-        }
-    }
+    let valid_clips = inspect_saved_clips(&controller, all_clips).await;
 
     let mut clip_counts: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
@@ -915,7 +966,7 @@ pub async fn get_startup_overview_logic(
     for session in sessions {
         let exists = tokio::fs::metadata(&session.video_path)
             .await
-            .map(|m| m.is_file())
+            .map(|meta| meta.is_file())
             .unwrap_or(false);
         let file_name = std::path::Path::new(&session.video_path)
             .file_name()
@@ -938,13 +989,6 @@ pub async fn get_startup_overview_logic(
         .into_iter()
         .map(summarize_project_row)
         .collect();
-
-    if !stale_ids.is_empty() {
-        let ctrl = controller.lock().await;
-        if let Err(e) = ctrl.store.delete_clips(&stale_ids) {
-            eprintln!("[commands] Failed to prune stale clip entries: {}", e);
-        }
-    }
 
     Ok(StartupOverview {
         recent_videos,
@@ -1102,8 +1146,11 @@ pub async fn get_export_presets() -> Result<Vec<ExportPresetInfo>, String> {
 
 /// Core logic for fetching all saved clips across all videos in history.
 pub async fn get_all_clips_logic(controller: Arc<Mutex<Controller>>) -> Result<Vec<Clip>, String> {
-    let ctrl = controller.lock().await;
-    ctrl.fetch_all_clips().map_err(|e| e.to_string())
+    let saved_clips = {
+        let ctrl = controller.lock().await;
+        ctrl.store.get_all_clips().map_err(|e| e.to_string())?
+    };
+    Ok(inspect_saved_clips(&controller, saved_clips).await)
 }
 
 #[tauri::command]
@@ -4258,6 +4305,51 @@ mod tests {
         let ctrl = controller.lock().await;
         assert_eq!(ctrl.current_video, Some(canonical_fast.clone()));
         assert_eq!(ctrl.last_play_path, Some(canonical_fast));
+    }
+
+    #[tokio::test]
+    async fn test_startup_overview_close_cancels_in_flight_open() {
+        let (controller, temp_dir) = create_test_controller();
+        let video_server = create_test_video_server();
+        let video_path = temp_dir.path().join("opening.mkv");
+        create_test_video(&video_path, 2, "red").await;
+        let canonical = std::fs::canonicalize(&video_path).unwrap();
+        let conversion_lock = {
+            let mut ctrl = controller.lock().await;
+            let output = Converter::get_output_path(&canonical, &ctrl.clips_dir).unwrap();
+            ctrl.conversion_lock_for(&output)
+        };
+        // Keep conversion in Phase 2 regardless of FFmpeg speed.
+        let _blocked_conversion = conversion_lock.lock().await;
+        let (tx, _rx) = progress_channel();
+        let opening = open_video_logic(controller.clone(), video_server.clone(), video_path, tx);
+        tokio::pin!(opening);
+        tokio::select! {
+            biased;
+            _ = &mut opening => panic!("open must yield during preparation"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(controller.lock().await.active_conversion_abort.is_some());
+        let generation = controller.lock().await.open_generation;
+        close_video_logic(controller.clone(), video_server.clone())
+            .await
+            .unwrap();
+        let error = opening.await.unwrap_err();
+        assert!(error.contains("superseded"), "{error}");
+        let ctrl = controller.lock().await;
+        assert_eq!(ctrl.open_generation, generation.wrapping_add(1));
+        assert!(ctrl.current_video.is_none());
+        assert!(ctrl.last_play_path.is_none());
+        assert!(ctrl.active_conversion_abort.is_none());
+        assert!(ctrl.in_flight_preview_paths.is_empty());
+        assert!(ctrl.store.list_video_sessions(20).unwrap().is_empty());
+        drop(ctrl);
+        assert_eq!(
+            start_video_server_logic(controller, video_server)
+                .await
+                .unwrap_err(),
+            "No video loaded"
+        );
     }
 
     #[tokio::test]
