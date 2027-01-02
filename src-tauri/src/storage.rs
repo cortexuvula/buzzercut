@@ -41,6 +41,23 @@ pub struct StoredEditorProjectRow {
     pub updated_at: String,
 }
 
+/// Persisted recent video session row stored in SQLite (`video_sessions`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StoredVideoSession {
+    pub video_path: String,
+    pub last_position: f64,
+    pub duration: f64,
+    pub last_opened_at: String,
+}
+
+fn sanitize_non_negative_secs(val: f64) -> f64 {
+    if val.is_finite() && val > 0.0 {
+        val
+    } else {
+        0.0
+    }
+}
+
 pub struct ClipStore {
     conn: Mutex<Connection>,
 }
@@ -153,6 +170,72 @@ impl ClipStore {
                 [],
             )?;
             tx.pragma_update(None, "user_version", 4i64)?;
+            tx.commit()?;
+        }
+
+        if user_version < 5 {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "CREATE TABLE IF NOT EXISTS video_sessions (
+                    video_path TEXT PRIMARY KEY,
+                    last_position REAL NOT NULL DEFAULT 0.0,
+                    duration REAL NOT NULL DEFAULT 0.0,
+                    last_opened_at TEXT NOT NULL
+                )",
+                [],
+            )?;
+            tx.execute(
+                "CREATE INDEX IF NOT EXISTS idx_video_sessions_opened
+                 ON video_sessions(last_opened_at DESC)",
+                [],
+            )?;
+            let mut latest_by_video: std::collections::BTreeMap<String, DateTime<Utc>> =
+                std::collections::BTreeMap::new();
+            {
+                let mut stmt = tx.prepare("SELECT video_path, created_at FROM clips")?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                for row_res in rows {
+                    match row_res {
+                        Ok((video_path, created_str)) => match parse_datetime(&created_str) {
+                            Ok(dt) => {
+                                latest_by_video
+                                    .entry(video_path)
+                                    .and_modify(|existing| {
+                                        if dt > *existing {
+                                            *existing = dt;
+                                        }
+                                    })
+                                    .or_insert(dt);
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "[storage] Skipping corrupt created_at during v5 migration for '{}': {}",
+                                    video_path, e
+                                );
+                            }
+                        },
+                        Err(e) => {
+                            eprintln!(
+                                "[storage] Skipping corrupt clip row during v5 migration: {}",
+                                e
+                            );
+                        }
+                    }
+                }
+            }
+            {
+                let mut insert = tx.prepare(
+                    "INSERT OR IGNORE INTO video_sessions (video_path, last_position, duration, last_opened_at)
+                     VALUES (?1, 0.0, 0.0, ?2)",
+                )?;
+                for (video_path, dt) in latest_by_video {
+                    let ts = dt.to_rfc3339_opts(SecondsFormat::Nanos, true);
+                    insert.execute(params![video_path, ts])?;
+                }
+            }
+            tx.pragma_update(None, "user_version", 5i64)?;
             tx.commit()?;
         }
 
@@ -475,6 +558,34 @@ impl ClipStore {
         }
     }
 
+    /// Fetch the most recently updated v2 editor project across all projects
+    /// regardless of `source_video_path`.
+    pub fn get_latest_editor_project(&self) -> AppResult<Option<StoredEditorProjectRow>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, source_video_path, project_json, created_at, updated_at
+             FROM editor_projects
+             ORDER BY updated_at DESC, id DESC
+             LIMIT 1",
+        )?;
+        let mut rows = stmt.query([])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(StoredEditorProjectRow {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                source_video_path: row.get(2)?,
+                project_json: row.get(3)?,
+                created_at: row.get(4)?,
+                updated_at: row.get(5)?,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Fetch the most recently updated v2 editor project for `source_video_path` (or global when `None`).
     pub fn get_latest_editor_project_for_source(
         &self,
@@ -565,6 +676,168 @@ impl ClipStore {
             .lock()
             .map_err(|e| AppError::Storage(e.to_string()))?;
         conn.execute("DELETE FROM editor_projects WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Upsert a recent video session when a video is opened, preserving any
+    /// previously saved `last_position` (clamped to `[0, duration]` when
+    /// `duration > 0`) while updating `duration` and `last_opened_at`.
+    pub fn upsert_video_session(
+        &self,
+        video_path: &str,
+        duration: f64,
+    ) -> AppResult<StoredVideoSession> {
+        let clean_dur = sanitize_non_negative_secs(duration);
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        let tx = conn.transaction()?;
+
+        let existing: Option<(f64, f64)> = {
+            let mut stmt = tx.prepare(
+                "SELECT last_position, duration FROM video_sessions WHERE video_path = ?1",
+            )?;
+            let mut rows = stmt.query(params![video_path])?;
+            if let Some(row) = rows.next()? {
+                Some((row.get(0)?, row.get(1)?))
+            } else {
+                None
+            }
+        };
+
+        let (prev_pos, prev_dur) = existing.unwrap_or((0.0, 0.0));
+        let effective_dur = if clean_dur > 0.0 {
+            clean_dur
+        } else {
+            sanitize_non_negative_secs(prev_dur)
+        };
+        let mut clamped_pos = sanitize_non_negative_secs(prev_pos);
+        if effective_dur > 0.0 {
+            clamped_pos = clamped_pos.min(effective_dur);
+        }
+
+        tx.execute(
+            "INSERT INTO video_sessions (video_path, last_position, duration, last_opened_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(video_path)
+             DO UPDATE SET
+                last_position = excluded.last_position,
+                duration = excluded.duration,
+                last_opened_at = excluded.last_opened_at",
+            params![video_path, clamped_pos, effective_dur, now],
+        )?;
+        tx.commit()?;
+
+        Ok(StoredVideoSession {
+            video_path: video_path.to_string(),
+            last_position: clamped_pos,
+            duration: effective_dur,
+            last_opened_at: now,
+        })
+    }
+
+    /// Update the saved playback position (and optional duration) for a video session.
+    pub fn update_video_position(
+        &self,
+        video_path: &str,
+        position: f64,
+        duration: f64,
+    ) -> AppResult<()> {
+        let clean_dur = sanitize_non_negative_secs(duration);
+        let mut clean_pos = sanitize_non_negative_secs(position);
+        if clean_dur > 0.0 {
+            clean_pos = clean_pos.min(clean_dur);
+        }
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        let updated = conn.execute(
+            "UPDATE video_sessions
+             SET last_position = CASE
+                     WHEN ?3 > 0.0 THEN MIN(?2, ?3)
+                     WHEN duration > 0.0 THEN MIN(?2, duration)
+                     ELSE ?2
+                 END,
+                 duration = CASE WHEN ?3 > 0.0 THEN ?3 ELSE duration END
+             WHERE video_path = ?1",
+            params![video_path, clean_pos, clean_dur],
+        )?;
+        if updated == 0 {
+            conn.execute(
+                "INSERT INTO video_sessions (video_path, last_position, duration, last_opened_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![video_path, clean_pos, clean_dur, now],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Fetch a single recent video session by `video_path`.
+    pub fn get_video_session(&self, video_path: &str) -> AppResult<Option<StoredVideoSession>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        let mut stmt = conn.prepare(
+            "SELECT video_path, last_position, duration, last_opened_at
+             FROM video_sessions
+             WHERE video_path = ?1",
+        )?;
+        let mut rows = stmt.query(params![video_path])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(StoredVideoSession {
+                video_path: row.get(0)?,
+                last_position: sanitize_non_negative_secs(row.get(1)?),
+                duration: sanitize_non_negative_secs(row.get(2)?),
+                last_opened_at: row.get(3)?,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// List recent video sessions ordered by `last_opened_at DESC`, capped at `limit`.
+    pub fn list_video_sessions(&self, limit: usize) -> AppResult<Vec<StoredVideoSession>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = conn.prepare(
+            "SELECT video_path, last_position, duration, last_opened_at
+             FROM video_sessions
+             ORDER BY last_opened_at DESC, video_path ASC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit_i64], |row| {
+            Ok(StoredVideoSession {
+                video_path: row.get(0)?,
+                last_position: sanitize_non_negative_secs(row.get(1)?),
+                duration: sanitize_non_negative_secs(row.get(2)?),
+                last_opened_at: row.get(3)?,
+            })
+        })?;
+        let mut result = Vec::new();
+        for row in rows {
+            result.push(row?);
+        }
+        Ok(result)
+    }
+
+    /// Remove a recent video session row without touching saved clips or files.
+    pub fn delete_video_session(&self, video_path: &str) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        conn.execute(
+            "DELETE FROM video_sessions WHERE video_path = ?1",
+            params![video_path],
+        )?;
         Ok(())
     }
 
@@ -700,7 +973,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
 
         let idx_count: i64 = conn
             .query_row(
@@ -1116,5 +1389,111 @@ mod tests {
             .save_editor_draft("/game.mp4", r#"{"items":[]}"#)
             .unwrap();
         assert!(store.get_editor_draft("/game.mp4").unwrap().is_some());
+    }
+
+    #[test]
+    fn test_migration_v4_to_v5_skips_corrupt_timestamps_and_normalizes_max() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("v4_corrupt.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE clips (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    video_path TEXT NOT NULL,
+                    clip_path TEXT NOT NULL,
+                    start_time REAL NOT NULL,
+                    end_time REAL NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX idx_clips_video_path_created
+                    ON clips(video_path, created_at DESC, id DESC);
+                CREATE UNIQUE INDEX idx_clips_path ON clips(clip_path);
+                CREATE TABLE editor_drafts (
+                    source_video_path TEXT PRIMARY KEY,
+                    draft_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE editor_projects (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    source_video_path TEXT,
+                    project_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                PRAGMA user_version = 4;",
+            )
+            .unwrap();
+            // Mixed valid + corrupt timestamps for /mixed.mp4; 'i' > '2' would have
+            // wrongly won under raw SQL MAX(created_at).
+            conn.execute(
+                "INSERT INTO clips (video_path, clip_path, start_time, end_time, created_at)
+                 VALUES ('/mixed.mp4', '/mixed_1.mp4', 0.0, 5.0, '2026-05-24T07:46:33Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO clips (video_path, clip_path, start_time, end_time, created_at)
+                 VALUES ('/mixed.mp4', '/mixed_2.mp4', 5.0, 10.0, '2026-05-24T07:46:33.500Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO clips (video_path, clip_path, start_time, end_time, created_at)
+                 VALUES ('/mixed.mp4', '/mixed_corrupt.mp4', 10.0, 15.0, 'invalid-datetime-format')",
+                [],
+            )
+            .unwrap();
+            // Only corrupt timestamp for /corrupt_only.mp4 — must not create a phantom session.
+            conn.execute(
+                "INSERT INTO clips (video_path, clip_path, start_time, end_time, created_at)
+                 VALUES ('/corrupt_only.mp4', '/corrupt_only_1.mp4', 0.0, 5.0, 'zzz-bad-ts')",
+                [],
+            )
+            .unwrap();
+            // Newer video with timezone offset (+02:00 => 07:00:00Z, earlier than 07:46:33.5Z)
+            conn.execute(
+                "INSERT INTO clips (video_path, clip_path, start_time, end_time, created_at)
+                 VALUES ('/offset.mp4', '/offset_1.mp4', 0.0, 5.0, '2026-05-24T09:00:00+02:00')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = ClipStore::with_path(&db_path).unwrap();
+        let sessions = store.list_video_sessions(20).unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].video_path, "/mixed.mp4");
+        assert_eq!(sessions[0].last_opened_at, "2026-05-24T07:46:33.500000000Z");
+        assert_eq!(sessions[1].video_path, "/offset.mp4");
+        assert_eq!(sessions[1].last_opened_at, "2026-05-24T07:00:00.000000000Z");
+        assert!(store
+            .get_video_session("/corrupt_only.mp4")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn test_update_video_position_clamps_against_existing_duration_when_duration_is_zero() {
+        let temp_dir = TempDir::new().unwrap();
+        let store = ClipStore::with_path(&temp_dir.path().join("clamp.db")).unwrap();
+
+        store.upsert_video_session("/game.mp4", 60.0).unwrap();
+        store
+            .update_video_position("/game.mp4", 120.0, 0.0)
+            .unwrap();
+
+        let session = store.get_video_session("/game.mp4").unwrap().unwrap();
+        assert_eq!(session.duration, 60.0);
+        assert_eq!(session.last_position, 60.0);
+
+        // Positive duration updates both duration and clamps position.
+        store
+            .update_video_position("/game.mp4", 90.0, 45.0)
+            .unwrap();
+        let updated = store.get_video_session("/game.mp4").unwrap().unwrap();
+        assert_eq!(updated.duration, 45.0);
+        assert_eq!(updated.last_position, 45.0);
     }
 }

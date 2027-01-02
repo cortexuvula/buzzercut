@@ -19,6 +19,7 @@ import type {
   PreparedEditorClip,
   PreparedImageAsset,
   Settings,
+  StartupOverview,
   VoiceoverStartInfo,
 } from './types';
 
@@ -27,6 +28,21 @@ export type { OpenVideoResponse };
 export const api = {
   openVideo: (path: string) =>
     invoke<OpenVideoResponse>('open_video', { path }),
+
+  getFileSize: (path: string) =>
+    invoke<number>('get_file_size', { path }),
+
+  getStartupOverview: () =>
+    invoke<StartupOverview>('get_startup_overview'),
+
+  updateVideoPosition: (videoPath: string, position: number, duration: number) =>
+    invoke<void>('update_video_position', { videoPath, position, duration }),
+
+  closeVideo: () =>
+    invoke<void>('close_video'),
+
+  removeRecentVideo: (videoPath: string) =>
+    invoke<void>('remove_recent_video', { videoPath }),
 
   saveClip: (currentPos: number, duration: number) =>
     invoke<ClipResult>('save_clip', { currentPos, duration }),

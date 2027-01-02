@@ -17,11 +17,11 @@
   import ExportPanel from './ExportPanel.svelte';
   import AddClipsModal from './AddClipsModal.svelte';
   import ProjectManagerModal from './ProjectManagerModal.svelte';
-  import type { Clip, ExportResult } from '$lib/types';
+  import type { EditorLaunchRequest, ExportResult } from '$lib/types';
 
   interface Props {
-    sourceVideoPath: string;
-    currentVideoClips: Clip[];
+    launchRequest: EditorLaunchRequest;
+    backLabel?: string;
     outputDir: string | null;
     isExporting?: boolean;
     onBack: () => void;
@@ -29,8 +29,8 @@
   }
 
   let {
-    sourceVideoPath,
-    currentVideoClips,
+    launchRequest,
+    backLabel = '← Clipping',
     outputDir,
     isExporting = $bindable(false),
     onBack,
@@ -195,7 +195,7 @@
 
     (async () => {
       try {
-        await store.initialize(sourceVideoPath, currentVideoClips, () => !mounted || isLeaving);
+        await store.initialize(launchRequest, () => !mounted || isLeaving);
       } catch (e) {
         if (mounted && !isLeaving) {
           initializationError = e instanceof Error ? e.message : String(e);
@@ -442,7 +442,7 @@
   function computeDefaultSavePath(ext: 'mp4' | 'webm'): string {
     const suffix = store.activePreset?.filename_suffix ?? 'highlights';
     const rawBase = stripVerbatimPrefix(
-      sourceVideoPath || store.clips[0]?.clip.source_path || 'highlights.mp4'
+      store.sourceVideoPath || store.clips[0]?.clip.source_path || 'highlights.mp4'
     );
     const fileName = rawBase.split(/[\\/]/).pop() ?? 'highlights.mp4';
     const stem = fileName.replace(/\.[^.]+$/, '') || 'highlights';
@@ -450,7 +450,7 @@
 
     let baseDir = stripVerbatimPrefix(outputDir?.trim() || '');
     if (!baseDir) {
-      const refPath = stripVerbatimPrefix(sourceVideoPath || store.clips[0]?.clip.source_path || '');
+      const refPath = stripVerbatimPrefix(store.sourceVideoPath || store.clips[0]?.clip.source_path || '');
       const lastSep = Math.max(refPath.lastIndexOf('/'), refPath.lastIndexOf('\\'));
       if (lastSep > 0) {
         baseDir = refPath.slice(0, lastSep);
@@ -673,7 +673,7 @@
       onclick={handleBackClick}
       disabled={isLeaving || isChoosingOutput || store.voiceoverState === 'saving'}
     >
-      ← Clipping
+      {backLabel}
     </button>
 
     <div class="header-title-group">
@@ -687,8 +687,8 @@
       >
         {store.projectName} ▾
       </button>
-      {#if sourceVideoPath}
-        <span class="source-label">{sourceVideoPath.split(/[\\/]/).pop()}</span>
+      {#if store.sourceVideoPath}
+        <span class="source-label">{store.sourceVideoPath.split(/[\\/]/).pop()}</span>
       {/if}
     </div>
 

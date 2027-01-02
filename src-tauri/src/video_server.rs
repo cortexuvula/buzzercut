@@ -167,15 +167,15 @@ impl VideoServer {
 
     /// Start (or update) the local video server and return the listening port.
     pub fn start(&mut self, video_path: PathBuf) -> Result<u16, String> {
-        self.version = self.version.wrapping_add(1);
+        let port = self.ensure_started()?;
 
         // Always update the video path (for both new and existing servers)
         *self
             .video_path
             .lock()
             .map_err(|e| format!("Mutex poisoned: {}", e))? = Some(video_path);
-
-        self.ensure_started()
+        self.version = self.version.wrapping_add(1);
+        Ok(port)
     }
 
     /// Start (or update) the local video server and return a ready authenticated
@@ -218,6 +218,16 @@ impl VideoServer {
             port, self.token, asset_id
         );
         Ok((asset_id, url))
+    }
+
+    /// Clear the active clipping video path without disturbing registered editor assets.
+    pub fn clear_video(&mut self) -> Result<(), String> {
+        self.version = self.version.wrapping_add(1);
+        *self
+            .video_path
+            .lock()
+            .map_err(|e| format!("Mutex poisoned: {}", e))? = None;
+        Ok(())
     }
 
     /// Clear all registered editor clip assets when the Video Editor closes.

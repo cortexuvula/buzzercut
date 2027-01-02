@@ -14,9 +14,9 @@ import {
   type AudioTrackItem,
   type AudioWaveformData,
   type BoundaryTransition,
-  type Clip,
   type ClipThumbnailStrip,
   type CustomExportSettings,
+  type EditorLaunchRequest,
   type EditorOverlayItem,
   type EditorProject,
   type EditorProjectSummary,
@@ -303,6 +303,7 @@ export class EditorStore {
   projectId = $state<string>(nextUid('proj'));
   projectName = $state<string>('Highlight Project');
   sourceVideoPath = $state<string | null>(null);
+  isPersisted = $state<boolean>(false);
   projects = $state<EditorProjectSummary[]>([]);
 
   presets = $state<ExportPresetInfo[]>([]);
@@ -351,6 +352,7 @@ export class EditorStore {
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingProject: EditorProject | null = null;
   private latestProject: EditorProject | null = null;
+  private savingProjectCounts = new Map<string, number>();
   private saveChain: Promise<void> = Promise.resolve();
   private inFlightThumbs = new Set<string>();
   private inFlightWaves = new Set<string>();
@@ -659,6 +661,14 @@ export class EditorStore {
 
   scheduleSave() {
     if (!this.saveReady) return;
+    const hasContent = this.clips.length > 0 || this.audioClips.length > 0 || this.overlays.length > 0;
+    if (!this.isPersisted && !this.savingProjectCounts.has(this.projectId) && !hasContent) {
+      if (this.saveTimer) clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+      this.pendingProject = null;
+      this.latestProject = null;
+      return;
+    }
     this.pendingProject = this.buildProjectPayload();
     this.latestProject = this.pendingProject;
     if (this.saveTimer) clearTimeout(this.saveTimer);
@@ -683,15 +693,23 @@ export class EditorStore {
     const payload = this.pendingProject;
     if (payload) {
       this.pendingProject = null;
+      this.savingProjectCounts.set(payload.id, (this.savingProjectCounts.get(payload.id) ?? 0) + 1);
       this.saveChain = this.saveChain
         .catch(() => {})
         .then(async () => {
           try {
             const summary = await api.saveEditorProject(payload);
+            if (payload.id === this.projectId) {
+              this.isPersisted = true;
+            }
             this.upsertSummary(summary);
           } catch (err) {
             if (this.latestProject === payload) this.pendingProject = payload;
             throw err;
+          } finally {
+            const remaining = (this.savingProjectCounts.get(payload.id) ?? 1) - 1;
+            if (remaining <= 0) this.savingProjectCounts.delete(payload.id);
+            else this.savingProjectCounts.set(payload.id, remaining);
           }
         });
     }
@@ -704,43 +722,71 @@ export class EditorStore {
   }
 
   async initialize(
-    sourceVideoPath: string,
-    currentVideoClips: Clip[],
+    request: EditorLaunchRequest,
     isCancelled: () => boolean
   ) {
     this.saveReady = false;
-    this.sourceVideoPath = sourceVideoPath?.trim() ? sourceVideoPath : null;
+    this.isPersisted = false;
 
     const loadedPresets = await api.getExportPresets();
     if (isCancelled()) return;
     this.presets = loadedPresets;
 
-    const loadedProject = await api.loadEditorProject(null, this.sourceVideoPath);
-    if (isCancelled()) return;
+    let loadedProject: LoadedEditorProject | null = null;
+    let normSource: string | null = null;
+    if (request.kind === 'project') {
+      loadedProject = await api.loadEditorProject(request.projectId, null);
+      if (isCancelled()) return;
+      if (!loadedProject) throw new Error('Selected project could not be found');
+    } else if (request.kind === 'resume_latest') {
+      loadedProject = await api.loadEditorProject(null, null);
+      if (isCancelled()) return;
+    } else if (request.kind === 'video_clips') {
+      normSource = request.sourceVideoPath?.trim() ? request.sourceVideoPath : null;
+      if (normSource !== null) {
+        loadedProject = await api.loadEditorProject(null, normSource);
+        if (isCancelled()) return;
+      }
+    }
 
+    let seededWithContent = false;
     if (loadedProject) {
       this.applyLoadedProject(loadedProject);
+      this.isPersisted = true;
     } else {
-      const stem =
-        this.sourceVideoPath?.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, '') || 'Highlight';
+      this.sourceVideoPath = normSource;
       this.projectId = nextUid('proj');
-      this.projectName = `${stem} Reel`;
+      this.projectName = request.kind === 'new_blank' ? 'Untitled Project' : 'Highlight Project';
       this.presetId = 'youtube_1080p';
       this.framingMode = 'letterbox';
       this.customExportEnabled = false;
+      this.customExport = {
+        container: 'mp4',
+        video_codec: 'h264',
+        width: null,
+        height: null,
+        fps: null,
+        crf: null,
+        video_bitrate_kbps: null,
+        loudnorm: false,
+      };
       this.audioClips = [];
       this.overlays = [];
 
-      const chronological = [...currentVideoClips].reverse();
       const preparedItems: NleTimelineItem[] = [];
-      for (const clip of chronological) {
-        try {
-          const prepared = await api.prepareEditorClip(clip.id, null);
-          if (isCancelled()) return;
-          preparedItems.push(createDefaultTimelineItem(prepared));
-        } catch (err) {
-          if (isCancelled()) return;
-          console.warn('Skipping unavailable clip during editor init:', clip.clip_path, err);
+      if (request.kind === 'video_clips') {
+        const stem = normSource?.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, '') || 'Highlight';
+        this.projectName = request.projectNameHint || (normSource !== null ? `${stem} Reel` : 'Highlight Reel');
+        const chronological = [...request.clips].reverse();
+        for (const clip of chronological) {
+          try {
+            const prepared = await api.prepareEditorClip(clip.id, null);
+            if (isCancelled()) return;
+            preparedItems.push(createDefaultTimelineItem(prepared));
+          } catch (err) {
+            if (isCancelled()) return;
+            console.warn('Skipping unavailable clip during editor init:', clip.clip_path, err);
+          }
         }
       }
       this.clips = preparedItems;
@@ -749,6 +795,7 @@ export class EditorStore {
         duration: 0,
       }));
       this.selection = preparedItems.length > 0 ? { kind: 'clip', uid: preparedItems[0].uid } : null;
+      seededWithContent = preparedItems.length > 0;
     }
 
     this.projects = await api.listEditorProjects(null);
@@ -758,8 +805,10 @@ export class EditorStore {
     this.redoStack = [];
     this.resetTransientState();
     this.reelTime = 0;
+    this.isPlaying = false;
+    this.shuttleRate = 1;
     this.saveReady = true;
-    this.scheduleSave();
+    if (seededWithContent) this.scheduleSave();
     this.fetchMissingMediaAnalysis();
   }
 
@@ -1247,13 +1296,15 @@ export class EditorStore {
     if (!loaded) throw new Error('Project not found');
     this.saveReady = false;
     this.applyLoadedProject(loaded);
+    this.isPersisted = true;
     this.saveReady = true;
     await this.refreshProjects();
   }
 
-  async createNewProject(name: string) {
+  async createNewProject(name: string, persist = true) {
     await this.flushSave();
     this.saveReady = false;
+    this.sourceVideoPath = null;
     this.projectId = nextUid('proj');
     this.projectName = name.trim() || 'Untitled Project';
     this.clips = [];
@@ -1263,14 +1314,30 @@ export class EditorStore {
     this.presetId = 'youtube_1080p';
     this.framingMode = 'letterbox';
     this.customExportEnabled = false;
+    this.customExport = {
+      container: 'mp4',
+      video_codec: 'h264',
+      width: null,
+      height: null,
+      fps: null,
+      crf: null,
+      video_bitrate_kbps: null,
+      loudnorm: false,
+    };
     this.selection = null;
     this.reelTime = 0;
+    this.isPlaying = false;
+    this.shuttleRate = 1;
     this.undoStack = [];
     this.redoStack = [];
     this.resetTransientState();
+    this.isPersisted = false;
     this.saveReady = true;
-    this.pendingProject = this.buildProjectPayload();
-    await this.flushSave();
+    if (persist) {
+      this.pendingProject = this.buildProjectPayload();
+      this.latestProject = this.pendingProject;
+      await this.flushSave();
+    }
     await this.refreshProjects();
   }
 
@@ -1282,6 +1349,7 @@ export class EditorStore {
     const summary = await api.saveEditorProject(payload);
     this.projectId = summary.id;
     this.projectName = summary.name;
+    this.isPersisted = true;
     await this.refreshProjects();
   }
 
@@ -1290,6 +1358,7 @@ export class EditorStore {
     if (!trimmed) return;
     this.projectName = trimmed;
     this.pendingProject = this.buildProjectPayload();
+    this.latestProject = this.pendingProject;
     await this.flushSave();
     await this.refreshProjects();
   }
@@ -1304,7 +1373,8 @@ export class EditorStore {
       if (this.projects.length > 0) {
         await this.switchProject(this.projects[0].id);
       } else {
-        await this.createNewProject('Highlight Project');
+        this.sourceVideoPath = null;
+        await this.createNewProject('Highlight Project', false);
       }
     }
   }

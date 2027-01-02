@@ -5301,3 +5301,752 @@ async fn test_voiceover_error_paths() {
     assert!(!ctrl.lock().await.is_recording_voiceover());
     assert!(dir_entries(&voiceovers_dir).is_empty());
 }
+
+#[tokio::test]
+async fn test_startup_overview_v4_migration_and_session_resume() {
+    let temp_dir = TempDir::new().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+    let db_path = temp_dir.path().join("v4_upgrade.db");
+    let clips_dir = temp_dir.path().join("clips");
+
+    let legacy_video = temp_dir.path().join("legacy_game.mp4");
+    let legacy_clip = temp_dir.path().join("legacy_game_clip_001.mp4");
+    std::fs::write(&legacy_video, b"legacy video").unwrap();
+    std::fs::write(&legacy_clip, b"legacy clip").unwrap();
+    let legacy_video_str = std::fs::canonicalize(&legacy_video)
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    let legacy_clip_str = std::fs::canonicalize(&legacy_clip)
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+
+    // Seed a real schema v4 database prior to v5 upgrade.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE clips (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                video_path TEXT NOT NULL,
+                clip_path TEXT NOT NULL,
+                start_time REAL NOT NULL,
+                end_time REAL NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX idx_clips_video_path_created ON clips(video_path, created_at DESC, id DESC);
+            CREATE UNIQUE INDEX idx_clips_path ON clips(clip_path);
+            CREATE TABLE editor_drafts (
+                source_video_path TEXT PRIMARY KEY,
+                draft_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE editor_projects (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                source_video_path TEXT,
+                project_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            PRAGMA user_version = 4;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO clips (video_path, clip_path, start_time, end_time, created_at)
+             VALUES (?1, ?2, 10.0, 20.0, '2026-06-01T12:00:00.000000000Z')",
+            rusqlite::params![legacy_video_str, legacy_clip_str],
+        )
+        .unwrap();
+    }
+
+    // Opening Controller upgrades v4 -> v5 and backfills video_sessions from clips.
+    let ctrl = Arc::new(Mutex::new(
+        Controller::with_paths(config_path.clone(), db_path.clone(), clips_dir.clone()).unwrap(),
+    ));
+    let overview = commands::get_startup_overview_logic(ctrl.clone())
+        .await
+        .unwrap();
+    assert_eq!(overview.recent_videos.len(), 1);
+    assert_eq!(overview.recent_videos[0].video_path, legacy_video_str);
+    assert_eq!(overview.recent_videos[0].clip_count, 1);
+    assert!(overview.recent_videos[0].exists);
+    assert_eq!(overview.clips.len(), 1);
+
+    // Open a real 5s video, save playback position, reject mismatched-source write,
+    // and verify resume_position persists across a full Controller restart.
+    let active_video = temp_dir.path().join("active_game.mp4");
+    make_fixture_video(
+        &active_video,
+        320,
+        180,
+        30,
+        5.0,
+        "blue",
+        true,
+        "yuv420p",
+        "libx264",
+    )
+    .await;
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+    let (tx1, _rx1) = mpsc::channel(16);
+    let first_open =
+        commands::open_video_logic(ctrl.clone(), server.clone(), active_video.clone(), tx1)
+            .await
+            .unwrap();
+    assert_eq!(first_open.resume_position, 0.0);
+
+    commands::update_video_position_logic(
+        ctrl.clone(),
+        first_open.source_path.clone(),
+        2.5,
+        first_open.duration,
+    )
+    .await
+    .unwrap();
+
+    // Mismatched source path must be ignored and must not clobber active or legacy sessions.
+    commands::update_video_position_logic(ctrl.clone(), legacy_video_str.clone(), 42.0, 100.0)
+        .await
+        .unwrap();
+
+    // Simulate app restart with a fresh Controller and VideoServer.
+    drop(ctrl);
+    let restarted_ctrl = Arc::new(Mutex::new(
+        Controller::with_paths(config_path, db_path, clips_dir).unwrap(),
+    ));
+    let restarted_server = Arc::new(Mutex::new(VideoServer::new()));
+
+    let legacy_session = restarted_ctrl
+        .lock()
+        .await
+        .store
+        .get_video_session(&legacy_video_str)
+        .unwrap()
+        .unwrap();
+    assert_eq!(legacy_session.last_position, 0.0);
+
+    let (tx2, _rx2) = mpsc::channel(16);
+    let resumed_open = commands::open_video_logic(
+        restarted_ctrl.clone(),
+        restarted_server.clone(),
+        active_video.clone(),
+        tx2,
+    )
+    .await
+    .unwrap();
+    assert!((resumed_open.resume_position - 2.5).abs() < 1e-6);
+
+    // Near-end position (< 1s from duration) resets resume_position to 0.0 on next open.
+    commands::update_video_position_logic(
+        restarted_ctrl.clone(),
+        resumed_open.source_path.clone(),
+        resumed_open.duration - 0.3,
+        resumed_open.duration,
+    )
+    .await
+    .unwrap();
+    let (tx3, _rx3) = mpsc::channel(16);
+    let near_end_open = commands::open_video_logic(
+        restarted_ctrl.clone(),
+        restarted_server.clone(),
+        active_video,
+        tx3,
+    )
+    .await
+    .unwrap();
+    assert_eq!(near_end_open.resume_position, 0.0);
+}
+
+#[tokio::test]
+async fn test_startup_overview_close_video_and_stale_handling() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+
+    let present_video = temp_dir.path().join("present.mp4");
+    make_fixture_video(
+        &present_video,
+        320,
+        180,
+        30,
+        3.0,
+        "green",
+        true,
+        "yuv420p",
+        "libx264",
+    )
+    .await;
+    let missing_video = temp_dir.path().join("missing.mp4");
+    std::fs::write(&missing_video, b"temporary").unwrap();
+    let missing_video_str = std::fs::canonicalize(&missing_video)
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+
+    let keep_clip = temp_dir.path().join("keep_clip.mp4");
+    let stale_clip = temp_dir.path().join("stale_clip.mp4");
+    std::fs::write(&keep_clip, b"keep").unwrap();
+    std::fs::write(&stale_clip, b"stale").unwrap();
+    let unmounted_clip = temp_dir
+        .path()
+        .join("unmounted_drive_xyz")
+        .join("preserved_clip.mp4");
+
+    // Open present video first, then seed older missing session + clips + projects.
+    let (tx, _rx) = mpsc::channel(16);
+    let opened =
+        commands::open_video_logic(ctrl.clone(), server.clone(), present_video.clone(), tx)
+            .await
+            .unwrap();
+    let present_video_str = opened.source_path.clone();
+
+    {
+        let c = ctrl.lock().await;
+        c.store
+            .upsert_video_session(&missing_video_str, 120.0)
+            .unwrap();
+        c.store
+            .add_clip(&present_video_str, keep_clip.to_str().unwrap(), 1.0, 2.0)
+            .unwrap();
+        c.store
+            .add_clip(&present_video_str, stale_clip.to_str().unwrap(), 2.0, 3.0)
+            .unwrap();
+        c.store
+            .add_clip(
+                &missing_video_str,
+                unmounted_clip.to_str().unwrap(),
+                5.0,
+                15.0,
+            )
+            .unwrap();
+
+        let p1 = EditorProject {
+            id: "proj_old".to_string(),
+            name: "Older Reel".to_string(),
+            source_video_path: Some(present_video_str.clone()),
+            schema_version: EDITOR_PROJECT_SCHEMA_VERSION,
+            clips: vec![],
+            transitions: vec![],
+            audio_clips: vec![],
+            overlays: vec![],
+            preset_id: ExportPresetId::YouTube1080p,
+            framing_mode: FramingMode::Letterbox,
+            custom_export: None,
+            created_at: None,
+            updated_at: None,
+        };
+        c.store
+            .save_editor_project(
+                &p1.id,
+                &p1.name,
+                p1.source_video_path.as_deref(),
+                &serde_json::to_string(&p1).unwrap(),
+            )
+            .unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    {
+        let c = ctrl.lock().await;
+        let p2 = EditorProject {
+            id: "proj_new".to_string(),
+            name: "Newer Reel".to_string(),
+            source_video_path: None,
+            schema_version: EDITOR_PROJECT_SCHEMA_VERSION,
+            clips: vec![],
+            transitions: vec![],
+            audio_clips: vec![],
+            overlays: vec![],
+            preset_id: ExportPresetId::YouTube1080p,
+            framing_mode: FramingMode::Letterbox,
+            custom_export: None,
+            created_at: None,
+            updated_at: None,
+        };
+        c.store
+            .save_editor_project(
+                &p2.id,
+                &p2.name,
+                p2.source_video_path.as_deref(),
+                &serde_json::to_string(&p2).unwrap(),
+            )
+            .unwrap();
+    }
+
+    // Delete the confirmed-stale clip (existing parent) and missing source video.
+    std::fs::remove_file(&stale_clip).unwrap();
+    std::fs::remove_file(&missing_video).unwrap();
+
+    let overview = commands::get_startup_overview_logic(ctrl.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        overview.clips.len(),
+        2,
+        "stale clip pruned, unmounted clip kept"
+    );
+    assert_eq!(overview.recent_videos.len(), 2);
+    assert_eq!(overview.recent_videos[0].video_path, missing_video_str);
+    assert!(!overview.recent_videos[0].exists);
+    assert_eq!(overview.recent_videos[0].clip_count, 1);
+    assert_eq!(overview.recent_videos[1].video_path, present_video_str);
+    assert!(overview.recent_videos[1].exists);
+    assert_eq!(overview.recent_videos[1].clip_count, 1);
+    assert_eq!(overview.projects.len(), 2);
+    assert_eq!(overview.projects[0].id, "proj_new");
+    assert_eq!(overview.projects[1].id, "proj_old");
+
+    // Verify stale clip row was actually removed from SQLite.
+    assert_eq!(ctrl.lock().await.store.get_all_clips().unwrap().len(), 2);
+
+    // remove_recent_video removes only the session, preserving clips.
+    commands::remove_recent_video_logic(ctrl.clone(), missing_video_str.clone())
+        .await
+        .unwrap();
+    let after_remove = commands::get_startup_overview_logic(ctrl.clone())
+        .await
+        .unwrap();
+    assert_eq!(after_remove.recent_videos.len(), 1);
+    assert_eq!(after_remove.clips.len(), 2);
+
+    // Register an editor asset on VideoServer, then close_video and confirm
+    // open_generation advances, controller playback clears, stream URL stops
+    // serving the video, and editor assets stay intact.
+    let (_asset_id, asset_url) = server
+        .lock()
+        .await
+        .register_asset(keep_clip.clone())
+        .unwrap();
+    let gen_before = ctrl.lock().await.open_generation;
+    commands::close_video_logic(ctrl.clone(), server.clone())
+        .await
+        .unwrap();
+    {
+        let c = ctrl.lock().await;
+        assert_eq!(c.open_generation, gen_before.wrapping_add(1));
+        assert!(c.current_video.is_none());
+        assert!(c.last_play_path.is_none());
+        assert_eq!(c.clip_count, 0);
+    }
+
+    // Old stream URL now returns 404 while registered editor asset still returns 200.
+    let fetch_status = |url: &str| -> u16 {
+        let stripped = url.strip_prefix("http://").unwrap();
+        let (addr, path) = stripped.split_once('/').unwrap();
+        let mut stream = TcpStream::connect(addr).unwrap();
+        write!(
+            stream,
+            "GET /{} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            path, addr
+        )
+        .unwrap();
+        let mut buf = [0u8; 64];
+        let n = stream.read(&mut buf).unwrap();
+        let line = String::from_utf8_lossy(&buf[..n]);
+        line.split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap()
+    };
+    assert_eq!(fetch_status(&opened.stream_url), 404);
+    assert_eq!(fetch_status(&asset_url), 200);
+}
+
+#[tokio::test]
+async fn test_editor_global_resume_and_explicit_entry() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+
+    let source_video = temp_dir.path().join("match_day.mp4");
+    let clip1_path = temp_dir.path().join("match_clip_1.mp4");
+    let clip2_path = temp_dir.path().join("match_clip_2.mp4");
+    std::fs::write(&source_video, b"source").unwrap();
+    make_fixture_video(
+        &clip1_path,
+        320,
+        180,
+        30,
+        1.5,
+        "red",
+        true,
+        "yuv420p",
+        "libx264",
+    )
+    .await;
+    make_fixture_video(
+        &clip2_path,
+        320,
+        180,
+        30,
+        1.5,
+        "blue",
+        true,
+        "yuv420p",
+        "libx264",
+    )
+    .await;
+
+    let source_str = std::fs::canonicalize(&source_video)
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    let clip1_str = std::fs::canonicalize(&clip1_path)
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    let clip2_str = std::fs::canonicalize(&clip2_path)
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+
+    let (clip1_id, clip2_id) = {
+        let c = ctrl.lock().await;
+        let c1 = c.store.add_clip(&source_str, &clip1_str, 0.0, 1.5).unwrap();
+        let c2 = c.store.add_clip(&source_str, &clip2_str, 2.0, 3.5).unwrap();
+        (c1.id, c2.id)
+    };
+
+    // 1. Save an older global project (source_video_path = None).
+    let old_global = EditorProject {
+        id: "proj_global_old".to_string(),
+        name: "Global Old".to_string(),
+        source_video_path: None,
+        schema_version: EDITOR_PROJECT_SCHEMA_VERSION,
+        clips: vec![EditorProjectClipItem {
+            id: "c_old".to_string(),
+            clip_id: Some(clip1_id),
+            source_path: clip1_str.clone(),
+            trim_start: 0.0,
+            trim_end: 1.5,
+            speed: 1.0,
+            volume: 1.0,
+            muted: false,
+            audio_fade_in: 0.0,
+            audio_fade_out: 0.0,
+            rotation: 0,
+            flip_h: false,
+            flip_v: false,
+            crop: None,
+            color: ColorAdjustments::default(),
+        }],
+        transitions: vec![],
+        audio_clips: vec![],
+        overlays: vec![],
+        preset_id: ExportPresetId::YouTube1080p,
+        framing_mode: FramingMode::Letterbox,
+        custom_export: None,
+        created_at: None,
+        updated_at: None,
+    };
+    commands::save_editor_project_logic(ctrl.clone(), old_global)
+        .await
+        .unwrap();
+
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+
+    // 2. Save a newer video-linked project (source_video_path = Some(source_str)).
+    let newer_video_linked = EditorProject {
+        id: "proj_video_newest".to_string(),
+        name: "Match Day Highlights".to_string(),
+        source_video_path: Some(source_str.clone()),
+        schema_version: EDITOR_PROJECT_SCHEMA_VERSION,
+        clips: vec![EditorProjectClipItem {
+            id: "c_new".to_string(),
+            clip_id: Some(clip2_id),
+            source_path: clip2_str.clone(),
+            trim_start: 0.0,
+            trim_end: 1.5,
+            speed: 1.0,
+            volume: 1.0,
+            muted: false,
+            audio_fade_in: 0.0,
+            audio_fade_out: 0.0,
+            rotation: 0,
+            flip_h: false,
+            flip_v: false,
+            crop: None,
+            color: ColorAdjustments::default(),
+        }],
+        transitions: vec![],
+        audio_clips: vec![],
+        overlays: vec![],
+        preset_id: ExportPresetId::YouTube1080p,
+        framing_mode: FramingMode::Letterbox,
+        custom_export: None,
+        created_at: None,
+        updated_at: None,
+    };
+    commands::save_editor_project_logic(ctrl.clone(), newer_video_linked)
+        .await
+        .unwrap();
+
+    // 3. With no video loaded (current_video = None), load_editor_project(None, None)
+    //    must resume the newest project globally, even though it is video-linked.
+    assert!(ctrl.lock().await.current_video.is_none());
+    let resumed = commands::load_editor_project_logic(ctrl.clone(), server.clone(), None, None)
+        .await
+        .unwrap()
+        .expect("should resume latest project globally");
+    assert_eq!(resumed.id, "proj_video_newest");
+    assert_eq!(
+        resumed.source_video_path.as_deref(),
+        Some(source_str.as_str())
+    );
+    assert_eq!(resumed.clips.len(), 1);
+    assert!(!resumed.clips[0].clip.missing);
+
+    // 4. Insert a corrupt newer project globally; load_editor_project(None, None)
+    //    must remove the corrupt row and fall back to proj_video_newest.
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    {
+        let c = ctrl.lock().await;
+        c.store
+            .save_editor_project("proj_corrupt_top", "Corrupt", None, "{bad json")
+            .unwrap();
+    }
+    let recovered = commands::load_editor_project_logic(ctrl.clone(), server.clone(), None, None)
+        .await
+        .unwrap()
+        .expect("should recover past corrupt global row");
+    assert_eq!(recovered.id, "proj_video_newest");
+    assert!(ctrl
+        .lock()
+        .await
+        .store
+        .get_editor_project("proj_corrupt_top")
+        .unwrap()
+        .is_none());
+
+    // 5. Explicit project_id loads the requested older project cleanly.
+    let explicit = commands::load_editor_project_logic(
+        ctrl.clone(),
+        server.clone(),
+        Some("proj_global_old".to_string()),
+        None,
+    )
+    .await
+    .unwrap()
+    .expect("should load explicit project_id");
+    assert_eq!(explicit.id, "proj_global_old");
+    assert_eq!(explicit.clips.len(), 1);
+    assert!(!explicit.clips[0].clip.missing);
+
+    // 6. Seeding clips directly via prepare_editor_clip_logic hydrates assets without
+    //    inserting any orphan blank project row.
+    let count_before = commands::list_editor_projects_logic(ctrl.clone(), None)
+        .await
+        .unwrap()
+        .len();
+    let prepared =
+        commands::prepare_editor_clip_logic(ctrl.clone(), server.clone(), Some(clip1_id), None)
+            .await
+            .unwrap();
+    assert!(!prepared.missing);
+    assert_eq!(prepared.clip_id, Some(clip1_id));
+    let count_after = commands::list_editor_projects_logic(ctrl.clone(), None)
+        .await
+        .unwrap()
+        .len();
+    assert_eq!(count_before, count_after);
+}
+
+#[tokio::test]
+async fn test_startup_overview_session_failure_preserves_stream() {
+    let (ctrl, temp_dir) = create_test_controller();
+    let server = Arc::new(Mutex::new(VideoServer::new()));
+    let first = temp_dir.path().join("first.mp4");
+    let second = temp_dir.path().join("second.mp4");
+    for (path, color) in [(&first, "red"), (&second, "blue")] {
+        make_fixture_video(path, 160, 120, 30, 3.0, color, false, "yuv420p", "libx264").await;
+    }
+    let (tx, _rx) = mpsc::channel(16);
+    let opened = commands::open_video_logic(ctrl.clone(), server.clone(), first.clone(), tx)
+        .await
+        .unwrap();
+    // A real SQLite failure after probing must not switch the active HTTP stream.
+    let conn = rusqlite::Connection::open(temp_dir.path().join("test.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER reject_session BEFORE INSERT ON video_sessions
+         BEGIN SELECT RAISE(FAIL, 'session write rejected'); END;",
+    )
+    .unwrap();
+    let (tx, _rx) = mpsc::channel(16);
+    let error = commands::open_video_logic(ctrl.clone(), server.clone(), second, tx)
+        .await
+        .unwrap_err();
+    assert!(error.contains("session write rejected"), "{error}");
+    assert_eq!(
+        ctrl.lock().await.current_video,
+        Some(std::fs::canonicalize(&first).unwrap())
+    );
+
+    let (addr, route) = opened
+        .stream_url
+        .strip_prefix("http://")
+        .unwrap()
+        .split_once('/')
+        .unwrap();
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    write!(
+        stream,
+        "GET /{route} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    let body_start = response
+        .windows(4)
+        .position(|bytes| bytes == b"\r\n\r\n")
+        .unwrap()
+        + 4;
+    assert!(
+        response[body_start..] == std::fs::read(first).unwrap(),
+        "failed open must preserve both controller and HTTP playback source"
+    );
+}
+
+#[tokio::test]
+async fn test_startup_overview_preserves_unavailable_source_history() {
+    let (ctrl, temp_dir) = create_test_controller();
+    // An unmounted volume can leave its mount point directory present.
+    let mount_point = temp_dir.path().join("volume");
+    std::fs::create_dir(&mount_point).unwrap();
+    let source = mount_point.join("game.mp4");
+    let clip = mount_point.join("highlight.mp4");
+    let source_str = source.to_str().unwrap();
+    let id = {
+        let c = ctrl.lock().await;
+        c.store.upsert_video_session(source_str, 100.0).unwrap();
+        c.store
+            .add_clip(source_str, clip.to_str().unwrap(), 1.0, 5.0)
+            .unwrap()
+            .id
+    };
+    let overview = commands::get_startup_overview_logic(ctrl.clone())
+        .await
+        .unwrap();
+    assert!(!overview.recent_videos[0].exists);
+    assert_eq!(
+        overview.clips.len(),
+        1,
+        "unavailable sources must preserve clip history even when the mount point exists"
+    );
+    assert_eq!(overview.recent_videos[0].clip_count, 1);
+    assert_eq!(
+        commands::get_all_clips_logic(ctrl.clone())
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "the editor clip picker must also preserve unavailable source history"
+    );
+    ctrl.lock().await.current_video = Some(source);
+    assert_eq!(
+        commands::get_clips_logic(ctrl.clone()).await.unwrap().len(),
+        1,
+        "an active video refresh after unmount must preserve unavailable source history"
+    );
+    assert!(ctrl
+        .lock()
+        .await
+        .store
+        .get_clip_by_id(id)
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test]
+async fn test_get_file_size_logic_and_startup_missing_sources_after_recent_removal() {
+    let (ctrl, temp_dir) = create_test_controller();
+
+    // get_file_size_logic returns exact bytes for regular files and rejects missing/dir paths.
+    let sample_file = temp_dir.path().join("sample.mkv");
+    let payload = vec![0x42u8; 4096];
+    std::fs::write(&sample_file, &payload).unwrap();
+    assert_eq!(
+        commands::get_file_size_logic(sample_file.clone())
+            .await
+            .unwrap(),
+        4096
+    );
+    assert!(
+        commands::get_file_size_logic(temp_dir.path().join("does_not_exist.mkv"))
+            .await
+            .is_err()
+    );
+    assert!(commands::get_file_size_logic(temp_dir.path().to_path_buf())
+        .await
+        .is_err());
+
+    // Seed an existing source + clip and two missing sources (one with a clip, one session-only).
+    let present_video = std::fs::canonicalize(&sample_file)
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    let present_clip = temp_dir.path().join("present_clip.mp4");
+    std::fs::write(&present_clip, b"clip").unwrap();
+
+    let missing_with_clip = temp_dir
+        .path()
+        .join("missing_drive_b")
+        .join("game_b.mp4")
+        .to_string_lossy()
+        .to_string();
+    let missing_clip = temp_dir
+        .path()
+        .join("missing_drive_b")
+        .join("game_b_clip.mp4")
+        .to_string_lossy()
+        .to_string();
+    let missing_session_only = temp_dir
+        .path()
+        .join("missing_drive_a")
+        .join("game_a.mp4")
+        .to_string_lossy()
+        .to_string();
+
+    {
+        let c = ctrl.lock().await;
+        c.store.upsert_video_session(&present_video, 10.0).unwrap();
+        c.store
+            .add_clip(&present_video, present_clip.to_str().unwrap(), 0.0, 5.0)
+            .unwrap();
+        c.store
+            .upsert_video_session(&missing_with_clip, 60.0)
+            .unwrap();
+        c.store
+            .add_clip(&missing_with_clip, &missing_clip, 1.0, 6.0)
+            .unwrap();
+        c.store
+            .upsert_video_session(&missing_session_only, 30.0)
+            .unwrap();
+    }
+
+    let overview = commands::get_startup_overview_logic(ctrl.clone())
+        .await
+        .unwrap();
+    let mut expected_missing = vec![missing_session_only.clone(), missing_with_clip.clone()];
+    expected_missing.sort();
+    assert_eq!(overview.missing_sources, expected_missing);
+
+    // Removing the missing recent video must still report its path in missing_sources
+    // while its saved clip remains in overview.clips.
+    commands::remove_recent_video_logic(ctrl.clone(), missing_with_clip.clone())
+        .await
+        .unwrap();
+    let after_remove = commands::get_startup_overview_logic(ctrl.clone())
+        .await
+        .unwrap();
+    assert!(after_remove
+        .recent_videos
+        .iter()
+        .all(|entry| entry.video_path != missing_with_clip));
+    assert!(after_remove
+        .clips
+        .iter()
+        .any(|clip| clip.video_path == missing_with_clip));
+    assert_eq!(after_remove.missing_sources, expected_missing);
+}
