@@ -1,8 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import { api } from '$lib/api';
   import { open, confirm } from '@tauri-apps/plugin-dialog';
-  import { stat } from '@tauri-apps/plugin-fs';
   import VideoPlayer from '$lib/components/VideoPlayer.svelte';
   import StartHub from '$lib/components/StartHub.svelte';
   import SettingsDialog from '$lib/components/SettingsDialog.svelte';
@@ -28,6 +28,7 @@
   let recentVideos = $state<RecentVideoEntry[]>([]);
   let allClips = $state<Clip[]>([]);
   let editorProjects = $state<EditorProjectSummary[]>([]);
+  let missingSources = $state<Set<string>>(new Set());
   let clipFilterVideo = $state<string>('__all__');
   let initialSeekTime = $state(0);
   let seekRequest = $state<{ time: number; seq: number } | null>(null);
@@ -65,7 +66,7 @@
   }
 
   function isSourceMissing(path: string): boolean {
-    return recentVideos.some((entry) => entry.video_path === path && !entry.exists);
+    return missingSources.has(path);
   }
 
   // Mode toggle between Clipping workspace and Highlight Video Editor
@@ -156,7 +157,13 @@
       recentVideos = overview.recent_videos;
       allClips = overview.clips;
       editorProjects = overview.projects;
-      if (clipFilterVideo !== '__all__' && !allClips.some((clip) => clip.video_path === clipFilterVideo)) {
+      const missing = new Set(overview.missing_sources ?? []);
+      for (const entry of overview.recent_videos) {
+        if (!entry.exists) missing.add(entry.video_path);
+      }
+      missingSources = missing;
+      const distinctSources = new Set(overview.clips.map((clip) => clip.video_path));
+      if (clipFilterVideo !== '__all__' && (distinctSources.size <= 1 || !distinctSources.has(clipFilterVideo))) {
         clipFilterVideo = '__all__';
       }
     } catch (e) {
@@ -199,8 +206,8 @@
     try {
       // Warn for large non-web files that require FFmpeg conversion.
       if (!isWebCompatibleFormat(selected)) {
-        const fileStat = await stat(selected);
-        const fileSizeGB = fileStat.size / (1024 * 1024 * 1024);
+        const fileSizeBytes = await api.getFileSize(selected);
+        const fileSizeGB = fileSizeBytes / (1024 * 1024 * 1024);
         if (fileSizeGB > 10) {
           const proceed = await confirm(
             `This file is ${fileSizeGB.toFixed(1)}GB. Conversion may take a long time and require significant disk space. Continue?`,
@@ -396,12 +403,25 @@
     };
 
     window.addEventListener('keydown', handleKeydown);
-    const flushOnPageHide = () => {
+    let mounted = true;
+    let unlistenAppClosing: UnlistenFn | null = null;
+    const flushActivePosition = () => {
       if (videoPath && sourceVideoPath && duration > 0) {
         api.updateVideoPosition(sourceVideoPath, position, duration).catch(() => {});
       }
     };
-    window.addEventListener('pagehide', flushOnPageHide);
+    window.addEventListener('pagehide', flushActivePosition);
+    listen<void>('app-closing', () => {
+      if (!mounted) return;
+      flushActivePosition();
+    })
+      .then((unlisten) => {
+        if (!mounted) unlisten();
+        else unlistenAppClosing = unlisten;
+      })
+      .catch((err) => {
+        console.error('Failed to listen for app-closing:', err);
+      });
 
     // Refresh clips list every 3 seconds to detect manual deletions
     // Skip refresh when app is not visible, opening a video, or in Editor mode
@@ -413,8 +433,10 @@
     }, 3000);
 
     return () => {
+      mounted = false;
+      unlistenAppClosing?.();
       window.removeEventListener('keydown', handleKeydown);
-      window.removeEventListener('pagehide', flushOnPageHide);
+      window.removeEventListener('pagehide', flushActivePosition);
       if (clipsRefreshInterval) clearInterval(clipsRefreshInterval);
       if (toastTimeout) clearTimeout(toastTimeout);
     };

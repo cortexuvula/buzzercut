@@ -352,6 +352,7 @@ export class EditorStore {
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingProject: EditorProject | null = null;
   private latestProject: EditorProject | null = null;
+  private savingProjectCounts = new Map<string, number>();
   private saveChain: Promise<void> = Promise.resolve();
   private inFlightThumbs = new Set<string>();
   private inFlightWaves = new Set<string>();
@@ -661,8 +662,13 @@ export class EditorStore {
   scheduleSave() {
     if (!this.saveReady) return;
     const hasContent = this.clips.length > 0 || this.audioClips.length > 0 || this.overlays.length > 0;
-    if (!this.isPersisted && !hasContent) return;
-    if (hasContent) this.isPersisted = true;
+    if (!this.isPersisted && !this.savingProjectCounts.has(this.projectId) && !hasContent) {
+      if (this.saveTimer) clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+      this.pendingProject = null;
+      this.latestProject = null;
+      return;
+    }
     this.pendingProject = this.buildProjectPayload();
     this.latestProject = this.pendingProject;
     if (this.saveTimer) clearTimeout(this.saveTimer);
@@ -687,15 +693,23 @@ export class EditorStore {
     const payload = this.pendingProject;
     if (payload) {
       this.pendingProject = null;
+      this.savingProjectCounts.set(payload.id, (this.savingProjectCounts.get(payload.id) ?? 0) + 1);
       this.saveChain = this.saveChain
         .catch(() => {})
         .then(async () => {
           try {
             const summary = await api.saveEditorProject(payload);
+            if (payload.id === this.projectId) {
+              this.isPersisted = true;
+            }
             this.upsertSummary(summary);
           } catch (err) {
             if (this.latestProject === payload) this.pendingProject = payload;
             throw err;
+          } finally {
+            const remaining = (this.savingProjectCounts.get(payload.id) ?? 1) - 1;
+            if (remaining <= 0) this.savingProjectCounts.delete(payload.id);
+            else this.savingProjectCounts.set(payload.id, remaining);
           }
         });
     }
@@ -782,7 +796,6 @@ export class EditorStore {
       }));
       this.selection = preparedItems.length > 0 ? { kind: 'clip', uid: preparedItems[0].uid } : null;
       seededWithContent = preparedItems.length > 0;
-      this.isPersisted = seededWithContent;
     }
 
     this.projects = await api.listEditorProjects(null);
@@ -1291,6 +1304,7 @@ export class EditorStore {
   async createNewProject(name: string, persist = true) {
     await this.flushSave();
     this.saveReady = false;
+    this.sourceVideoPath = null;
     this.projectId = nextUid('proj');
     this.projectName = name.trim() || 'Untitled Project';
     this.clips = [];
@@ -1300,15 +1314,28 @@ export class EditorStore {
     this.presetId = 'youtube_1080p';
     this.framingMode = 'letterbox';
     this.customExportEnabled = false;
+    this.customExport = {
+      container: 'mp4',
+      video_codec: 'h264',
+      width: null,
+      height: null,
+      fps: null,
+      crf: null,
+      video_bitrate_kbps: null,
+      loudnorm: false,
+    };
     this.selection = null;
     this.reelTime = 0;
+    this.isPlaying = false;
+    this.shuttleRate = 1;
     this.undoStack = [];
     this.redoStack = [];
     this.resetTransientState();
-    this.isPersisted = persist;
+    this.isPersisted = false;
     this.saveReady = true;
     if (persist) {
       this.pendingProject = this.buildProjectPayload();
+      this.latestProject = this.pendingProject;
       await this.flushSave();
     }
     await this.refreshProjects();
@@ -1330,8 +1357,8 @@ export class EditorStore {
     const trimmed = newName.trim();
     if (!trimmed) return;
     this.projectName = trimmed;
-    this.isPersisted = true;
     this.pendingProject = this.buildProjectPayload();
+    this.latestProject = this.pendingProject;
     await this.flushSave();
     await this.refreshProjects();
   }

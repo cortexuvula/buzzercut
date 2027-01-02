@@ -263,9 +263,10 @@
     metadataLoadId = loadId;
     playbackError = null;
     paused = videoElement.paused;
-    if (!initialSeekApplied && pendingSeekTime > 0 && effectiveDuration > 0 && pendingSeekTime <= effectiveDuration - 0.5) {
-      videoElement.currentTime = pendingSeekTime;
-      currentTime = pendingSeekTime;
+    if (!initialSeekApplied && pendingSeekTime > 0 && effectiveDuration > 0.5) {
+      const target = Math.min(pendingSeekTime, Math.max(0, effectiveDuration - 0.5));
+      videoElement.currentTime = target;
+      currentTime = target;
       initialSeekApplied = true;
     } else {
       currentTime = Number.isFinite(videoElement.currentTime) ? videoElement.currentTime : 0;
@@ -281,7 +282,7 @@
   }
 
   function onTimeUpdate() {
-    if (!videoElement) return;
+    if (!videoElement || !metadataLoaded || !initialSeekApplied || metadataLoadId !== loadId) return;
     if (Number.isFinite(videoElement.currentTime)) {
       currentTime = videoElement.currentTime;
     }
@@ -306,7 +307,10 @@
   async function retryPlayback() {
     if (isRetrying || isOpening || isConverting || !videoPath) return;
     const expectedLoadId = loadId;
-    const retryPosition = currentTime;
+    const retryPosition =
+      metadataLoaded && initialSeekApplied && metadataLoadId === loadId
+        ? currentTime
+        : pendingSeekTime;
     isRetrying = true;
     playbackError = null;
     try {
@@ -393,7 +397,7 @@
         onplay={() => { paused = false; playbackError = null; }}
         onpause={() => { paused = true; reportPauseOrSeek(); }}
         onseeked={reportPauseOrSeek}
-        onended={() => { paused = true; }}
+        onended={() => { paused = true; reportPauseOrSeek(); }}
         onerror={onVideoError}
         class="video-element"
       >

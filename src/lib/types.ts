@@ -38,6 +38,7 @@ export interface StartupOverview {
   recent_videos: RecentVideoEntry[];
   clips: Clip[];
   projects: EditorProjectSummary[];
+  missing_sources: string[];
 }
 
 export type EditorLaunchRequest =

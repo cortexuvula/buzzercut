@@ -29,6 +29,9 @@ export const api = {
   openVideo: (path: string) =>
     invoke<OpenVideoResponse>('open_video', { path }),
 
+  getFileSize: (path: string) =>
+    invoke<number>('get_file_size', { path }),
+
   getStartupOverview: () =>
     invoke<StartupOverview>('get_startup_overview'),
 

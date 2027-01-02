@@ -5957,3 +5957,96 @@ async fn test_startup_overview_preserves_unavailable_source_history() {
         .unwrap()
         .is_some());
 }
+
+#[tokio::test]
+async fn test_get_file_size_logic_and_startup_missing_sources_after_recent_removal() {
+    let (ctrl, temp_dir) = create_test_controller();
+
+    // get_file_size_logic returns exact bytes for regular files and rejects missing/dir paths.
+    let sample_file = temp_dir.path().join("sample.mkv");
+    let payload = vec![0x42u8; 4096];
+    std::fs::write(&sample_file, &payload).unwrap();
+    assert_eq!(
+        commands::get_file_size_logic(sample_file.clone())
+            .await
+            .unwrap(),
+        4096
+    );
+    assert!(
+        commands::get_file_size_logic(temp_dir.path().join("does_not_exist.mkv"))
+            .await
+            .is_err()
+    );
+    assert!(commands::get_file_size_logic(temp_dir.path().to_path_buf())
+        .await
+        .is_err());
+
+    // Seed an existing source + clip and two missing sources (one with a clip, one session-only).
+    let present_video = std::fs::canonicalize(&sample_file)
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    let present_clip = temp_dir.path().join("present_clip.mp4");
+    std::fs::write(&present_clip, b"clip").unwrap();
+
+    let missing_with_clip = temp_dir
+        .path()
+        .join("missing_drive_b")
+        .join("game_b.mp4")
+        .to_string_lossy()
+        .to_string();
+    let missing_clip = temp_dir
+        .path()
+        .join("missing_drive_b")
+        .join("game_b_clip.mp4")
+        .to_string_lossy()
+        .to_string();
+    let missing_session_only = temp_dir
+        .path()
+        .join("missing_drive_a")
+        .join("game_a.mp4")
+        .to_string_lossy()
+        .to_string();
+
+    {
+        let c = ctrl.lock().await;
+        c.store.upsert_video_session(&present_video, 10.0).unwrap();
+        c.store
+            .add_clip(&present_video, present_clip.to_str().unwrap(), 0.0, 5.0)
+            .unwrap();
+        c.store
+            .upsert_video_session(&missing_with_clip, 60.0)
+            .unwrap();
+        c.store
+            .add_clip(&missing_with_clip, &missing_clip, 1.0, 6.0)
+            .unwrap();
+        c.store
+            .upsert_video_session(&missing_session_only, 30.0)
+            .unwrap();
+    }
+
+    let overview = commands::get_startup_overview_logic(ctrl.clone())
+        .await
+        .unwrap();
+    let mut expected_missing = vec![missing_session_only.clone(), missing_with_clip.clone()];
+    expected_missing.sort();
+    assert_eq!(overview.missing_sources, expected_missing);
+
+    // Removing the missing recent video must still report its path in missing_sources
+    // while its saved clip remains in overview.clips.
+    commands::remove_recent_video_logic(ctrl.clone(), missing_with_clip.clone())
+        .await
+        .unwrap();
+    let after_remove = commands::get_startup_overview_logic(ctrl.clone())
+        .await
+        .unwrap();
+    assert!(after_remove
+        .recent_videos
+        .iter()
+        .all(|entry| entry.video_path != missing_with_clip));
+    assert!(after_remove
+        .clips
+        .iter()
+        .any(|clip| clip.video_path == missing_with_clip));
+    assert_eq!(after_remove.missing_sources, expected_missing);
+}

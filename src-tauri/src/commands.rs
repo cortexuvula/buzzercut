@@ -218,6 +218,8 @@ pub struct StartupOverview {
     pub recent_videos: Vec<RecentVideoEntry>,
     pub clips: Vec<Clip>,
     pub projects: Vec<EditorProjectSummary>,
+    #[serde(default)]
+    pub missing_sources: Vec<String>,
 }
 
 /// Wrapper around a `tokio::task::JoinHandle` that aborts the spawned task on
@@ -873,10 +875,10 @@ fn summarize_project_row(row: crate::storage::StoredEditorProjectRow) -> EditorP
 
 /// Inspect saved clip files off-lock. Only prune missing clips when both their
 /// source and parent directory are accessible; unavailable media retains history.
-async fn inspect_saved_clips(
+async fn inspect_saved_clips_with_sources(
     controller: &Arc<Mutex<Controller>>,
     all_clips: Vec<Clip>,
-) -> Vec<Clip> {
+) -> (Vec<Clip>, std::collections::HashMap<String, bool>) {
     let mut source_exists = std::collections::HashMap::new();
     for path in all_clips.iter().map(|clip| &clip.video_path) {
         if let std::collections::hash_map::Entry::Vacant(entry) = source_exists.entry(path.clone())
@@ -926,7 +928,38 @@ async fn inspect_saved_clips(
             eprintln!("[commands] Failed to prune stale clip entries: {}", e);
         }
     }
-    valid_clips
+    (valid_clips, source_exists)
+}
+
+/// Inspect saved clip files off-lock, discarding the source-existence map.
+async fn inspect_saved_clips(
+    controller: &Arc<Mutex<Controller>>,
+    all_clips: Vec<Clip>,
+) -> Vec<Clip> {
+    inspect_saved_clips_with_sources(controller, all_clips)
+        .await
+        .0
+}
+
+/// Return the byte size of an existing regular file without relying on
+/// dialog-scoped `tauri-plugin-fs` permissions.
+pub async fn get_file_size_logic(path: PathBuf) -> Result<u64, String> {
+    let meta = tokio::fs::metadata(&path).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!("File does not exist: {}", path.display())
+        } else {
+            format!("Failed to inspect file {}: {}", path.display(), e)
+        }
+    })?;
+    if !meta.is_file() {
+        return Err(format!("Path is not a file: {}", path.display()));
+    }
+    Ok(meta.len())
+}
+
+#[tauri::command]
+pub async fn get_file_size(path: String) -> Result<u64, String> {
+    get_file_size_logic(PathBuf::from(path)).await
 }
 
 /// Core logic for loading the adaptive Start Hub overview.
@@ -954,20 +987,31 @@ pub async fn get_startup_overview_logic(
         (clips, sessions, project_rows)
     };
 
-    let valid_clips = inspect_saved_clips(&controller, all_clips).await;
+    let (valid_clips, source_exists) =
+        inspect_saved_clips_with_sources(&controller, all_clips).await;
 
     let mut clip_counts: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
+    let mut missing_sources_set = std::collections::BTreeSet::new();
     for clip in &valid_clips {
         *clip_counts.entry(clip.video_path.clone()).or_insert(0) += 1;
+        if source_exists.get(&clip.video_path) != Some(&true) {
+            missing_sources_set.insert(clip.video_path.clone());
+        }
     }
 
     let mut recent_videos = Vec::with_capacity(sessions.len());
     for session in sessions {
-        let exists = tokio::fs::metadata(&session.video_path)
-            .await
-            .map(|meta| meta.is_file())
-            .unwrap_or(false);
+        let exists = match source_exists.get(&session.video_path) {
+            Some(&known) => known,
+            None => tokio::fs::metadata(&session.video_path)
+                .await
+                .map(|meta| meta.is_file())
+                .unwrap_or(false),
+        };
+        if !exists {
+            missing_sources_set.insert(session.video_path.clone());
+        }
         let file_name = std::path::Path::new(&session.video_path)
             .file_name()
             .and_then(|n| n.to_str())
@@ -994,6 +1038,7 @@ pub async fn get_startup_overview_logic(
         recent_videos,
         clips: valid_clips,
         projects,
+        missing_sources: missing_sources_set.into_iter().collect(),
     })
 }
 

@@ -68,19 +68,12 @@ async fn run() {
         .plugin(tauri_plugin_fs::init())
         .on_window_event(move |window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                let needs_graceful_shutdown = match controller_for_close.try_lock() {
-                    Ok(ctrl) => {
-                        ctrl.is_exporting()
-                            || ctrl.active_export_cancel.is_some()
-                            || ctrl.is_recording_voiceover()
-                            || !ctrl.registered_editor_assets.is_empty()
-                            || !ctrl.registered_audio_assets.is_empty()
-                            || !ctrl.registered_image_assets.is_empty()
-                    }
+                let needs_shutdown = match controller_for_close.try_lock() {
+                    Ok(ctrl) => needs_graceful_shutdown(&ctrl),
                     Err(_) => true,
                 };
 
-                if !needs_graceful_shutdown {
+                if !needs_shutdown {
                     return;
                 }
 
@@ -125,6 +118,7 @@ async fn run() {
         .manage(video_server)
         .invoke_handler(tauri::generate_handler![
             commands::open_video,
+            commands::get_file_size,
             commands::close_video,
             commands::update_video_position,
             commands::get_startup_overview,
@@ -159,6 +153,19 @@ async fn run() {
         ])
         .run(context)
         .expect("error while running tauri application");
+}
+
+/// Return true when window closure should emit `app-closing` and run
+/// `shutdown_before_close` so active exports, voiceover recordings, editor
+/// saves, or clipping playback positions can flush cleanly.
+fn needs_graceful_shutdown(ctrl: &controller::Controller) -> bool {
+    ctrl.current_video.is_some()
+        || ctrl.is_exporting()
+        || ctrl.active_export_cancel.is_some()
+        || ctrl.is_recording_voiceover()
+        || !ctrl.registered_editor_assets.is_empty()
+        || !ctrl.registered_audio_assets.is_empty()
+        || !ctrl.registered_image_assets.is_empty()
 }
 
 /// Cancel any active export or voiceover recording, wait briefly for FFmpeg &
@@ -215,6 +222,22 @@ fn configure_profile_webviews(config: &mut tauri::Config, isolated: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn needs_graceful_shutdown_triggers_when_clipping_video_is_loaded() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut ctrl = controller::Controller::with_paths(
+            temp.path().join("config.json"),
+            temp.path().join("clips.db"),
+            temp.path().join("clips"),
+        )
+        .unwrap();
+        assert!(!needs_graceful_shutdown(&ctrl));
+        ctrl.current_video = Some(temp.path().join("game.mp4"));
+        assert!(needs_graceful_shutdown(&ctrl));
+        ctrl.current_video = None;
+        assert!(!needs_graceful_shutdown(&ctrl));
+    }
 
     #[test]
     fn isolated_profile_uses_nonpersistent_webviews_only_when_requested() {
