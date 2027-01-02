@@ -220,6 +220,16 @@ impl VideoServer {
         Ok((asset_id, url))
     }
 
+    /// Clear the active clipping video path without disturbing registered editor assets.
+    pub fn clear_video(&mut self) -> Result<(), String> {
+        self.version = self.version.wrapping_add(1);
+        *self
+            .video_path
+            .lock()
+            .map_err(|e| format!("Mutex poisoned: {}", e))? = None;
+        Ok(())
+    }
+
     /// Clear all registered editor clip assets when the Video Editor closes.
     pub fn clear_assets(&mut self) -> Result<(), String> {
         self.assets

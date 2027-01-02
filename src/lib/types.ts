@@ -3,6 +3,7 @@ export interface OpenVideoResponse {
   source_path: string;
   stream_url: string;
   duration: number;
+  resume_position: number;
   converted: boolean;
 }
 
@@ -22,6 +23,28 @@ export interface Clip {
   end_time: number;
   created_at: string;
 }
+
+export interface RecentVideoEntry {
+  video_path: string;
+  file_name: string;
+  last_position: number;
+  duration: number;
+  last_opened_at: string;
+  clip_count: number;
+  exists: boolean;
+}
+
+export interface StartupOverview {
+  recent_videos: RecentVideoEntry[];
+  clips: Clip[];
+  projects: EditorProjectSummary[];
+}
+
+export type EditorLaunchRequest =
+  | { kind: 'resume_latest' }
+  | { kind: 'project'; projectId: string }
+  | { kind: 'video_clips'; sourceVideoPath: string | null; clips: Clip[]; projectNameHint?: string }
+  | { kind: 'new_blank' };
 
 export type Theme = 'dark' | 'light';
 

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick, untrack } from 'svelte';
+  import { onMount, tick, untrack, type Snippet } from 'svelte';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import { api } from '$lib/api';
 
@@ -9,7 +9,11 @@
     loadId?: number;
     isOpening?: boolean;
     probedDuration?: number;
-    onPositionChange?: (position: number, duration: number) => void;
+    initialSeekTime?: number;
+    seekRequest?: { time: number; seq: number } | null;
+    onPositionChange?: (position: number, duration: number, loadId: number) => void;
+    onPauseOrSeek?: (position: number, duration: number, loadId: number) => void;
+    emptyState?: Snippet;
     settingsOpen?: boolean;
     shortcutsEnabled?: boolean;
   }
@@ -20,7 +24,11 @@
     loadId = 0,
     isOpening = false,
     probedDuration = 0,
+    initialSeekTime = 0,
+    seekRequest = null,
     onPositionChange,
+    onPauseOrSeek,
+    emptyState,
     settingsOpen = false,
     shortcutsEnabled = true,
   }: Props = $props();
@@ -30,6 +38,9 @@
   let currentTime = $state(0);
   let paused = $state(true);
   let metadataLoaded = $state(false);
+  let initialSeekApplied = $state(false);
+  let metadataLoadId = $state(-1);
+  let lastAppliedSeekSeq = 0;
   let activeStreamUrl = $state('');
   let playbackError = $state<string | null>(null);
   let isRetrying = $state(false);
@@ -53,10 +64,12 @@
     const currentStreamUrl = streamUrl;
     const currentPath = videoPath;
 
-    currentTime = 0;
+    currentTime = untrack(() => initialSeekTime > 0 ? initialSeekTime : 0);
     duration = 0;
     paused = true;
     metadataLoaded = false;
+    initialSeekApplied = false;
+    metadataLoadId = -1;
     playbackError = null;
     isRetrying = false;
     retryCount = 0;
@@ -99,15 +112,30 @@
     }
   });
 
-  // Update parent when position or duration changes, without clobbering freshly probed
-  // duration with 0 before <video> metadata has loaded.
+  // Never report the pre-metadata zero or overwrite the saved initial resume point.
   $effect(() => {
-    if (videoPath && onPositionChange) {
-      const effectiveDuration =
-        metadataLoaded && Number.isFinite(duration) && duration > 0
-          ? duration
-          : probedDuration;
-      onPositionChange(currentTime, effectiveDuration);
+    if (videoPath && metadataLoaded && initialSeekApplied && metadataLoadId === loadId) {
+      const effectiveDuration = Number.isFinite(duration) && duration > 0 ? duration : probedDuration;
+      const time = currentTime;
+      const eventLoadId = loadId;
+      untrack(() => onPositionChange?.(time, effectiveDuration, eventLoadId));
+    }
+  });
+
+  $effect(() => {
+    if (
+      seekRequest && seekRequest.seq !== lastAppliedSeekSeq && videoElement &&
+      metadataLoaded && initialSeekApplied && metadataLoadId === loadId &&
+      activeStreamUrl && !isConverting && !isOpening
+    ) {
+      lastAppliedSeekSeq = seekRequest.seq;
+      const effectiveDuration = Number.isFinite(duration) && duration > 0 ? duration : probedDuration;
+      const target = Math.max(0, Math.min(effectiveDuration, seekRequest.time));
+      if (!Number.isFinite(target)) return;
+      videoElement.currentTime = target;
+      currentTime = target;
+      const eventLoadId = loadId;
+      untrack(() => onPauseOrSeek?.(target, effectiveDuration, eventLoadId));
     }
   });
 
@@ -226,11 +254,27 @@
   function onLoadedMetadata() {
     if (!videoElement) return;
     const elDuration = videoElement.duration;
-    duration = Number.isFinite(elDuration) && elDuration > 0 ? elDuration : probedDuration;
-    currentTime = Number.isFinite(videoElement.currentTime) ? videoElement.currentTime : 0;
-    paused = videoElement.paused;
+    const effectiveDuration = Number.isFinite(elDuration) && elDuration > 0 ? elDuration : probedDuration;
+    duration = effectiveDuration;
     metadataLoaded = true;
+    metadataLoadId = loadId;
     playbackError = null;
+    paused = videoElement.paused;
+    if (!initialSeekApplied && initialSeekTime > 0 && effectiveDuration > 0 && initialSeekTime <= effectiveDuration - 0.5) {
+      videoElement.currentTime = initialSeekTime;
+      currentTime = initialSeekTime;
+      initialSeekApplied = true;
+    } else {
+      currentTime = Number.isFinite(videoElement.currentTime) ? videoElement.currentTime : 0;
+      initialSeekApplied = true;
+    }
+  }
+
+  function reportPauseOrSeek() {
+    if (!metadataLoaded || !initialSeekApplied || metadataLoadId !== loadId || isOpening || isConverting) return;
+    const effectiveDuration = Number.isFinite(duration) && duration > 0 ? duration : probedDuration;
+    if (videoElement && Number.isFinite(videoElement.currentTime)) currentTime = videoElement.currentTime;
+    onPauseOrSeek?.(currentTime, effectiveDuration, loadId);
   }
 
   function onTimeUpdate() {
@@ -300,13 +344,14 @@
   }
 
   function seek(seconds: number) {
-    if (!videoElement || isConverting || isOpening || !activeStreamUrl) return;
-    const elDuration = videoElement.duration;
+    if (!videoElement || isConverting || isOpening || !activeStreamUrl || !metadataLoaded || !initialSeekApplied) return;
+    const elDuration = Number.isFinite(duration) && duration > 0 ? duration : probedDuration;
     if (!Number.isFinite(elDuration) || elDuration <= 0) return;
     const baseTime = Number.isFinite(videoElement.currentTime) ? videoElement.currentTime : 0;
     const newTime = Math.max(0, Math.min(elDuration, baseTime + seconds));
     videoElement.currentTime = newTime;
     currentTime = newTime;
+    onPauseOrSeek?.(currentTime, elDuration, loadId);
   }
 </script>
 
@@ -338,7 +383,8 @@
         onloadedmetadata={onLoadedMetadata}
         ontimeupdate={onTimeUpdate}
         onplay={() => { paused = false; playbackError = null; }}
-        onpause={() => { paused = true; }}
+        onpause={() => { paused = true; reportPauseOrSeek(); }}
+        onseeked={reportPauseOrSeek}
         onended={() => { paused = true; }}
         onerror={onVideoError}
         class="video-element"
@@ -361,6 +407,8 @@
         </svg>
       </button>
     {/if}
+  {:else if emptyState}
+    {@render emptyState()}
   {:else}
     <div class="placeholder">
       <img
@@ -411,7 +459,7 @@
   .conversion-overlay {
     position: absolute;
     inset: 0;
-    background: rgba(0, 0, 0, 0.9);
+    background: var(--bg-primary);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -423,7 +471,7 @@
 
   .conversion-info {
     text-align: center;
-    color: #e0e0e0;
+    color: var(--text-primary);
     width: 100%;
     max-width: 25rem;
     flex-shrink: 0;
@@ -445,14 +493,14 @@
 
   .conversion-subtitle {
     font-size: 0.875rem;
-    color: #888;
+    color: var(--text-secondary);
     margin: 0 0 1rem;
   }
 
   .progress-bar {
     width: 100%;
     height: 8px;
-    background: #333;
+    background: var(--bg-tertiary);
     border-radius: 4px;
     overflow: hidden;
     margin-bottom: 0.5rem;
@@ -466,7 +514,7 @@
 
   .progress-text {
     font-size: 0.875rem;
-    color: #888;
+    color: var(--text-secondary);
     margin: 0.5rem 0 0;
   }
 

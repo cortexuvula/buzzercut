@@ -4,9 +4,10 @@
   import { open, confirm } from '@tauri-apps/plugin-dialog';
   import { stat } from '@tauri-apps/plugin-fs';
   import VideoPlayer from '$lib/components/VideoPlayer.svelte';
+  import StartHub from '$lib/components/StartHub.svelte';
   import SettingsDialog from '$lib/components/SettingsDialog.svelte';
   import VideoEditor from '$lib/components/VideoEditor.svelte';
-  import type { Settings, Clip } from '$lib/types';
+  import type { Settings, Clip, EditorLaunchRequest, RecentVideoEntry, EditorProjectSummary } from '$lib/types';
 
   const WEB_COMPATIBLE_EXTENSIONS = new Set(['mp4', 'webm', 'ogg', 'ogv', 'm4v']);
 
@@ -23,6 +24,49 @@
   let duration = $state(0);
   let position = $state(0);
   let clips: Clip[] = $state([]);
+  let overviewLoading = $state(true);
+  let recentVideos = $state<RecentVideoEntry[]>([]);
+  let allClips = $state<Clip[]>([]);
+  let editorProjects = $state<EditorProjectSummary[]>([]);
+  let clipFilterVideo = $state<string>('__all__');
+  let initialSeekTime = $state(0);
+  let seekRequest = $state<{ time: number; seq: number } | null>(null);
+  let seekSeq = 0;
+  let editorLaunchRequest = $state<EditorLaunchRequest>({ kind: 'resume_latest' });
+  let overviewRequestId = 0;
+  let lastPersistedPos = -1;
+  let lastPersistedLoadId = -1;
+  let lastPersistedAtMs = 0;
+
+  const sourceVideoOptions = $derived.by(() => {
+    const sources = new Map<string, { path: string; basename: string; count: number }>();
+    for (const clip of allClips) {
+      const source = sources.get(clip.video_path);
+      if (source) source.count += 1;
+      else sources.set(clip.video_path, { path: clip.video_path, basename: basename(clip.video_path), count: 1 });
+    }
+    return [...sources.values()];
+  });
+  const displayedClips = $derived(videoPath
+    ? clips
+    : clipFilterVideo === '__all__' ? allClips : allClips.filter((clip) => clip.video_path === clipFilterVideo));
+
+  function basename(path: string): string {
+    return path.split(/[\\/]/).pop() || path;
+  }
+
+  function formatTime(seconds: number): string {
+    const whole = Number.isFinite(seconds) ? Math.max(0, Math.floor(seconds)) : 0;
+    const minutes = Math.floor(whole / 60);
+    const remainder = String(whole % 60).padStart(2, '0');
+    return minutes >= 60
+      ? `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, '0')}:${remainder}`
+      : `${minutes}:${remainder}`;
+  }
+
+  function isSourceMissing(path: string): boolean {
+    return recentVideos.some((entry) => entry.video_path === path && !entry.exists);
+  }
 
   // Mode toggle between Clipping workspace and Highlight Video Editor
   let mode = $state<'clip' | 'editor'>('clip');
@@ -91,9 +135,10 @@
 
   async function refreshClips() {
     const requestId = ++clipsRequestId;
+    const expectedLoadId = loadId;
     try {
       const loaded = await api.getClips();
-      if (requestId === clipsRequestId) {
+      if (requestId === clipsRequestId && expectedLoadId === loadId && videoPath) {
         clips = loaded;
       }
     } catch (e) {
@@ -103,45 +148,91 @@
     }
   }
 
-  async function openVideo() {
+  async function refreshOverview() {
+    const requestId = ++overviewRequestId;
+    try {
+      const overview = await api.getStartupOverview();
+      if (requestId !== overviewRequestId) return;
+      recentVideos = overview.recent_videos;
+      allClips = overview.clips;
+      editorProjects = overview.projects;
+      if (clipFilterVideo !== '__all__' && !allClips.some((clip) => clip.video_path === clipFilterVideo)) {
+        clipFilterVideo = '__all__';
+      }
+    } catch (e) {
+      if (requestId === overviewRequestId) console.error('Failed to load startup overview:', e);
+    } finally {
+      if (requestId === overviewRequestId) overviewLoading = false;
+    }
+  }
+
+  function persistVideoPosition(targetPath: string, pos: number, dur: number, force = false) {
+    if (!targetPath || !Number.isFinite(pos) || pos < 0 || !Number.isFinite(dur) || dur <= 0) return;
+    const now = Date.now();
+    if (!force && lastPersistedLoadId === loadId &&
+      (now - lastPersistedAtMs < 3000 || Math.abs(pos - lastPersistedPos) < 0.75)) return;
+    lastPersistedPos = pos;
+    lastPersistedLoadId = loadId;
+    lastPersistedAtMs = now;
+    api.updateVideoPosition(targetPath, pos, dur).catch(() => {});
+  }
+
+  function onPositionChange(newPosition: number, newDuration: number, eventLoadId: number) {
+    if (eventLoadId !== loadId || !videoPath || !sourceVideoPath) return;
+    position = newPosition;
+    const effectiveDur = Number.isFinite(newDuration) && newDuration > 0 ? newDuration : duration;
+    duration = effectiveDur;
+    persistVideoPosition(sourceVideoPath, newPosition, effectiveDur);
+  }
+
+  function onPauseOrSeek(newPosition: number, newDuration: number, eventLoadId: number) {
+    if (eventLoadId !== loadId || !videoPath || !sourceVideoPath) return;
+    position = newPosition;
+    const effectiveDur = Number.isFinite(newDuration) && newDuration > 0 ? newDuration : duration;
+    duration = effectiveDur;
+    persistVideoPosition(sourceVideoPath, newPosition, effectiveDur, true);
+  }
+
+  async function openVideoPath(selected: string, seekOverride?: number) {
     if (settingsOpen || isOpening || isClipping) return;
     isOpening = true;
     try {
-      const selected = await open({
-        multiple: false,
-        filters: [{
-          name: 'Video',
-          extensions: ['mp4', 'mkv', 'avi', 'mov', 'webm', 'ts', 'ogg', 'ogv', 'm4v']
-        }]
-      });
-
-      if (typeof selected === 'string') {
-        // Warn for large non-web files that require FFmpeg conversion
-        if (!isWebCompatibleFormat(selected)) {
-          const fileStat = await stat(selected);
-          const fileSizeGB = fileStat.size / (1024 * 1024 * 1024);
-
-          if (fileSizeGB > 10) {
-            const proceed = await confirm(
-              `This file is ${fileSizeGB.toFixed(1)}GB. Conversion may take a long time and require significant disk space. Continue?`,
-              { title: 'Large File Warning', kind: 'warning' }
-            );
-            if (!proceed) return;
-          }
+      // Warn for large non-web files that require FFmpeg conversion.
+      if (!isWebCompatibleFormat(selected)) {
+        const fileStat = await stat(selected);
+        const fileSizeGB = fileStat.size / (1024 * 1024 * 1024);
+        if (fileSizeGB > 10) {
+          const proceed = await confirm(
+            `This file is ${fileSizeGB.toFixed(1)}GB. Conversion may take a long time and require significant disk space. Continue?`,
+            { title: 'Large File Warning', kind: 'warning' }
+          );
+          if (!proceed) return;
         }
-
-        const response = await api.openVideo(selected);
-        position = 0;
-        probedDuration = response.duration;
-        duration = response.duration;
-        videoPath = response.play_path;
-        sourceVideoPath = response.source_path;
-        streamUrl = response.stream_url;
-        loadId += 1;
-        clipsRequestId += 1;
-        clips = [];
-        await refreshClips();
       }
+
+      if (videoPath && sourceVideoPath && duration > 0) {
+        await api.updateVideoPosition(sourceVideoPath, position, duration).catch(() => {});
+      }
+      const response = await api.openVideo(selected);
+      const targetResume = seekOverride !== undefined && Number.isFinite(seekOverride) && seekOverride >= 0
+        ? Math.min(seekOverride, Math.max(0, response.duration - 0.5))
+        : response.resume_position;
+      initialSeekTime = targetResume;
+      position = targetResume;
+      probedDuration = response.duration;
+      duration = response.duration;
+      videoPath = response.play_path;
+      sourceVideoPath = response.source_path;
+      streamUrl = response.stream_url;
+      loadId += 1;
+      seekRequest = null;
+      lastPersistedPos = targetResume;
+      lastPersistedLoadId = loadId;
+      lastPersistedAtMs = Date.now();
+      clipsRequestId += 1;
+      clips = [];
+      await refreshClips();
+      if (targetResume >= 1) showToast(`Resumed at ${formatTime(targetResume)}`);
     } catch (e) {
       showToast('Failed to open video: ' + (e instanceof Error ? e.message : String(e)), 'error');
     } finally {
@@ -149,11 +240,75 @@
     }
   }
 
-  function onPositionChange(newPosition: number, newDuration: number) {
-    position = newPosition;
-    if (Number.isFinite(newDuration) && newDuration > 0) {
-      duration = newDuration;
+  async function openVideo() {
+    if (settingsOpen || isOpening || isClipping) return;
+    isOpening = true;
+    let selected: string | string[] | null = null;
+    try {
+      selected = await open({
+        multiple: false,
+        filters: [{ name: 'Video', extensions: ['mp4', 'mkv', 'avi', 'mov', 'webm', 'ts', 'ogg', 'ogv', 'm4v'] }],
+      });
+    } catch (e) {
+      showToast('Failed to open video: ' + (e instanceof Error ? e.message : String(e)), 'error');
+    } finally {
+      isOpening = false;
     }
+    if (typeof selected === 'string') await openVideoPath(selected);
+  }
+
+  async function closeCurrentVideo() {
+    if (settingsOpen || isOpening || isClipping || !videoPath) return;
+    isOpening = true;
+    try {
+      if (sourceVideoPath && duration > 0) {
+        await api.updateVideoPosition(sourceVideoPath, position, duration).catch(() => {});
+      }
+      await api.closeVideo();
+      loadId += 1;
+      clipsRequestId += 1;
+      videoPath = '';
+      sourceVideoPath = '';
+      streamUrl = '';
+      position = 0;
+      duration = 0;
+      probedDuration = 0;
+      initialSeekTime = 0;
+      seekRequest = null;
+      clips = [];
+      clipFilterVideo = '__all__';
+      await refreshOverview();
+    } catch (e) {
+      showToast('Failed to close video: ' + (e instanceof Error ? e.message : String(e)), 'error');
+    } finally {
+      isOpening = false;
+    }
+  }
+
+  async function removeRecentVideo(path: string) {
+    if (settingsOpen || isOpening || isClipping) return;
+    try {
+      await api.removeRecentVideo(path);
+      await refreshOverview();
+    } catch (e) {
+      showToast('Failed to remove recent video: ' + (e instanceof Error ? e.message : String(e)), 'error');
+    }
+  }
+
+  function openEditor(request: EditorLaunchRequest) {
+    if (isOpening || isClipping) return;
+    if (videoPath && sourceVideoPath && duration > 0) {
+      api.updateVideoPosition(sourceVideoPath, position, duration).catch(() => {});
+    }
+    editorLaunchRequest = request;
+    mode = 'editor';
+  }
+
+  function editDisplayedClips() {
+    if (videoPath) openEditor({ kind: 'video_clips', sourceVideoPath, clips });
+    else if (displayedClips.length > 0) {
+      openEditor({ kind: 'video_clips', sourceVideoPath: clipFilterVideo === '__all__' ? null : clipFilterVideo, clips: displayedClips });
+    } else openEditor({ kind: 'resume_latest' });
   }
 
   async function saveClip() {
@@ -182,7 +337,8 @@
       await api.deleteClip(clip.id);
       const filename = clip.clip_path.split(/[\\/]/).pop() ?? clip.clip_path;
       showToast('Deleted: ' + filename, 'success');
-      await refreshClips();
+      if (videoPath) await refreshClips();
+      else await refreshOverview();
     } catch (e) {
       showToast('Delete failed: ' + (e instanceof Error ? e.message : String(e)), 'error');
     } finally {
@@ -197,7 +353,7 @@
 
   onMount(() => {
     // Load saved settings from backend
-    api.getSettings()
+    void Promise.all([api.getSettings()
       .then(loadedSettings => {
         settings = {
           ...loadedSettings,
@@ -207,7 +363,7 @@
       })
       .catch((e) => {
         console.error('Failed to load settings:', e);
-      });
+      }), refreshOverview()]);
 
     // Register global shortcuts (disabled in Editor mode per GE9)
     const handleKeydown = async (e: KeyboardEvent) => {
@@ -240,17 +396,25 @@
     };
 
     window.addEventListener('keydown', handleKeydown);
+    const flushOnPageHide = () => {
+      if (videoPath && sourceVideoPath && duration > 0) {
+        api.updateVideoPosition(sourceVideoPath, position, duration).catch(() => {});
+      }
+    };
+    window.addEventListener('pagehide', flushOnPageHide);
 
     // Refresh clips list every 3 seconds to detect manual deletions
     // Skip refresh when app is not visible, opening a video, or in Editor mode
     clipsRefreshInterval = setInterval(async () => {
-      if (mode === 'clip' && videoPath && !isOpening && !document.hidden) {
-        await refreshClips();
+      if (mode === 'clip' && !isOpening && !document.hidden) {
+        if (videoPath) await refreshClips();
+        else await refreshOverview();
       }
     }, 3000);
 
     return () => {
       window.removeEventListener('keydown', handleKeydown);
+      window.removeEventListener('pagehide', flushOnPageHide);
       if (clipsRefreshInterval) clearInterval(clipsRefreshInterval);
       if (toastTimeout) clearTimeout(toastTimeout);
     };
@@ -266,19 +430,43 @@
         {loadId}
         {isOpening}
         {probedDuration}
+        {initialSeekTime}
+        {seekRequest}
         {onPositionChange}
+        {onPauseOrSeek}
         {settingsOpen}
         shortcutsEnabled={mode === 'clip'}
-      />
+      >
+        {#snippet emptyState()}
+          <StartHub
+            {recentVideos}
+            projects={editorProjects}
+            totalClipCount={allClips.length}
+            isOpening={isOpening || isClipping}
+            isLoadingOverview={overviewLoading}
+            onOpenVideo={openVideo}
+            onResumeVideo={openVideoPath}
+            onRemoveRecentVideo={removeRecentVideo}
+            onOpenProject={(projectId) => openEditor({ kind: 'project', projectId })}
+            onNewEditorProject={() => openEditor({ kind: 'new_blank' })}
+            onContinueLatestEditor={() => openEditor({ kind: 'resume_latest' })}
+          />
+        {/snippet}
+      </VideoPlayer>
     </div>
 
     <div class="controls">
       <button type="button" class="primary" onclick={openVideo} disabled={isOpening || isClipping}>
         {isOpening ? 'Opening...' : 'Open (O)'}
       </button>
-      <button type="button" onclick={saveClip} disabled={!videoPath || isOpening || isClipping}>
-        {isClipping ? 'Clipping...' : `Clip (${settings.clip_key.toUpperCase()})`}
-      </button>
+      {#if videoPath}
+        <button type="button" onclick={saveClip} disabled={isOpening || isClipping}>
+          {isClipping ? 'Clipping...' : `Clip (${settings.clip_key.toUpperCase()})`}
+        </button>
+        <button type="button" onclick={closeCurrentVideo} disabled={isOpening || isClipping}>← Start Hub</button>
+      {:else}
+        <button type="button" onclick={() => openEditor({ kind: 'resume_latest' })} disabled={isOpening || isClipping}>Open Editor</button>
+      {/if}
       <button type="button" onclick={openSettings} disabled={isOpening || isClipping}>
         Settings
       </button>
@@ -293,32 +481,70 @@
 
   <div class="clips-section" class:hidden-mode={mode === 'editor'} inert={settingsOpen || mode === 'editor'}>
     <div class="clips-header">
-      <h2>Saved Clips ({clips.length})</h2>
+      <h2>
+        Saved Clips ({displayedClips.length})
+        {#if !videoPath && clipFilterVideo !== '__all__'}<span class="filtered-count">of {allClips.length}</span>{/if}
+      </h2>
       <button
         type="button"
         class="editor-launch-btn"
-        class:primary={clips.length > 0}
-        onclick={() => { mode = 'editor'; }}
+        class:primary={displayedClips.length > 0}
+        onclick={editDisplayedClips}
         disabled={isOpening || isClipping}
       >
-        {clips.length > 0 ? `Make Video (${clips.length})` : 'Open Editor'}
+        {displayedClips.length > 0 ? `Make Video (${displayedClips.length})` : 'Open Editor'}
       </button>
     </div>
-    {#if clips.length === 0}
+    {#if !videoPath && sourceVideoOptions.length > 1}
+      <select class="clip-filter-select" aria-label="Filter clips by source video" bind:value={clipFilterVideo}>
+        <option value="__all__">All Videos ({allClips.length})</option>
+        {#each sourceVideoOptions as source (source.path)}
+          <option value={source.path}>{source.basename} ({source.count})</option>
+        {/each}
+      </select>
+    {/if}
+    {#if !videoPath && clipFilterVideo !== '__all__' && !isSourceMissing(clipFilterVideo)}
+      <button type="button" class="resume-source-btn" onclick={() => openVideoPath(clipFilterVideo)} disabled={isOpening || isClipping}>
+        Resume Source Video
+      </button>
+    {/if}
+    {#if displayedClips.length === 0}
       <p class="placeholder">
-        {videoPath ? `No clips yet — press ${settings.clip_key.toUpperCase()} to save one` : 'Open a video to see clips'}
+        {videoPath ? `No clips yet — press ${settings.clip_key.toUpperCase()} to save one` : 'Your saved clips will appear here'}
       </p>
     {:else}
       <ul class="clip-list">
-        {#each clips as clip (clip.id)}
+        {#each displayedClips as clip (clip.id)}
           {@const clipName = clip.clip_path.split(/[\\/]/).pop() ?? clip.clip_path}
           <li class="clip-item">
-            <div class="clip-info">
-              <div class="clip-name">{clipName}</div>
-              <div class="clip-time">
-                {clip.start_time.toFixed(1)}s — {clip.end_time.toFixed(1)}s
+            {#if videoPath}
+              <button
+                type="button"
+                class="clip-info clip-seek-btn"
+                title="Jump to clip start"
+                onclick={() => { seekRequest = { time: clip.start_time, seq: ++seekSeq }; }}
+                disabled={isOpening || isClipping}
+              >
+                <span class="clip-name">{clipName}</span>
+                <span class="clip-time">{formatTime(clip.start_time)} — {formatTime(clip.end_time)}</span>
+              </button>
+            {:else}
+              <div class="clip-info">
+                <div class="clip-name">{clipName}</div>
+                {#if clipFilterVideo === '__all__'}
+                  <div class="clip-source" title={clip.video_path}>{basename(clip.video_path)}</div>
+                {/if}
+                <div class="clip-time">{formatTime(clip.start_time)} — {formatTime(clip.end_time)}</div>
               </div>
-            </div>
+              <button
+                type="button"
+                class="open-source-btn"
+                title="Open source video"
+                aria-label={`Open source video for ${clipName}`}
+                onclick={() => openVideoPath(clip.video_path, clip.start_time)}
+                disabled={isOpening || isClipping || isSourceMissing(clip.video_path)}
+              >Source</button>
+            {/if}
             <button
               type="button"
               class="delete-btn"
@@ -335,8 +561,8 @@
 
   {#if mode === 'editor'}
     <VideoEditor
-      {sourceVideoPath}
-      currentVideoClips={clips}
+      launchRequest={editorLaunchRequest}
+      backLabel={videoPath ? '← Clipping' : '← Start Hub'}
       outputDir={settings.output_dir}
       bind:isExporting={isExporting}
       onBack={() => {
@@ -344,6 +570,7 @@
         if (videoPath) {
           refreshClips();
         }
+        refreshOverview();
       }}
       onToast={showToast}
     />
@@ -583,6 +810,38 @@
     font-size: 0.85rem;
   }
 
+  .filtered-count {
+    font-size: 0.75rem;
+    font-weight: 500;
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  .clip-filter-select {
+    width: 100%;
+    min-width: 0;
+    min-height: 2.5rem;
+    flex-shrink: 0;
+    padding: 0.5rem;
+    margin-bottom: 0.75rem;
+    background: var(--bg-primary);
+    color: var(--text-primary);
+    border: 1px solid var(--border-control);
+    border-radius: 6px;
+    font-size: 0.85rem;
+  }
+
+  .clip-filter-select:focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
+
+  .resume-source-btn {
+    flex-shrink: 0;
+    margin-bottom: 0.75rem;
+    font-size: 0.8rem;
+  }
+
   .hidden-mode {
     display: none !important;
   }
@@ -628,6 +887,32 @@
   .clip-info {
     flex: 1;
     min-width: 0;
+  }
+
+  .clip-seek-btn {
+    background: transparent;
+    border: 1px solid transparent;
+    padding: 0.25rem;
+    text-align: left;
+    font-weight: 400;
+  }
+
+  .clip-seek-btn span {
+    display: block;
+  }
+
+  .open-source-btn {
+    flex-shrink: 0;
+    padding: 0.35rem 0.5rem;
+    margin-left: 0.5rem;
+    font-size: 0.75rem;
+  }
+
+  .clip-source {
+    font-size: 0.75rem;
+    color: var(--text-secondary);
+    margin-top: 0.25rem;
+    overflow-wrap: anywhere;
   }
 
   .delete-btn {

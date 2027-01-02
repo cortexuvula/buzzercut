@@ -125,6 +125,10 @@ async fn run() {
         .manage(video_server)
         .invoke_handler(tauri::generate_handler![
             commands::open_video,
+            commands::close_video,
+            commands::update_video_position,
+            commands::get_startup_overview,
+            commands::remove_recent_video,
             commands::save_clip,
             commands::get_clips,
             commands::delete_clip,
